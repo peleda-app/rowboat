@@ -210,6 +210,7 @@ impl Node {
             crate::Profile::Desktop | crate::Profile::Server => {
                 (Duration::from_secs(2), timing.rounds)
             }
+            crate::Profile::Phone => (timing.poll, timing.rounds),
             crate::Profile::Test(t) => (t.poll, t.rounds),
         };
         tasks.push(tokio::spawn(crate::sync::run(
@@ -244,6 +245,25 @@ impl Node {
     /// Returns whether the notice went out; on any other node it does nothing and returns false.
     /// The next start believes the devices that took over meanwhile.
     pub async fn announce_leaving(&self) -> bool {
+        if !self
+            .hand_back(self.core.profile.timing().heartbeat * 2)
+            .await
+        {
+            warn!("not announcing the leave: the hand-back did not finish");
+            return false;
+        }
+        self.core.arbiter.announce_leaving().await
+    }
+
+    /// Waits at most `within` for the hand-back that [`Node::set_can_run`]`(false)` started:
+    /// every account this node leads handed over and no worker of one still running. Returns
+    /// whether that finished; `false` at once while this node can run, since it would take the
+    /// accounts again. For a phone before the system suspends it, so a background round ends
+    /// with nothing led and nothing running.
+    pub async fn hand_back(&self, within: Duration) -> bool {
+        if self.core.can_run.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
         let Ok(metas) = crate::api::all_metas(&self.core).await else {
             return false;
         };
@@ -271,17 +291,16 @@ impl Node {
             let settle = futures::future::join_all(
                 waiting.iter().map(|a| engine.let_go(&self.core.tenant, a)),
             );
-            let _ = tokio::time::timeout(self.core.profile.timing().heartbeat * 2, settle).await;
+            let _ = tokio::time::timeout(within, settle).await;
         }
         let busy = busy(&self.core);
         if !busy.is_empty() {
             warn!(
                 accounts = busy.len(),
-                "not announcing the leave: the hand-back did not finish"
+                "the hand-back did not finish in time"
             );
-            return false;
         }
-        self.core.arbiter.announce_leaving().await
+        busy.is_empty()
     }
 
     /// Stops the engine (which releases every lease it holds and aborts a worker still busy
@@ -342,6 +361,7 @@ async fn watch_revocation(core: Arc<Core>, mut stop: tokio::sync::watch::Receive
         warn!("this node was revoked; it stops leading");
         core.can_run
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        core.arbiter.set_runnable(false);
         if let Some(e) = core.engine.get() {
             e.set_can_run(false);
         }

@@ -279,6 +279,17 @@ pub fn group_timing() -> TestTiming {
     }
 }
 
+/// The phone's test profile: [`group_timing`] with the phone's proportions to a desktop's
+/// ([`Profile::Phone`]): its takeover delay is twice the desktop's (32 heartbeats against 16), so
+/// desktops of a group take a silent server's accounts first.
+pub fn phone_timing() -> TestTiming {
+    let desktop = group_timing();
+    TestTiming {
+        fallback: Some(crate::FallbackTiming::after(desktop.heartbeat * 32)),
+        ..desktop
+    }
+}
+
 /// A started node built from `spec` in a new temporary directory.
 pub async fn test_node_as(spec: &Spec) -> Result<TestNode, BuildError> {
     let dir = Arc::new(tempfile::tempdir().map_err(|_| BuildError::DataDir)?);

@@ -343,6 +343,7 @@ pub(crate) struct NodeLeases {
     presumed: Mutex<std::collections::BTreeSet<String>>,
     stopped: std::sync::atomic::AtomicBool,
     left: std::sync::atomic::AtomicBool,
+    runnable: std::sync::atomic::AtomicBool,
     #[cfg(feature = "testing")]
     forced: std::sync::atomic::AtomicBool,
 }
@@ -398,6 +399,7 @@ impl NodeLeases {
             presumed: Mutex::new(Default::default()),
             stopped: std::sync::atomic::AtomicBool::new(false),
             left: std::sync::atomic::AtomicBool::new(false),
+            runnable: std::sync::atomic::AtomicBool::new(true),
             #[cfg(feature = "testing")]
             forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -496,6 +498,19 @@ impl NodeLeases {
             Self::lock(&self.watch).leaving();
         }
         self.wake.notify_one();
+    }
+
+    /// Whether this node may arbitrate for the group while the server is silent: a node that
+    /// cannot run (a phone in the background) never hosts the fallback arbiter, and stops
+    /// hosting it on the next watch round.
+    pub(crate) fn set_runnable(&self, runnable: bool) {
+        self.runnable
+            .store(runnable, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    fn is_runnable(&self) -> bool {
+        self.runnable.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether this device considers the server silent now.
@@ -876,6 +891,9 @@ impl NodeLeases {
         let mut choice = None;
         for (rank, c) in crate::fallback::candidates(m).into_iter().enumerate() {
             if c == me {
+                if !self.is_runnable() {
+                    continue;
+                }
                 if waited >= (self.stagger * rank as u32).as_millis() as u64 {
                     choice = Some(Arbiter::FallbackHost);
                 }

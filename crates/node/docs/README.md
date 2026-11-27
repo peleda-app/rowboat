@@ -21,17 +21,19 @@ Optional: `spam` (default `rowboat-spam-signals`), `category` (default `rowboat-
 
 ## Profiles
 
-| | `Desktop` (and `Server`, with discovery from the table only) | `Test(TestTiming)` |
-| --- | --- | --- |
-| objects | `skein-storage-sealed` over `skein-storage-fs` at `<data_dir>/objects` | the same, in the test's directory |
-| leases and liveness | `baton-lease-cas` over `ControlState`, heartbeat 10 s, time-to-live 30 s | heartbeat as given |
-| signals | `baton-signal-local` | the same |
-| group | `rowboat-group` over `ControlState`; link and pairing endpoints from `rowboat-endpoint-iroh` | the same, network only when `endpoints` is given; pairing steps, handshakes and confirmations get 300 s instead of 60, 10 and 120 s and a failed handshake frees its slot at once, so no real-time deadline decides a test (`rowboat-group` tests both on a paused clock) |
-| keyring | `skein-keyring-local` with a key derived from the master key | the same |
-| providers | `skein-mail-imap`, `skein-send-smtp` | `testing::FakeProviders` (Skein's `FakeMail` and `FakeSender`) |
-| engine | sync every 120 s without push, undo window 10 s | as given (50 ms in `testing::fast`) |
-| follower | `<data_dir>/view/view.sqlite`, polled every 5 s, woken by `heads/{account}` | as given |
-| content | at most 2 renders in flight | the same |
+| | `Desktop` (and `Server`, with discovery from the table only) | `Phone` | `Test(TestTiming)` |
+| --- | --- | --- | --- |
+| objects | `skein-storage-sealed` over `skein-storage-fs` at `<data_dir>/objects` | as desktop | the same, in the test's directory |
+| leases and liveness | `baton-lease-cas` over `ControlState`, heartbeat 10 s, time-to-live 30 s | heartbeat 15 s, time-to-live 45 s; takeover delay 600 s, return delay 150 s | heartbeat as given |
+| signals | `baton-signal-local` | as desktop | the same |
+| group | `rowboat-group` over `ControlState`; link and pairing endpoints from `rowboat-endpoint-iroh` | as desktop | the same, network only when `endpoints` is given; pairing steps, handshakes and confirmations get 300 s instead of 60, 10 and 120 s and a failed handshake frees its slot at once, so no real-time deadline decides a test (`rowboat-group` tests both on a paused clock) |
+| keyring | `skein-keyring-local` with a key derived from the master key | as desktop | the same |
+| providers | `skein-mail-imap`, `skein-send-smtp` | as desktop | `testing::FakeProviders` (Skein's `FakeMail` and `FakeSender`) |
+| engine | sync every 120 s without push, undo window 10 s | sync every 300 s without push, undo window 10 s, shutdown budget 10 s | as given (50 ms in `testing::fast`) |
+| follower | `<data_dir>/view/view.sqlite`, polled every 5 s, woken by `heads/{account}` | polled every 15 s, a replication round every 20 polls | as given |
+| content | at most 2 renders in flight | 1 render in flight | the same |
+
+`Profile::Phone` pairs as class `Phone` unless `NodeBuilder::class` says otherwise, so Baton's order puts it after servers and desktops: it follows first, leads the accounts it added in a group without a server, and takes a silent server's accounts only after its longer takeover delay, when no desktop answers (a desktop of the fixed candidate order is its fallback arbiter while one does). While it cannot run (`Node::set_can_run(false)`, a phone in the background) it hands over what it leads, never hosts the fallback arbiter and stops hosting it on the next watch round. `Node::hand_back(within)` waits at most `within` for that hand-over (nothing led, no worker left) and says whether it finished; it answers `false` at once while the node can run. The app awaits it before the system suspends the phone and before a background task is reported done; `announce_leaving` uses it too. `testing::phone_timing()` is its test profile: `group_timing()` with a takeover delay of 32 heartbeats against the desktop's 16. `tests/phone.rs` runs a phone that follows a desktop and leads only its own account, a phone that takes a silent server's accounts only once the desktop is gone too and hands them back to the returning server, and a phone in the background that never arbitrates, leads once in the foreground and hands back on suspension (`hand_back` refused while it can run, finished with nothing led once it cannot).
 
 ## Data directory, identity and keys
 

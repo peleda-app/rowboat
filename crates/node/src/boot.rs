@@ -75,6 +75,14 @@ pub enum Profile {
     /// The headless server (`apps/rowboat`, one node per tenant): the desktop's timing, IMAP and
     /// SMTP, discovery from the table only (a server never adds accounts itself).
     Server,
+    /// A phone (app MOBILE.md, "The phone node profile"): pairs as `Phone` unless
+    /// [`NodeBuilder::class`] says otherwise, 15 s heartbeats (a lease held by a phone suspended
+    /// without notice lapses within 45 s), syncs every 300 s without push, 15 s follower polls, a
+    /// replication round every 20 polls, a 10 s undo window, a 10 s shutdown budget (the hand-back
+    /// on suspension), one render in flight, and a ten-minute takeover delay so desktops take
+    /// over a silent server's accounts first. While it cannot run ([`Node::set_can_run`]) it
+    /// never arbitrates for the group nor leads.
+    Phone,
     /// Tests: providers from [`NodeBuilder::providers`] (Skein's fakes), fast timing.
     Test(TestTiming),
 }
@@ -84,6 +92,7 @@ impl Profile {
         match self {
             Self::Desktop => "desktop",
             Self::Server => "server",
+            Self::Phone => "phone",
             Self::Test(_) => "test",
         }
     }
@@ -99,19 +108,40 @@ impl Profile {
                 rounds: 150,
                 fallback: None,
             },
+            Self::Phone => TestTiming {
+                heartbeat: Duration::from_secs(15),
+                interval: Duration::from_secs(300),
+                poll: Duration::from_secs(15),
+                undo_ms: 10_000,
+                shutdown: Duration::from_secs(10),
+                rounds: 20,
+                fallback: None,
+            },
             Self::Test(t) => *t,
         }
     }
 
     pub(crate) fn content_workers(&self) -> usize {
-        2
+        match self {
+            Self::Phone => 1,
+            _ => 2,
+        }
     }
 
-    /// The fallback timing by default: a five-minute takeover delay, or two lease times-to-live
-    /// (eight heartbeats each) in the test profile.
+    /// The class a node of this profile pairs as when [`NodeBuilder::class`] was not called.
+    pub(crate) fn default_class(&self) -> NodeClass {
+        match self {
+            Self::Phone => NodeClass::Phone,
+            _ => NodeClass::Desktop,
+        }
+    }
+
+    /// The fallback timing by default: a five-minute takeover delay (ten minutes on a phone), or
+    /// two lease times-to-live (eight heartbeats each) in the test profile.
     pub(crate) fn fallback(&self) -> crate::FallbackTiming {
         match self {
             Self::Desktop | Self::Server => crate::FallbackTiming::after(Duration::from_secs(300)),
+            Self::Phone => crate::FallbackTiming::after(Duration::from_secs(600)),
             Self::Test(t) => t
                 .fallback
                 .unwrap_or_else(|| crate::FallbackTiming::after(t.heartbeat * 16)),
@@ -165,7 +195,7 @@ impl From<StorageError> for BuildError {
 fn default_discovery(profile: Profile) -> Vec<Arc<dyn DiscoverySource>> {
     let mut sources: Vec<Arc<dyn DiscoverySource>> =
         vec![Arc::new(rowboat_discover_table::TableSource)];
-    if profile == Profile::Desktop {
+    if matches!(profile, Profile::Desktop | Profile::Phone) {
         if let Ok(https) = rowboat_discover_net::Https::new() {
             sources.push(Arc::new(
                 rowboat_discover_autoconfig::AutoconfigSource::new(Arc::new(https)),
@@ -194,7 +224,7 @@ pub struct NodeBuilder {
     roots: skein_core::TlsRoots,
     clock: Arc<dyn Clock>,
     endpoints: Option<Arc<dyn Endpoints>>,
-    class: NodeClass,
+    class: Option<NodeClass>,
     on_revoked: Option<RevokedHook>,
     signal: Option<Arc<dyn baton_signal::Signal>>,
     push: Option<Push>,
@@ -337,7 +367,7 @@ impl Node {
             roots: skein_core::TlsRoots::default(),
             clock: Arc::new(SystemClock),
             endpoints: None,
-            class: NodeClass::Desktop,
+            class: None,
             on_revoked: None,
             signal: None,
             push: None,
@@ -387,11 +417,13 @@ impl Node {
 
     /// Announces whether this node can lead now: `false` before a phone is suspended or to
     /// move a server's accounts back to the person's devices; it then hands over what it leads
-    /// at a clean point and takes nothing until set back to `true`. `true` at start.
+    /// at a clean point, takes nothing and never arbitrates for the group while its server is
+    /// silent, until set back to `true`. `true` at start.
     pub fn set_can_run(&self, can_run: bool) {
         self.core
             .can_run
             .store(can_run, std::sync::atomic::Ordering::SeqCst);
+        self.core.arbiter.set_runnable(can_run);
         if let Some(e) = self.core.engine.get() {
             e.set_can_run(can_run);
         }
@@ -551,11 +583,11 @@ impl NodeBuilder {
         self
     }
 
-    /// The class the node pairs as: `Desktop` by default, `Phone` on phones, `Server` for the
-    /// headless server, which is adopted by a member device ([`Node::server_invite`]) instead of
-    /// joining. Once certified, the certificate's class decides the node's lease priority.
+    /// The class the node pairs as: `Desktop` by default, `Phone` with [`Profile::Phone`],
+    /// `Server` for the headless server, which is adopted by a member device
+    /// ([`Node::server_invite`]) instead of joining. Once certified, the certificate's class decides the node's lease priority.
     pub fn class(mut self, class: NodeClass) -> Self {
-        self.class = class;
+        self.class = Some(class);
         self
     }
 
@@ -735,7 +767,7 @@ impl NodeBuilder {
         let state: Arc<dyn StateStore> = Arc::new(ControlState::new(storage.control.clone()));
         let clock = self.clock.clone();
         let now: rowboat_group::Now = Arc::new(move || baton_core::Timestamp(clock.now_ms()));
-        let class = self.class;
+        let class = self.class.unwrap_or_else(|| self.profile.default_class());
         let group_id =
             baton_core::GroupId::new(record.group.clone()).map_err(|_| BuildError::Storage)?;
         let fresh_group = record.v < records::NODE_FORMAT;
@@ -802,10 +834,11 @@ impl NodeBuilder {
             .build();
         let hub = Hub::new();
         let endpoints = self.endpoints.or_else(|| match self.profile {
-            Profile::Desktop | Profile::Server => Some(Arc::new(
+            Profile::Desktop | Profile::Server | Profile::Phone => Some(Arc::new(
                 rowboat_endpoint_iroh::IrohEndpoints::new(baton_link_iroh::IrohConfig::default())
                     .advertise(self.advertise.clone()),
-            ) as Arc<dyn Endpoints>),
+            )
+                as Arc<dyn Endpoints>),
             Profile::Test(_) => None,
         });
         let group = crate::group::NodeGroup::new(
@@ -1170,4 +1203,35 @@ pub(crate) async fn forget_tenant(
     }
     TenantRegistry::new(objects.clone()).remove(tenant).await?;
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_phone_profile_follows_the_mobile_table() {
+        let t = Profile::Phone.timing();
+        assert_eq!(t.heartbeat, Duration::from_secs(15));
+        assert_eq!(t.interval, Duration::from_secs(300));
+        assert_eq!(t.poll, Duration::from_secs(15));
+        assert_eq!(t.undo_ms, 10_000);
+        assert_eq!(t.shutdown, Duration::from_secs(10));
+        assert_eq!(t.poll * t.rounds, Duration::from_secs(300));
+        assert_eq!(Profile::Phone.content_workers(), 1);
+        assert_eq!(Profile::Phone.default_class(), NodeClass::Phone);
+        assert_eq!(Profile::Phone.name(), "phone");
+        let f = Profile::Phone.fallback();
+        assert_eq!(f.takeover, Duration::from_secs(600));
+        assert_eq!(f.return_after, Duration::from_secs(150));
+    }
+
+    #[test]
+    fn a_phone_waits_longer_than_a_desktop_before_taking_a_silent_servers_accounts() {
+        assert!(Profile::Phone.fallback().takeover > Profile::Desktop.fallback().takeover);
+        assert!(Profile::Phone.timing().shutdown < Profile::Desktop.timing().shutdown);
+        assert_eq!(Profile::Desktop.default_class(), NodeClass::Desktop);
+        assert_eq!(Profile::Server.default_class(), NodeClass::Desktop);
+        assert_eq!(Profile::Desktop.content_workers(), 2);
+    }
 }

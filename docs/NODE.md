@@ -77,14 +77,14 @@ node.shutdown().await;             // stops workers, releases every lease
 
 | | Desktop (phase 1) | Test (phase 1) | Phone (app phase 3) | Server (phase 3) |
 | --- | --- | --- | --- | --- |
-| node class | `Desktop` (`node_profile(id, 1, false)`) | `Desktop` | `Phone` | `Server` |
+| node class | `Desktop` (`node_profile(id, 1, false)`) | `Desktop` | `Phone` (built 2026-11-27, `Profile::Phone`) | `Server` |
 | objects | `skein-storage-sealed` over `skein-storage-fs` at `<data_dir>/objects` | `skein-storage-memory` | as desktop | `skein-storage-s3` or files |
-| leases and liveness | `baton-lease-cas` over `ControlState`, heartbeat 10 s, time-to-live 30 s | same, manual clock | same | as configured |
+| leases and liveness | `baton-lease-cas` over `ControlState`, heartbeat 10 s, time-to-live 30 s | same, manual clock | heartbeat 15 s, time-to-live 45 s; takeover delay 600 s; never arbitrates or leads while it cannot run | as configured |
 | signals | `baton-signal-local` | same | same | as configured |
 | keyring | `skein-keyring-local` with the master key from the keystore | same over `keystore-memory` | same | sealed to the group |
 | providers | `skein-mail-imap`, `skein-send-smtp` | `skein_mail::testing::FakeMail`, `skein_send::testing::FakeSender` | as desktop | all |
-| engine interval | 120 s, IDLE watches on, undo window 10 s | 50 ms, undo window configurable | per platform | 300 s |
-| follower | `<data_dir>/view/view.sqlite`, poll 5 s, woken by `heads/{account}` | in a temporary directory | as desktop | none |
+| engine interval | 120 s, IDLE watches on, undo window 10 s | 50 ms, undo window configurable | 300 s, undo window 10 s, shutdown budget 10 s | 300 s |
+| follower | `<data_dir>/view/view.sqlite`, poll 5 s, woken by `heads/{account}` | in a temporary directory | poll 15 s, a replication round every 20 polls | none |
 | content workers | at most 2 renders in flight | `rinse-mail-direct` | 1 | `rinse-mail-process` |
 
 `build` fails with a typed `BuildError` (missing service, data directory not usable, `Locked` when another process holds it, `KeysLost`, see below) and never creates a half-initialized directory: the first run writes the node record last.
