@@ -1,0 +1,25 @@
+[package]
+name = "rowboat-push-send-null"
+description = "A push sender that delivers nothing: for nodes without push and for tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "implementation"
+implements = "rowboat-push-send"
+
+[dependencies]
+rowboat-push-send.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+rowboat-push-send = { workspace = true, features = ["testing"] }
+tokio.workspace = true
+
+[lints]
+workspace = true

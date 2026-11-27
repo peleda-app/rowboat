@@ -303,11 +303,37 @@ pub async fn test_node_as(spec: &Spec) -> Result<TestNode, BuildError> {
     })
 }
 
+/// [`test_node_as`] with the push services the node delivers through.
+pub async fn test_node_as_with_push(
+    spec: &Spec,
+    senders: crate::PushSenders,
+) -> Result<TestNode, BuildError> {
+    let dir = Arc::new(tempfile::tempdir().map_err(|_| BuildError::DataDir)?);
+    let keystore = MemoryKeystore::new();
+    let node = reopen_as_with_push(&dir, &keystore, spec, senders).await?;
+    Ok(TestNode {
+        node,
+        fakes: spec.fakes.clone(),
+        keystore,
+        dir,
+    })
+}
+
 /// Builds and starts the node of `dir` and `keystore` from `spec`.
 pub async fn reopen_as(
     dir: &tempfile::TempDir,
     keystore: &MemoryKeystore,
     spec: &Spec,
+) -> Result<Node, BuildError> {
+    reopen_as_with_push(dir, keystore, spec, crate::PushSenders::default()).await
+}
+
+/// [`reopen_as`] with the push services the node delivers through.
+pub async fn reopen_as_with_push(
+    dir: &tempfile::TempDir,
+    keystore: &MemoryKeystore,
+    spec: &Spec,
+    senders: crate::PushSenders,
 ) -> Result<Node, BuildError> {
     let content: Arc<dyn Content> = Arc::new(rinse_mail_direct::DirectContent::new());
     let ks: Arc<dyn Keystore> = Arc::new(keystore.clone());
@@ -318,6 +344,7 @@ pub async fn reopen_as(
         .content(content)
         .providers(spec.fakes.providers())
         .endpoints(spec.endpoints.clone())
+        .push_senders(senders)
         .class(spec.class);
     if let Some(h) = &spec.on_revoked {
         builder = builder.on_revoked(h.clone());
@@ -555,6 +582,73 @@ impl Node {
             .await
             .ok()?;
         events.first().map(|e| format!("{e:?}"))
+    }
+
+    /// The push pipeline's ledger of `account` on this node: the last page decided, how many
+    /// notification keys it remembers, how many deliveries wait.
+    pub async fn push_ledger_for_tests(
+        &self,
+        account: &rowboat_api::AccountId,
+    ) -> (u64, usize, usize) {
+        let l = crate::push::pipeline::load(&self.core, account.as_str()).await;
+        (l.cursor, l.recent.len(), l.outbox.len())
+    }
+
+    /// Pushes this node delivered, and the devices a push service refused for good (node ids).
+    pub fn push_counters_for_tests(&self) -> (u64, Vec<String>) {
+        let state = self.core.notifier.state.lock().unwrap();
+        let gone = state
+            .unregistered
+            .iter()
+            .filter_map(|b| baton_identity::PublicKey::from_bytes(b).ok())
+            .map(|k| k.node_id().to_string())
+            .collect();
+        (state.delivered, gone)
+    }
+
+    /// Signs a group record as this node and returns its encoding (attack tests).
+    pub fn sign_record_for_tests(
+        &self,
+        key_device: Option<&str>,
+        version: u64,
+        body: Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        let m = self.core.group.membership().unwrap();
+        let key = match key_device {
+            None => rowboat_group::records::RecordKey::NotifyRules,
+            Some(id) => rowboat_group::records::RecordKey::PushRegistration(
+                baton_identity::PublicKey::from_node_id(&baton_core::NodeId::new(id).unwrap())
+                    .unwrap(),
+            ),
+        };
+        rowboat_group::records::GroupRecord::sign(
+            &m.keys().identity,
+            m.group(),
+            &m.genesis_hash(),
+            key,
+            version,
+            self.core.clock.now_ms(),
+            body,
+        )
+        .unwrap()
+        .encode()
+    }
+
+    /// Offers encoded group records to this node as a peer would; returns how many it took.
+    pub async fn take_records_for_tests(&self, records: Vec<Vec<u8>>) -> usize {
+        let m = self.core.group.membership().unwrap();
+        crate::push::ensure_loaded(&self.core).await;
+        let decoded = records
+            .iter()
+            .filter_map(|b| rowboat_group::records::GroupRecord::decode(b).ok())
+            .collect();
+        crate::push::take(&self.core, &m, decoded).await
+    }
+
+    /// Runs one round of the push task now (records exchange and the pipeline's tick).
+    pub async fn push_round_for_tests(&self) {
+        crate::push::exchange_all(&self.core).await;
+        crate::push::pipeline::tick(&self.core).await;
     }
 
     /// This node's own signed head of `account`: `(seq, fence, digest)`.

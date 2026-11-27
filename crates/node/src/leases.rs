@@ -339,7 +339,7 @@ pub(crate) struct NodeLeases {
     listening: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     gaps: Mutex<GapWatch>,
     gaps_loaded: std::sync::atomic::AtomicBool,
-    yielded: Mutex<HashMap<String, (u64, tokio::time::Instant)>>,
+    yielded: Mutex<crate::fallback::Yields>,
     presumed: Mutex<std::collections::BTreeSet<String>>,
     stopped: std::sync::atomic::AtomicBool,
     left: std::sync::atomic::AtomicBool,
@@ -395,7 +395,7 @@ impl NodeLeases {
             listening: tokio::sync::Mutex::new(None),
             gaps: Mutex::new(GapWatch::default()),
             gaps_loaded: std::sync::atomic::AtomicBool::new(false),
-            yielded: Mutex::new(HashMap::new()),
+            yielded: Mutex::default(),
             presumed: Mutex::new(Default::default()),
             stopped: std::sync::atomic::AtomicBool::new(false),
             left: std::sync::atomic::AtomicBool::new(false),
@@ -745,32 +745,28 @@ impl NodeLeases {
     /// Whether `account` is kept from this node because a fallback holder (or a later grant)
     /// holds it: see [`NodeLeases::yield_account`].
     pub(crate) fn is_yielded(&self, account: &str) -> bool {
-        Self::lock(&self.yielded).contains_key(account)
+        Self::lock(&self.yielded).contains(account)
     }
 
     /// Keeps this node from leading `account` until its own journal carries a server's grant to
-    /// another node above `fence` (the holder came back to the server and continued), or for
-    /// three takeover delays: it neither takes nor asks to take the lease meanwhile, and a node
-    /// that leads it gives it up on the engine's next round.
+    /// another node above `fence` (the holder came back to the server and continued), for three
+    /// takeover delays, or until the holder has not shown `fence` for two lease times-to-live
+    /// ([`crate::fallback::Yields`]): it neither takes nor asks to take the lease meanwhile, and a
+    /// node that leads it gives it up on the engine's next round. Called again each time the
+    /// holder shows the fence.
     pub(crate) fn yield_account(&self, account: &str, fence: u64) {
-        let mut y = Self::lock(&self.yielded);
-        let entry = y
-            .entry(account.to_owned())
-            .or_insert((fence, tokio::time::Instant::now()));
-        if fence > entry.0 {
-            *entry = (fence, tokio::time::Instant::now());
-        }
+        Self::lock(&self.yielded).see(account, fence, self.now_ms());
         debug!(%account, fence, "yielding the account to its fallback holder");
     }
 
-    /// Ends the yields whose holder continued under a server's grant, or that expired.
+    /// Ends the yields whose holder continued under a server's grant, went quiet, or that expired.
     pub(crate) async fn refresh_yields(&self) {
-        let entries: Vec<(String, u64, tokio::time::Instant)> = Self::lock(&self.yielded)
-            .iter()
-            .map(|(a, (f, t))| (a.clone(), *f, *t))
-            .collect();
-        for (name, fence, since) in entries {
-            let expired = since.elapsed() >= self.timing.yield_for();
+        let entries = Self::lock(&self.yielded).entries();
+        let yield_ms = self.timing.yield_for().as_millis() as u64;
+        let stale_ms = self.ttl_ms.saturating_mul(2);
+        for (name, fence) in entries {
+            let expired =
+                Self::lock(&self.yielded).expired(&name, self.now_ms(), yield_ms, stale_ms);
             let me = self.group.membership().ok().map(|m| m.node());
             let continued = match AccountId::new(name.as_str()) {
                 Ok(account) => match self.storage.log.signed_head(&self.tenant, &account).await {
@@ -784,7 +780,7 @@ impl NodeLeases {
                 Err(_) => true,
             };
             if expired || continued {
-                Self::lock(&self.yielded).remove(&name);
+                Self::lock(&self.yielded).end(&name);
             }
         }
     }
@@ -985,14 +981,17 @@ impl NodeLeases {
             ok,
             "a head judged by its grant"
         );
+        let refresh = Self::lock(&self.yielded).fence(signed.head.account.as_str())
+            == Some(signed.head.fence.0);
         if ok
             && fallback_grant
             && !in_fallback
             && signer != m.node()
-            && signed.head.fence
-                > self
-                    .floor(&skein_core::coordination::lease_key(&signed.head.account))
-                    .await
+            && (refresh
+                || signed.head.fence
+                    > self
+                        .floor(&skein_core::coordination::lease_key(&signed.head.account))
+                        .await)
         {
             self.yield_account(signed.head.account.as_str(), signed.head.fence.0);
         }

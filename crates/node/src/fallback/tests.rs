@@ -422,3 +422,39 @@ async fn a_revoked_device_never_grants_as_fallback_arbiter() {
         "a grant from a revoked arbiter, even one signed before, is refused"
     );
 }
+
+#[test]
+fn a_yield_ends_once_the_holder_stops_showing_its_fence() {
+    let mut y = Yields::default();
+    y.see("a1", 7, 0);
+    for t in (1_000..20_000).step_by(1_000) {
+        y.see("a1", 7, t);
+        assert!(!y.expired("a1", t, 90_000, 5_000), "still announced at {t}");
+    }
+    assert!(!y.expired("a1", 23_000, 90_000, 5_000));
+    assert!(
+        y.expired("a1", 24_000, 90_000, 5_000),
+        "the holder dropped its journal and went quiet"
+    );
+    y.see("a1", 6, 24_000);
+    assert!(
+        y.expired("a1", 24_000, 90_000, 5_000),
+        "an older fence is no sign of life"
+    );
+    y.see("a1", 8, 24_000);
+    assert!(
+        !y.expired("a1", 24_000, 90_000, 5_000),
+        "a later fence starts again"
+    );
+    for t in (25_000..120_000).step_by(1_000) {
+        y.see("a1", 8, t);
+    }
+    assert!(
+        y.expired("a1", 114_000, 90_000, 5_000),
+        "never longer than the yield"
+    );
+    assert_eq!(y.fence("a1"), Some(8));
+    y.end("a1");
+    assert!(!y.contains("a1"));
+    assert_eq!(y.fence("a1"), None);
+}

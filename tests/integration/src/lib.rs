@@ -25,6 +25,17 @@ pub fn enabled() -> bool {
     std::env::var("ROWBOAT_IT").as_deref() == Ok("1")
 }
 
+/// Prints the in-process nodes' logs at the levels `RUST_LOG` names (nothing when it is unset);
+/// the test harness captures them and shows them for a failed test.
+pub fn logs() {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
+}
+
 /// The test CA the stack's certificates chain to.
 pub fn ca() -> TlsRoots {
     let path = std::env::var("ROWBOAT_IT_CA").expect("ROWBOAT_IT_CA is not set");

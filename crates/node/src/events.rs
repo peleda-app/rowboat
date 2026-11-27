@@ -78,6 +78,7 @@ pub(crate) enum Chore {
     /// Messages arrived after the account's first sync: ask the notification policy.
     Arrived {
         account: AccountId,
+        checkpoint: u64,
         added: Vec<skein_view::Added>,
     },
 }
@@ -106,10 +107,14 @@ impl ViewObserver for Observer {
             was
         };
         if was_synced && !report.rebuilt && report.added.iter().any(|a| !a.seen) {
-            let _ = self.chores.try_send(Chore::Arrived {
+            let sent = self.chores.try_send(Chore::Arrived {
                 account: account.clone(),
+                checkpoint: report.checkpoint,
                 added: report.added.iter().filter(|a| !a.seen).cloned().collect(),
             });
+            if sent.is_err() {
+                tracing::warn!(%account, "the node is behind on arrivals; a page was not notified");
+            }
         }
         if report.messages_added > 0
             || report.head > report.checkpoint

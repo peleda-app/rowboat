@@ -224,6 +224,15 @@ impl Node {
                 spawn_removal(core.clone(), meta.account.clone());
             }
         }
+        tasks.push(tokio::spawn(crate::push::run(
+            core.clone(),
+            tick,
+            match core.profile {
+                crate::Profile::Test(_) => 10,
+                _ => 150,
+            },
+            self.stop.subscribe(),
+        )));
         tasks.push(tokio::spawn(watch_revocation(
             core.clone(),
             self.stop.subscribe(),
@@ -463,8 +472,8 @@ async fn housekeeping(
                         warn!(command = %command, error = %e, "settling a draft failed");
                     }
                 }
-                Some(Chore::Arrived { account, added }) => {
-                    crate::notify::arrived(&core, account, added).await;
+                Some(Chore::Arrived { account, checkpoint, added }) => {
+                    crate::notify::arrived(&core, account, checkpoint, added).await;
                 }
                 None => break,
             },
@@ -573,6 +582,7 @@ async fn remove_now(core: &Core, account: &AccountId) -> Result<u64, rowboat_api
     skein_storage::purge_account(&*core.objects, &core.tenant, &id)
         .await
         .map_err(crate::errors::storage)?;
+    crate::push::forget_account(core, id.as_str()).await;
     {
         let group = skein_core::coordination::group(&core.tenant);
         let key = skein_core::coordination::lease_key(&id);

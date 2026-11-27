@@ -128,6 +128,21 @@ impl FakeMail {
         self.state.lock().unwrap().fetched
     }
 
+    /// Adds a message to an existing `mailbox` with the server's receive time `at`, as an
+    /// `INTERNALDATE` (messages added otherwise are dated near the epoch).
+    pub fn add_received(&self, mailbox: &str, bytes: &[u8], flags: Flags, at: Timestamp) {
+        {
+            let mut st = self.state.lock().unwrap();
+            let mbox = st.boxes.get_mut(mailbox).expect("mailbox exists");
+            let uid = mbox.next_uid;
+            mbox.next_uid += 1;
+            mbox.msgs
+                .insert(uid, (Bytes::copy_from_slice(bytes), flags));
+            mbox.received.insert(uid, at);
+        }
+        self.notify.notify_waiters();
+    }
+
     /// Adds `count` generated messages of about `size` bytes to `mailbox`.
     pub fn fill(&self, mailbox: &str, count: usize, size: usize) {
         let mut st = self.state.lock().unwrap();

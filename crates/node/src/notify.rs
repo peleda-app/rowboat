@@ -16,7 +16,8 @@ use bento_notify::{
 };
 use bento_trust::TrustLevel;
 use rowboat_api::{
-    AccountId, Attention, MAX_NEW_MAIL, MailboxId, MessageId, NewMail, NodeEvent, ThreadId,
+    AccountId, Attention, MAX_NEW_MAIL, MailboxId, MessageId, NewMail, NodeEvent, NotifyRules,
+    ThreadId,
 };
 use skein_view::Added;
 
@@ -39,6 +40,10 @@ pub(crate) struct Arrival {
     pub available: bool,
     pub tags: Vec<String>,
     pub sender_domain: Option<String>,
+    /// The single `From` address, lowercase, when there is exactly one.
+    pub sender_address: Option<String>,
+    /// That sender's display name, when it has one.
+    pub sender_name: Option<String>,
 }
 
 fn folder(role: Option<&str>) -> FolderRole {
@@ -127,23 +132,57 @@ pub(crate) fn settings(account: &str, on: bool, skipped: &[String]) -> NotifySet
     }
 }
 
-/// Decides every arrival of one batch, in order, against `rate`; returns what to publish.
+/// The person's quiet hours in bento's settings.
+pub(crate) fn apply_rules(settings: &mut NotifySettings, rules: &NotifyRules) {
+    settings.quiet_hours = rules
+        .quiet_hours
+        .iter()
+        .map(|q| bento_notify::QuietWindow {
+            days: q.days,
+            start_minute: q.start_minute,
+            end_minute: q.end_minute,
+        })
+        .collect();
+}
+
+/// Whether the person's rules mute `a`.
+pub(crate) fn is_muted(account: &str, a: &Arrival, rules: &NotifyRules) -> bool {
+    rowboat_rules::muted(
+        rules,
+        &rowboat_rules::Facts {
+            account,
+            mailbox: &a.mailbox,
+            sender: a.sender_address.as_deref(),
+            category: a.tags.iter().find_map(|t| t.strip_prefix("category.")),
+            alias: None,
+        },
+    )
+    .is_some()
+}
+
+/// Decides every arrival of one batch, in order, against `rate`; returns what to publish. Mail
+/// the person's rules mute never notifies; the rest is read in the rules' local time.
 pub(crate) fn decide(
     account: &AccountId,
     arrivals: &[Arrival],
     settings: &NotifySettings,
+    rules: &NotifyRules,
     rate: &mut RateState,
     now_ms: i64,
 ) -> Vec<NewMail> {
+    let (weekday, minute) = rules.local_time(now_ms);
     let clock = LocalClock {
         now_ms,
-        weekday: (((now_ms.div_euclid(86_400_000)) + 3).rem_euclid(7)) as u8,
-        minute: (now_ms.rem_euclid(86_400_000) / 60_000) as u16,
+        weekday,
+        minute,
     };
     let person = PersonPrefs::default();
     let presence = PresenceSnapshot::default();
     let mut out = Vec::new();
     for a in arrivals {
+        if is_muted(account.as_str(), a, rules) {
+            continue;
+        }
         let message = notice(account.as_str(), a, now_ms);
         let decision = bento_notify::decide_in_place(
             &NotifyInput {
@@ -184,9 +223,10 @@ pub(crate) fn decide(
     out
 }
 
-/// Reads the added messages of one page, decides and publishes [`NodeEvent::NewMail`]. Unread
-/// arrivals only; a message the database does not hold (yet) is left out.
-pub(crate) async fn arrived(core: &Core, account: AccountId, added: Vec<Added>) {
+/// Reads the added messages of one page (committed at journal `checkpoint`), decides and
+/// publishes [`NodeEvent::NewMail`], and hands the page to the push pipeline. Unread arrivals
+/// only; a message the database does not hold (yet) is left out.
+pub(crate) async fn arrived(core: &Core, account: AccountId, checkpoint: u64, added: Vec<Added>) {
     let Ok(meta) = crate::api::all_metas(core).await.map(|all| {
         all.into_iter()
             .find(|m| m.account == account && !m.removing)
@@ -220,14 +260,17 @@ pub(crate) async fn arrived(core: &Core, account: AccountId, added: Vec<Added>) 
             .filter_map(|a| {
                 let detail = store.message(&id, &a.message).ok().flatten()?;
                 let e = detail.envelope;
-                let sender_domain = match e.from.as_slice() {
-                    [one] => one
-                        .address
-                        .as_deref()
-                        .and_then(|a| a.rsplit_once('@'))
-                        .map(|(_, d)| d.to_ascii_lowercase()),
-                    _ => None,
+                let (sender_address, sender_name) = match e.from.as_slice() {
+                    [one] => (
+                        one.address.as_deref().map(str::to_ascii_lowercase),
+                        one.name.clone().filter(|n| !n.trim().is_empty()),
+                    ),
+                    _ => (None, None),
                 };
+                let sender_domain = sender_address
+                    .as_deref()
+                    .and_then(|a| a.rsplit_once('@'))
+                    .map(|(_, d)| d.to_owned());
                 Some(Arrival {
                     role: roles.get(&a.mailbox).cloned().flatten(),
                     message: e.id,
@@ -239,6 +282,8 @@ pub(crate) async fn arrived(core: &Core, account: AccountId, added: Vec<Added>) 
                     available: e.available,
                     tags: e.tags,
                     sender_domain,
+                    sender_address,
+                    sender_name,
                 })
             })
             .collect::<Vec<_>>()
@@ -248,15 +293,26 @@ pub(crate) async fn arrived(core: &Core, account: AccountId, added: Vec<Added>) 
     if arrivals.is_empty() {
         return;
     }
-    let settings = settings(account.as_str(), meta.notify, &skipped);
+    crate::push::ensure_loaded(core).await;
+    let rules = core
+        .group
+        .membership()
+        .map(|m| core.notifier.rules(&m))
+        .unwrap_or_default();
+    let mut settings = settings(account.as_str(), meta.notify, &skipped);
+    apply_rules(&mut settings, &rules);
     let now = core.clock.now_ms();
     let items = {
         let mut rate = core.notify_rate.lock().unwrap_or_else(|e| e.into_inner());
-        decide(&account, &arrivals, &settings, &mut rate, now)
+        decide(&account, &arrivals, &settings, &rules, &mut rate, now)
     };
     if !items.is_empty() {
-        core.hub.send(NodeEvent::NewMail { account, items });
+        core.hub.send(NodeEvent::NewMail {
+            account: account.clone(),
+            items,
+        });
     }
+    crate::push::pipeline::arrived(core, &account, checkpoint, arrivals).await;
 }
 
 #[cfg(test)]
@@ -281,13 +337,22 @@ mod tests {
             available: true,
             tags: vec!["category.person.direct".into()],
             sender_domain: Some("example.com".into()),
+            sender_address: Some(format!("sender{n}@example.com")),
+            sender_name: Some(format!("Sender {n}")),
         }
     }
 
     fn run(arrivals: &[Arrival], on: bool) -> Vec<NewMail> {
         let mut rate = RateState::default();
         let settings = settings(account().as_str(), on, &[]);
-        decide(&account(), arrivals, &settings, &mut rate, NOW)
+        decide(
+            &account(),
+            arrivals,
+            &settings,
+            &NotifyRules::default(),
+            &mut rate,
+            NOW,
+        )
     }
 
     #[test]
@@ -359,7 +424,17 @@ mod tests {
     fn skipped_mailboxes_never_notify() {
         let mut rate = RateState::default();
         let settings = settings(account().as_str(), true, &["INBOX".into()]);
-        assert!(decide(&account(), &[arrival(1)], &settings, &mut rate, NOW).is_empty());
+        assert!(
+            decide(
+                &account(),
+                &[arrival(1)],
+                &settings,
+                &NotifyRules::default(),
+                &mut rate,
+                NOW
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -372,6 +447,51 @@ mod tests {
             .filter(|n| n.attention == Attention::Alert)
             .count();
         assert!(alerts <= 6, "{alerts} alerts");
+    }
+
+    #[test]
+    fn the_persons_rules_mute_local_notifications_too() {
+        let rules = NotifyRules {
+            muted_senders: vec!["sender1@example.com".into()],
+            muted_categories: vec!["person".into()],
+            ..NotifyRules::default()
+        }
+        .normalized();
+        let mut rate = RateState::default();
+        let settings = settings(account().as_str(), true, &[]);
+        let mut other = arrival(2);
+        other.tags = vec!["category.work.update".into()];
+        let got = decide(
+            &account(),
+            &[arrival(1), other],
+            &settings,
+            &rules,
+            &mut rate,
+            NOW,
+        );
+        assert_eq!(got.len(), 1, "the muted sender and category are left out");
+        assert_eq!(got[0].thread, ThreadId::new(3).unwrap());
+    }
+
+    #[test]
+    fn quiet_hours_make_alerts_silent() {
+        let (_, minute) = NotifyRules::default().local_time(NOW);
+        let rules = NotifyRules {
+            quiet_hours: vec![rowboat_api::QuietHours {
+                days: 0x7f,
+                start_minute: minute.saturating_sub(10),
+                end_minute: (minute + 10).min(1440),
+            }],
+            ..NotifyRules::default()
+        };
+        let mut rate = RateState::default();
+        let mut s = settings(account().as_str(), true, &[]);
+        apply_rules(&mut s, &rules);
+        let got = decide(&account(), &[arrival(1)], &s, &rules, &mut rate, NOW);
+        assert!(
+            got.iter().all(|n| n.attention == Attention::Silent),
+            "{got:?}"
+        );
     }
 
     #[test]

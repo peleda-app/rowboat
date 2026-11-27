@@ -1,0 +1,24 @@
+[package]
+name = "rowboat-push-mock"
+description = "A loopback HTTP server that plays APNs, FCM and UnifiedPush in the push senders' tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "test"
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "rt", "sync", "io-util", "macros"] }
+
+[lints]
+workspace = true

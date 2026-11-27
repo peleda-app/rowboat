@@ -1,0 +1,36 @@
+[package]
+name = "rowboat-push-send-apns"
+description = "Push delivery through Apple Push Notification service: HTTP/2 with token-based (ES256 JWT) authentication"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "implementation"
+implements = "rowboat-push-send"
+
+[dependencies]
+rowboat-push-send.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+jsonwebtoken = { workspace = true, features = ["use_pem"] }
+reqwest = { workspace = true, features = ["http2"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+url.workspace = true
+
+[dev-dependencies]
+rowboat-push-send = { workspace = true, features = ["testing"] }
+rowboat-push-mock.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

@@ -118,9 +118,19 @@ rowboat-endpoint-memory = { path = "crates/endpoint-memory" }
 rowboat-endpoint-iroh = { path = "crates/endpoint-iroh" }
 rowboat-group = { path = "crates/group" }
 rowboat-sync = { path = "crates/sync" }
+rowboat-push = { path = "crates/push" }
+rowboat-rules = { path = "crates/rules" }
+rowboat-push-send = { path = "crates/push-send" }
+rowboat-push-send-null = { path = "crates/push-send-null" }
+rowboat-push-send-link = { path = "crates/push-send-link" }
+rowboat-push-send-apns = { path = "crates/push-send-apns" }
+rowboat-push-send-fcm = { path = "crates/push-send-fcm" }
+rowboat-push-send-unifiedpush = { path = "crates/push-send-unifiedpush" }
+rowboat-push-mock = { path = "crates/push-mock" }
 
 rinse-mail = { path = "../rinse/crates/mail" }
 rinse-mail-direct = { path = "../rinse/crates/mail-direct" }
+rinse-text = { path = "../rinse/crates/text" }
 bento = { path = "../bento/crates/bento" }
 bento-notify = { path = "../bento/crates/notify" }
 bento-category = { path = "../bento/crates/category" }

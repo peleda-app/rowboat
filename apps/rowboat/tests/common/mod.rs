@@ -133,6 +133,7 @@ impl TestHost {
             net: Net::Given(endpoints.clone()),
             store: None,
             roots: None,
+            push_senders: rowboat_node::PushSenders::default(),
         };
         Self {
             dir,

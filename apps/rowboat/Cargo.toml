@@ -21,6 +21,10 @@ test-roots = ["rowboat-node/testing"]
 [dependencies]
 rowboat-api.workspace = true
 rowboat-node.workspace = true
+rowboat-push-send.workspace = true
+rowboat-push-send-apns.workspace = true
+rowboat-push-send-fcm.workspace = true
+rowboat-push-send-unifiedpush.workspace = true
 rowboat-keystore.workspace = true
 rowboat-keystore-file.workspace = true
 rowboat-endpoint.workspace = true

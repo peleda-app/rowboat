@@ -732,8 +732,11 @@ impl Replication {
     /// Takes an offer `peer` sent: refused unless `peer` counts and may lead the account, this
     /// node may lead it and does not, the head verifies as `peer`'s own, it is not below the
     /// offer or the head this node holds (S4), and this node's replica reached it. An offer equal
-    /// to the one held counts as taken. Only then is it stored, sealed as it came, with the
-    /// account record beside it.
+    /// to the one held counts as taken; one under the same head with other state (the holder's
+    /// state moved while its journal did not, such as the notify ledger) replaces it only when
+    /// its export order ([`Offer::seq`]) is higher, and an earlier export arriving late counts as
+    /// taken and changes nothing. Only then is it stored, sealed as it came, with the account
+    /// record beside it.
     pub async fn receive_offer(&self, peer: &PublicKey, offer: Offer) -> Result<(), SyncError> {
         let signed = offer.signed(&self.tenant)?;
         let account = signed.head.account.clone();
@@ -764,10 +767,11 @@ impl Replication {
         if let Some(held) = self.staged(&account).await
             && let Ok(h) = held.signed(&self.tenant)
         {
-            if h.head.digest() == signed.head.digest() && held == offer {
+            let same_head = h.head.digest() == signed.head.digest();
+            if same_head && (held == offer || offer.seq <= held.seq) {
                 return Ok(());
             }
-            if position(&h) >= position(&signed) {
+            if !same_head && position(&h) >= position(&signed) {
                 return Err(SyncError::Unverified);
             }
         }

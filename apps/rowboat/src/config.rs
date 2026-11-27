@@ -68,6 +68,78 @@ pub struct Config {
     /// Test roots for the container suite's image (feature `test-roots`).
     #[serde(default)]
     pub tls: TlsConfig,
+    /// The push services new-mail notifications go out through (PUSH.md). The files named here
+    /// hold the credentials; they are read when `serve` starts, never copied into the
+    /// configuration.
+    #[serde(default)]
+    pub notify: NotifyConfig,
+}
+
+/// The push services of the tenants' nodes; delivery straight over the link to online devices
+/// is always on.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyConfig {
+    /// Apple Push Notification service, token-based.
+    #[serde(default)]
+    pub apns: Option<ApnsSection>,
+    /// Firebase Cloud Messaging HTTP v1.
+    #[serde(default)]
+    pub fcm: Option<FcmSection>,
+    /// UnifiedPush and ntfy endpoints.
+    #[serde(default)]
+    pub unifiedpush: UnifiedPushSection,
+}
+
+/// Where the APNs key is and whose it is.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ApnsSection {
+    /// The `.p8` key file, an absolute path.
+    pub key_path: PathBuf,
+    /// The key's id, 10 characters.
+    pub key_id: String,
+    /// The team id, 10 characters.
+    pub team_id: String,
+    /// The bundle ids pushes may go to; the Peleda app's by default.
+    #[serde(default = "apns_topics")]
+    pub topics: Vec<String>,
+}
+
+fn apns_topics() -> Vec<String> {
+    vec![rowboat_push_send_apns::DEFAULT_TOPIC.to_owned()]
+}
+
+/// Where the FCM service account is.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FcmSection {
+    /// The service account's JSON key file, an absolute path.
+    pub service_account_path: PathBuf,
+    /// The Firebase project, when not the service account's own.
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+/// UnifiedPush delivery.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UnifiedPushSection {
+    /// Delivers to devices' UnifiedPush endpoints (on by default; needs no credentials).
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Allows endpoints on private addresses (a ntfy server on the operator's network).
+    #[serde(default)]
+    pub allow_private: bool,
+}
+
+impl Default for UnifiedPushSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_private: false,
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -441,6 +513,33 @@ impl Config {
                 ));
             }
         }
+        if let Some(a) = &self.notify.apns {
+            let id = |s: &str| s.len() == 10 && s.bytes().all(|b| b.is_ascii_alphanumeric());
+            if !a.key_path.is_absolute() {
+                return Err(invalid("notify.apns.key_path must be an absolute path"));
+            }
+            if !id(&a.key_id) || !id(&a.team_id) {
+                return Err(invalid(
+                    "notify.apns.key_id and team_id are 10 letters or digits",
+                ));
+            }
+            let topic = |t: &String| {
+                !t.is_empty()
+                    && t.len() <= 255
+                    && t.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            };
+            if a.topics.is_empty() || !a.topics.iter().all(topic) {
+                return Err(invalid("notify.apns.topics lists one or more bundle ids"));
+            }
+        }
+        if let Some(f) = &self.notify.fcm
+            && !f.service_account_path.is_absolute()
+        {
+            return Err(invalid(
+                "notify.fcm.service_account_path must be an absolute path",
+            ));
+        }
         tracing_subscriber_filter_ok(&self.logs.filter)?;
         if self.shutdown.handback_secs > 600 {
             return Err(invalid("shutdown.handback_secs is at most 600"));
@@ -529,6 +628,48 @@ mod tests {
         assert!(c.s3.is_none());
         assert!(c.logs.json);
         assert_eq!(c.shutdown.handback(), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn notify_names_key_files_and_checks_them() {
+        let c = Config::parse(MINIMAL).unwrap();
+        assert!(c.notify.apns.is_none() && c.notify.fcm.is_none());
+        assert!(c.notify.unifiedpush.enabled && !c.notify.unifiedpush.allow_private);
+        let c = with(
+            "[notify.apns]\nkey_path = \"/etc/rowboat/AuthKey_TESTKEY001.p8\"\nkey_id = \"TESTKEY001\"\nteam_id = \"TEAMID0001\"\n[notify.fcm]\nservice_account_path = \"/etc/rowboat/fcm.json\"\n[notify.unifiedpush]\nenabled = false\n",
+        )
+        .unwrap();
+        let apns = c.notify.apns.unwrap();
+        assert_eq!(apns.key_id, "TESTKEY001");
+        assert_eq!(apns.topics, vec!["app.peleda.mobile".to_owned()]);
+        let listed = with("[notify.apns]\nkey_path = \"/k.p8\"\nkey_id = \"TESTKEY001\"\nteam_id = \"TEAMID0001\"\ntopics = [\"org.example.mail\"]\n")
+            .unwrap();
+        assert_eq!(
+            listed.notify.apns.unwrap().topics,
+            vec!["org.example.mail".to_owned()]
+        );
+        for bad in ["[]", "[\"\"]", "[\"a b\"]"] {
+            assert!(
+                with(&format!("[notify.apns]\nkey_path = \"/k.p8\"\nkey_id = \"TESTKEY001\"\nteam_id = \"TEAMID0001\"\ntopics = {bad}\n"))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(c.notify.fcm.unwrap().project_id.is_none());
+        assert!(!c.notify.unifiedpush.enabled);
+        assert!(
+            with("[notify.apns]\nkey_path = \"AuthKey.p8\"\nkey_id = \"TESTKEY001\"\nteam_id = \"TEAMID0001\"\n")
+                .is_err()
+        );
+        assert!(
+            with("[notify.apns]\nkey_path = \"/k.p8\"\nkey_id = \"short\"\nteam_id = \"TEAMID0001\"\n")
+                .is_err()
+        );
+        assert!(with("[notify.fcm]\nservice_account_path = \"fcm.json\"\n").is_err());
+        assert!(
+            with("[notify.apns]\nkey = \"inline\"\n").is_err(),
+            "a key never goes inline"
+        );
     }
 
     #[test]

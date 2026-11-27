@@ -13,6 +13,9 @@ The crate is its own workspace outside the root one, on the nightly pinned in `r
 | `group_codes` | what a person scans or types to pair (`rowboat_group::invite`): QR payloads, short codes, pairing addresses; each accepted one round-trips |
 | `group_wire` | pairing messages before and after the key confirmation and group log exchange messages from peers (`rowboat_group::pairing::fuzz_decoders`, `rowboat_group::sync::fuzz_decoders`) |
 | `sync_wire` | head protocol messages and the heads they carry, command protocol messages, remote command payloads, outbox and `cmdkey` records, journal head attestations (versions 1 and 2) and the lease grants they carry, segment locators of fetch requests (`rowboat_sync::heads::fuzz_decoder`, `rowboat_sync::commands::fuzz_decoders`, `rowboat_sync::fuzz_attestation`, `rowboat_sync::fuzz_grant`, `rowboat_sync::fuzz_locator`) |
+| `push_payload` | sealed notifications a device opens (`rowboat_push::open` with a fixed key), their padded plaintext and device push registrations (each accepted one round-trips), and frames of the `push` link protocol (`rowboat_push_send_link::decode_frame`) |
+| `push_records` | signed group records and their exchange messages and stored form from peers (`rowboat_group::records::fuzz_decoders`), and the person's notification rules (`rowboat_rules::NotifyRules::decode`, round trip) |
+| `push_answers` | answers of APNs and FCM (status and error body, FCM's token answer) as the senders classify them (`fuzz_answers`) |
 | `discover_dns` | DNS answers to an SRV question (`rowboat_discover_net::dns::parse_answer`); the id and question are taken from the input so the reader gets past the header; at most 32 records |
 
 Seeds are hand-written files in `corpus/<target>/`. Runs write to `work/<target>/` and crashes to `artifacts/<target>/`; both are ignored by git.

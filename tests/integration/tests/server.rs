@@ -11,7 +11,13 @@ use futures::StreamExt;
 use rowboat_api::{GroupEvent, ListQuery, NodeApi, Scope, Secret};
 use rowboat_integration::*;
 use rowboat_keystore_memory::MemoryKeystore;
-use rowboat_node::{Node, Profile};
+use rowboat_node::{FallbackTiming, Node, Profile, TestTiming};
+
+/// The takeover delay of `Profile::Server` and `Profile::Desktop`. The desktop shares it with the
+/// server: with the test default (16 heartbeats, 4 s) it took the server's start for silence,
+/// led the account under its own fallback grant and dropped that journal again after two of its
+/// delays, while the server, with its own delay, yielded the account to it for three.
+const TAKEOVER: std::time::Duration = std::time::Duration::from_secs(300);
 
 fn compose() -> Command {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -26,9 +32,63 @@ fn compose() -> Command {
     c
 }
 
+/// Prints the server container's logs when the test fails.
+struct ServerLogs;
+
+impl Drop for ServerLogs {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        match compose()
+            .args(["logs", "--no-color", "--timestamps", "rowboat"])
+            .output()
+        {
+            Ok(out) => eprintln!(
+                "--- the server container's logs ---\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) => eprintln!("the server container's logs could not be read: {e}"),
+        }
+    }
+}
+
+/// Whether the running `serve` reports the tenant bound to `group` as running.
+fn runs(group: &str) -> bool {
+    let Ok(out) = compose()
+        .args(["exec", "-T", "rowboat", "rowboat", "status", "--json"])
+        .output()
+    else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok_and(|v| {
+        v["status"]["tenants"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|r| r["group"] == group && r["state"] == "running")
+        })
+    })
+}
+
+/// Freezes the server container for `secs` seconds.
+async fn freeze_server(secs: u64) {
+    let ran = |verb: &str| {
+        compose()
+            .args([verb, "rowboat"])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(ran("pause"), "docker compose pause");
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+    assert!(ran("unpause"), "docker compose unpause");
+}
+
 async fn desktop(dir: &std::path::Path, keystore: &MemoryKeystore) -> Node {
     let node = Node::builder()
-        .profile(Profile::Test(timing()))
+        .profile(Profile::Test(TestTiming {
+            fallback: Some(FallbackTiming::after(TAKEOVER)),
+            ..timing()
+        }))
         .data_dir(dir.join("node"))
         .keystore(Arc::new(keystore.clone()))
         .content(Arc::new(rinse_mail_direct::DirectContent::new()))
@@ -60,6 +120,8 @@ async fn the_server_container_is_adopted_and_takes_the_account_over() {
     if !enabled() {
         return;
     }
+    logs();
+    let _logs = ServerLogs;
     until("the server's health check", 120, async || {
         reqwest::get("http://127.0.0.1:49480/v1/health")
             .await
@@ -142,6 +204,12 @@ async fn the_server_container_is_adopted_and_takes_the_account_over() {
         .unwrap();
     assert!(status.success(), "rowboat invite ended with {status}");
     assert!(rest.iter().any(|l| l.contains("is bound to group")));
+
+    // `rowboat serve` starts a tenant `rowboat invite` bound on its next rescan, up to 5 s later
+    // and longer on a slow runner: the desktop must not take such a gap for a silent server.
+    let group = node.group_id().to_owned();
+    until("the server to run the tenant", 60, async || runs(&group)).await;
+    freeze_server(8).await;
 
     until("the server to hold the lease", 180, async || {
         !node.leads(&account)

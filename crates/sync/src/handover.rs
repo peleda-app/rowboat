@@ -3,7 +3,8 @@
 //! The leaseholder's journal replicates on its own; the rest of what a new holder needs to
 //! continue lives in the holder's control store: the account record, its credentials, the
 //! engine's cursors, state and start markers, the push and status records, the node's own record
-//! of the account (address, display name), the `cmdkey` records and the queued commands. [`export`] collects them into an [`Offer`]: the holder's signed head
+//! of the account (address, display name), the notify pipeline's ledger (the last page decided
+//! and the deliveries not yet made, PUSH.md), the `cmdkey` records and the queued commands. [`export`] collects them into an [`Offer`]: the holder's signed head
 //! in the clear, and the state sealed with the account resource's **secret key** (only nodes with
 //! `lead` hold it) bound to that head, the account and the key epoch. Credentials travel as
 //! plaintext inside the seal: at rest each node keeps them under its own keyring.
@@ -29,7 +30,7 @@ use crate::heads::WireHead;
 /// The link protocol offers travel on.
 pub const HANDOVER_PROTOCOL: &str = "handover";
 /// The offer's wire format version.
-pub const HANDOVER_VERSION: u8 = 1;
+pub const HANDOVER_VERSION: u8 = 2;
 /// The largest sealed state an offer carries.
 pub const MAX_STATE: usize = 32 * 1024 * 1024;
 /// The most records (and, separately, queued commands) one state carries.
@@ -37,7 +38,7 @@ pub const MAX_RECORDS: usize = 100_000;
 const PURPOSE: &str = "rowboat-handover-v1";
 const CREDENTIALS: &str = "credentials";
 const NODE_TREES: [&str; 1] = ["rowboat/cmdkeys"];
-const NODE_RECORDS: [&str; 1] = ["rowboat/accounts"];
+const NODE_RECORDS: [&str; 2] = ["rowboat/accounts", "rowboat/notified"];
 const PAGE: usize = 1000;
 
 #[derive(Serialize, Deserialize)]
@@ -66,6 +67,9 @@ pub struct Offer {
     pub head: WireHead,
     /// The key epoch of the account resource the state is sealed under.
     pub epoch: u64,
+    /// The holder's export order: a later export of the same head carries a higher one. Bound
+    /// into the seal, so a changed one never opens.
+    pub seq: u64,
     /// The account record (provider and settings, no secret), so a node holding the offer can
     /// compete for the lease before it opens anything.
     pub record: Option<Vec<u8>>,
@@ -105,9 +109,10 @@ impl Offer {
     }
 }
 
-fn object(head: &SignedHead, epoch: u64) -> Vec<u8> {
+fn object(head: &SignedHead, epoch: u64, seq: u64) -> Vec<u8> {
     let mut out = head.head.digest().to_vec();
     out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(head.head.account.as_str().as_bytes());
     out
 }
@@ -171,13 +176,15 @@ async fn account_paths(
 /// the account resource's current secret key with the local head read last, so every cursor in
 /// it is at or below that head. Fails with [`SyncError::NotAuthorized`] when this node holds no
 /// secret key of the account, [`SyncError::NotHere`] when it holds no credentials of it (nothing
-/// another node could lead with), [`SyncError::Busy`] when the state breaks a cap.
+/// another node could lead with), [`SyncError::Busy`] when the state breaks a cap. `seq` is the
+/// export order ([`Offer::seq`]): the caller gives each export a higher one than the last.
 pub async fn export(
     tenant: &TenantId,
     local: &Storage,
     keyring: &dyn Keyring,
     membership: &Membership,
     account: &AccountId,
+    seq: u64,
 ) -> Result<Offer, SyncError> {
     let resource = account_resource(account.as_str()).ok_or(SyncError::NotAuthorized)?;
     let epoch = membership
@@ -238,7 +245,7 @@ pub async fn export(
     let plaintext = Zeroizing::new(rowboat_group::wire::encode(&state));
     let sealed = baton_seal::seal(
         &key,
-        baton_seal::Context::new(PURPOSE, &object(&head, epoch)),
+        baton_seal::Context::new(PURPOSE, &object(&head, epoch, seq)),
         &plaintext,
     )
     .map_err(|_| SyncError::Malformed)?;
@@ -254,6 +261,7 @@ pub async fn export(
         v: HANDOVER_VERSION,
         head: WireHead::new(&head, None),
         epoch,
+        seq,
         record,
         sealed,
     })
@@ -279,7 +287,7 @@ pub async fn import(
     let key = keys.secret.ok_or(SyncError::NotAuthorized)?;
     let plaintext = baton_seal::open(
         &key,
-        baton_seal::Context::new(PURPOSE, &object(&head, offer.epoch)),
+        baton_seal::Context::new(PURPOSE, &object(&head, offer.epoch, offer.seq)),
         &offer.sealed,
     )
     .map_err(|_| SyncError::Unverified)?;

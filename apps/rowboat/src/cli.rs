@@ -158,6 +158,52 @@ pub fn deps(config: &Config) -> anyhow::Result<Deps> {
         net: Net::Iroh(settings),
         store,
         roots,
+        push_senders: push_senders(&config.notify)?,
+    })
+}
+
+/// The push services `notify` names, with their credentials read from the files it names.
+pub fn push_senders(
+    notify: &crate::config::NotifyConfig,
+) -> anyhow::Result<rowboat_node::PushSenders> {
+    use rowboat_push_send::PushSender;
+    let apns = match &notify.apns {
+        None => None,
+        Some(a) => Some(Arc::new(
+            rowboat_push_send_apns::ApnsSender::from_config(rowboat_push_send_apns::ApnsConfig {
+                topics: a.topics.clone(),
+                ..rowboat_push_send_apns::ApnsConfig::new(&a.key_path, &a.key_id, &a.team_id)
+            })
+            .map_err(|e| anyhow::anyhow!("notify.apns: {e}"))?,
+        ) as Arc<dyn PushSender>),
+    };
+    let fcm = match &notify.fcm {
+        None => None,
+        Some(f) => Some(Arc::new(
+            rowboat_push_send_fcm::FcmSender::from_config(rowboat_push_send_fcm::FcmConfig {
+                project_id: f.project_id.clone(),
+                ..rowboat_push_send_fcm::FcmConfig::new(&f.service_account_path)
+            })
+            .map_err(|e| anyhow::anyhow!("notify.fcm: {e}"))?,
+        ) as Arc<dyn PushSender>),
+    };
+    let unifiedpush = if notify.unifiedpush.enabled {
+        Some(Arc::new(
+            rowboat_push_send_unifiedpush::UnifiedPushSender::new(
+                rowboat_push_send_unifiedpush::UnifiedPushConfig {
+                    allow_private: notify.unifiedpush.allow_private,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("notify.unifiedpush: {e}"))?,
+        ) as Arc<dyn PushSender>)
+    } else {
+        None
+    };
+    Ok(rowboat_node::PushSenders {
+        apns,
+        fcm,
+        unifiedpush,
     })
 }
 

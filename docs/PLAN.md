@@ -72,12 +72,12 @@ crates/
                      storage, keystore and providers; runs the account workers under leases
   sync/              Skein meets Baton: journal replication, commands to the leaseholder,
                      blob fetch from peers then S3 then refetch
-  push/              the sealed push payload format (moves here from ../app/crates/push)
-  push-send/         contract: deliver a sealed payload to a device
-  push-send-apns/, push-send-fcm/, push-send-unifiedpush/, push-send-gateway/
+  push/              the sealed push payload format and device registrations (built, PUSH.md)
+  push-send/         contract: deliver a sealed payload to a device (built)
+  push-send-apns/, push-send-fcm/, push-send-unifiedpush/, push-send-link/, push-send-null/ (built), push-send-gateway/
   aliases/           contract: alias services
   aliases-simplelogin/, aliases-addy/, aliases-firefox/, aliases-duck/
-  rules/             the person's notification rules (pure)
+  rules/             the person's notification rules (pure; built)
   license/           license certificate format and offline verifier (pure; LICENSING.md)
   licensing/         installed certificates, user counting, status, the license commands
 apps/
@@ -94,7 +94,7 @@ Contracts, crates, errors, tests and docs follow [RULES.md](RULES.md). The app l
 1. **Node on one device.** `rowboat-node` with Skein's engine, local storage, the content worker, Pellet, bento and insight; the app's desktop shell switches to it. Implementation spec: [NODE.md](NODE.md) (IMAP and SMTP accounts by password or app password, spam and categories minimal; the app side is `../app/docs/DESKTOP.md`). Built 2026-11-26 except discovery probes, lazy re-parsing, the integration and live suites; the app's switch to it is next.
 2. **Group and handover.** Pairing, journal replication, commands, peer fetch, priority leases and cooperative handover between desktop and phone; the phone talking to the desktop over iroh; the `activity` signal (ids only, short time-to-live, sealed to the group) that lets the app continue reading or writing on another device (`../app/docs/PLAN.md`, "Continue on another device"), and drafts saved through the owner node every few seconds while typing; losing a device (`../app/docs/PLAN.md`, "Lost or stolen device"): revocation with key rotation, a signed `wipe` command class checked against the roster, OAuth refresh-token revocation for every account the revoked device owned, the revocation seen by the device on any contact with the group, and periodic membership confirmation with a self-lock after a configurable silence. Implementation spec for phases 2 and 3: [GROUP.md](GROUP.md). Built so far: pairing, replication and commands (wave 1); leases across nodes with the server as arbiter, cooperative handover and takeover with the account's state, and revocation notices (wave 2, part 1).
 3. **Server.** `apps/rowboat` multi-tenant, sealed credentials and blobs, S3 optional, refetch for expired blobs. Specified in [GROUP.md](GROUP.md) ("The headless server"). Built so far (wave 2, part 2): the binary with its CLI, tenants bound to their group, keys apart from the sealed data, optional S3, the push receivers and health check, hand-back on shutdown, the container image; not yet: admin through `node-settings` commands, `rowboat license`, the blob cache.
-4. **Push.** The senders, the gateway, deduplication across handovers, the person's rules, and the sealed wipe push as the fastest (never the only) way a revoked device learns of its revocation.
+4. **Push.** The senders, the gateway, deduplication across handovers, the person's rules, and the sealed wipe push as the fastest (never the only) way a revoked device learns of its revocation. Specified in [PUSH.md](PUSH.md). Built 2026-11-27: the payload (`push`), the rules (`rules`), signed group records for rules and registrations, the `push-send` contract with link, UnifiedPush, APNs, FCM and null senders, the notify pipeline with exactly-once across handovers, the server's `[notify]`; not yet: the gateway (`push-send-gateway`, question 85), the wipe push, the app side.
 5. **Aliases.** The four services, alias recognition on incoming mail, replies from aliases, rules per alias.
 6. **Calendars and contacts** through Skein's PIM providers on the same leases.
 7. **Original view and Rinse** routing.

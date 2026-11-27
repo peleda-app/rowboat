@@ -1043,6 +1043,11 @@ impl NodeGroup {
         Ok(())
     }
 
+    /// The group's state store (records of the group kept by this node).
+    pub(crate) fn store(&self) -> Arc<dyn StateStore> {
+        self.store.clone()
+    }
+
     /// Notes that `node` answered this node just now.
     pub(crate) fn saw(&self, node: PublicKey) {
         self.seen

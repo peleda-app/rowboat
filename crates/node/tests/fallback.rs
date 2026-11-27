@@ -7,6 +7,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use baton_lease::NodeClass;
 use futures::StreamExt;
@@ -158,15 +159,23 @@ async fn pair(class: NodeClass) -> Pair {
 }
 
 async fn pair_timed(class: NodeClass, timing: rowboat_node::TestTiming) -> Pair {
+    pair_with(class, timing, timing).await
+}
+
+async fn pair_with(
+    class: NodeClass,
+    device_timing: rowboat_node::TestTiming,
+    server_timing: rowboat_node::TestTiming,
+) -> Pair {
     let memory = MemoryEndpoints::new();
     let endpoints: Arc<dyn Endpoints> = Arc::new(memory.clone());
     let fakes = FakeProviders::new();
     let device_spec = Spec {
-        timing,
+        timing: device_timing,
         ..spec(class, &fakes, &endpoints)
     };
     let server_spec = Spec {
-        timing,
+        timing: server_timing,
         ..spec(NodeClass::Server, &fakes, &endpoints)
     };
     let device = test_node_as(&device_spec).await.unwrap();
@@ -248,6 +257,52 @@ async fn a_stopped_server_hands_its_accounts_to_the_desktop_and_takes_them_back(
     add_mail(&p.fakes, "ada", 5, 1).await;
     shows(&p.device, &p.account, 6).await;
     assert_eq!(p.device.node.fallback_for_tests(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_with_a_shorter_takeover_delay_never_leaves_the_account_unled() {
+    log();
+    let device_timing = rowboat_node::TestTiming {
+        fallback: Some(rowboat_node::FallbackTiming::after(Duration::from_secs(2))),
+        ..group_timing()
+    };
+    let server_timing = rowboat_node::TestTiming {
+        fallback: Some(rowboat_node::FallbackTiming::after(Duration::from_secs(16))),
+        ..group_timing()
+    };
+    let mut p = pair_with(NodeClass::Desktop, device_timing, server_timing).await;
+    let hub = p.memory.hub();
+    hub.partition(&[&[key(&p.server)], &[key(&p.device)]]);
+    let cut = tokio::time::Instant::now();
+    leads(&p.device, &p.account).await;
+    add_mail(&p.fakes, "ada", 3, 1).await;
+    shows(&p.device, &p.account, 4).await;
+    until("the desktop to write under its fallback grant", || async {
+        p.device.node.grant_for_tests(&p.account).await == Some(GrantKind::Fallback)
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_secs(10).saturating_sub(cut.elapsed())).await;
+    p.server.node.kill_for_tests().await;
+    hub.heal();
+    let spec = p.server_spec.clone();
+    reopen(&mut p.server, &spec).await;
+    let started = tokio::time::Instant::now();
+    until("the desktop to stop leading", || async {
+        !p.device.node.leads(&p.account)
+    })
+    .await;
+    until("some node to lead the account", || async {
+        p.server.node.leads(&p.account) || p.device.node.leads(&p.account)
+    })
+    .await;
+    let gap = started.elapsed();
+    assert!(
+        gap < Duration::from_secs(30),
+        "nobody led the account for {gap:?}, longer than the server's grace and a few heartbeats"
+    );
+    add_mail(&p.fakes, "ada", 4, 1).await;
+    shows(&p.device, &p.account, 5).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

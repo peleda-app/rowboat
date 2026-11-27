@@ -1,0 +1,89 @@
+# Push
+
+The server side of push for Peleda v1 ([PLAN.md](PLAN.md), phase 4): the node that leads an account fetches the mail, classifies it, decides with the person's own rules and bento's notification policy what notifies, and sends each of the person's devices a sealed notification, directly over the group's link when the device is online and through its push service otherwise. Built on 2026-11-27; the app side (registering, the notification extensions, showing and deduplicating) is in `../app`. Where this document and the crates disagree, the crates' `docs/README.md` win.
+
+## Crates
+
+| Crate | Kind | Does |
+| --- | --- | --- |
+| `rowboat-push` (`crates/push`) | library | the sealed notification payload, its padding and keys, the device registration |
+| `rowboat-rules` (`crates/rules`) | library | the person's rules: what never notifies, quiet hours, their time zone |
+| `rowboat-group` `records` | library module | signed group records beside the group log, and their exchange |
+| `rowboat-push-send` (`crates/push-send`) | contract | deliver one sealed payload to one device; conformance suite |
+| `rowboat-push-send-link` | implementation | straight to an online device over the node's link |
+| `rowboat-push-send-unifiedpush` | implementation | UnifiedPush and ntfy endpoints over HTTP, self-hostable |
+| `rowboat-push-send-apns` | implementation | APNs, HTTP/2, ES256 provider tokens |
+| `rowboat-push-send-fcm` | implementation | FCM HTTP v1, service account OAuth |
+| `rowboat-push-send-null` | implementation | accepts and drops |
+| `rowboat-push-mock` | test | the loopback HTTP server that plays APNs, FCM and ntfy in tests |
+| `rowboat-node` `push` | library module | records, the notify pipeline, the device side, the API |
+
+## When a notification is produced
+
+A notification is produced for new mail the node that leads the account fetched: Skein's engine journals the arrival, the follower commits it to the mail database page by page, and every committed page that added unread messages after the account's first sync reaches the pipeline with its journal checkpoint (a rebuild and the first sync never count). The node reads what it needs from its own database (mailbox role, flags, the server's receive time, tags written by the spam and category hooks, the single `From` address and display name); no message text reaches the decision.
+
+Each node also shows its own local notifications (`NodeEvent::NewMail`) for what it follows, as before; push is for the devices that do not run, or do not follow the account, at that moment.
+
+## Exactly one node notifies
+
+Only the node that holds the account's lease (GROUP.md) pushes for it, so one device or server notifies for each message. Readers keep the pages they commit (at most 64 per account) in case they lead next.
+
+The **ledger** (`rowboat/notified/{account}` in the leader's control records) holds the journal checkpoint of the last page decided, the 1,024 notification keys decided last and the **outbox** of deliveries decided and not yet made (at most 256; a delivery expires after an hour). A page is decided only when its checkpoint is above the cursor; a message only when its key ([`notify_key`]: the account and the message id, the same on every node and in every mailbox) is not in the ledger. The ledger is written before anything is delivered; a delivery leaves the outbox when it is made, when its device's registration is gone, when it expires, or when the service refuses it for good.
+
+**Handover.** The ledger is one of the records that move with the account's state (`rowboat-sync` handover, `NODE_RECORDS`). On a cooperative handover the holder stops the pipeline for the account (waiting for its current round) before it exports the state, so the offer carries every page it decided and every delivery still owed; the next holder imports it, resumes, decides its own kept pages above the cursor and delivers the outbox. Nothing is decided twice and nothing decided is dropped. Holders also offer their state whenever the ledger changes (the offer's key includes the ledger's generation), and an offer under the same journal head with other state replaces the held one (it used to be refused, which left the next holder with a stale ledger and pushed messages twice: the regression test `a_newer_state_under_the_same_head_replaces_the_held_offer` and the multi-node test below found it).
+
+**The windows that remain**, written down honestly:
+
+- **Takeover from a vanished holder.** The next holder continues from the last offer it received. Pages the vanished holder decided and delivered after that offer are decided again: a device may get a second push for a message. The window is the time between the holder's last offer and its death (offers follow every head and ledger change within a tick, and at least every 20 ticks). Pushes carry a collapse id derived from the key (APNs `apns-collapse-id`, FCM `collapse_key`, Web Push `Topic`), so the push service replaces rather than adds, and the device drops a key it already showed.
+- **Delivered but not recorded.** A crash after a service accepted a push and before the ledger dropped it from the outbox sends it once more after the restart (at least once; the same collapse and device deduplication applies).
+- **A holder with no offer at all** (it leads with its own record and credentials, `can_lead_alone`) starts from its own ledger or none and decides its kept pages again; bento's 24-hour freshness bounds what can push again.
+- **A full chore queue.** The follower hands pages to the node through a bounded queue of 1,024; a page that does not fit is logged and not notified.
+- **Pending pages are in memory.** A reader that restarts and then leads loses the pages it kept; mail of that window does not push if the previous holder had not decided it.
+- **Forked journals.** A deposed writer's dropped tail may have pushed messages the new journal then fetches again; they push again (same deduplication).
+
+## The person's rules
+
+The rules model ([`rowboat-rules`](../crates/rules/docs/README.md)) is what the person can say never notifies, plus when and where:
+
+- senders (an address) and domains (with their subdomains);
+- categories (a class id of bento's taxonomy, or a prefix such as `promo`);
+- accounts and single mailboxes;
+- aliases (reserved; matched once alias recognition exists, phase 5);
+- quiet hours (windows on weekdays) in a fixed UTC offset the app writes again when daylight saving changes.
+
+The node checks the person's mutes first, then asks bento's policy (`bento_notify::decide_in_place`, target phone for push, desktop for local notifications) with the quiet hours and local time from the rules, the account's own notify switch and skipped mailboxes, the folder role, freshness (unread, server receive time within 24 hours and never in the future), spam tags, the category's kind, and trust `unknown` (nothing escalates until authentication facts are stored, question 44). A mute or a rule can only lower attention: a forged `From` gains nothing. Only alerts push; silent updates and digests stay on the devices that see the mail anyway. bento's token buckets (per account, per sender, burst mode) bound how many alerts one node decides; their state lives in memory per node and does not move at a handover.
+
+**Where the rules live.** The rules are one signed group record (key `NotifyRules`) every node of the group holds and applies alike. Baton's group log is generic with a closed set of operations, so the node keeps its own **group records** beside it ([`rowboat_group::records`](../crates/group/docs/README.md)): each signed by the node that wrote it under a context bound to the group id and genesis hash, with a version; the newest per key wins (higher version, then the higher signer key and signature bytes, so every node picks the same one in any order); a record is checked against the group log when it arrives and again on every use, so a record of a node that no longer counts is never applied. Only a device (a desktop or phone certificate that counts) may write the rules; a server never does. Records travel on the `records` link protocol: when they change, and every 150 ticks (10 in tests), the node sends its set to every counting peer and merges the answer. At most 256 records of 64 KiB each.
+
+## What a notification contains
+
+[`rowboat-push`](../crates/push/docs/README.md): the account id, the message id, the category's class id, the sender's display text when bento's show policy allows it (the display name, with the domain beside it for senders that are not aligned; normalized and cut to 64 graphemes), alert or silent, the server's receive time. Never a subject, a body or an address the policy did not allow; the type has no field for them. The app reads everything else from its own database once it opens the message.
+
+**Sealed to the device.** Each payload is sealed to one device's push key (HPKE with X-Wing through `baton-keys`, bound to the device's node key) and padded to 256 or 512 bytes, so the push service (and a push gateway later) sees a device token, a size from two buckets and timing, nothing readable. APNs gets a fixed visible text ("New mail", `mutable-content`) that the notification service extension replaces with what it opens; FCM gets a data-only message; UnifiedPush gets the bytes as the body.
+
+## Device registrations
+
+A device registers with `register_push`: the node keeps a push key in its keystore (`rowboat.push-key`, created on first use), and signs a registration record (key `PushRegistration(<its node key>)`) with the platform (APNs production or sandbox with the app's topic, FCM, UnifiedPush endpoint, or link only), the token and the push public key. Only that device may write its registration; any node that counts may withdraw it with a tombstone at the version of the registration it withdraws (and only while that registration still carries the token the service refused), so the node a push service told that a token is gone withdraws it for everyone while a registration the device renewed meanwhile survives. Removing a device from the group ends its registration at once: records whose device or signer no longer counts are never used and are pruned.
+
+The leader delivers to every live registration except its own device. For each delivery it first tries the link (once), and uses the device's push service when the device is not reachable; a link-only registration waits for the device to come back until the delivery expires.
+
+## Delivery
+
+[`rowboat-push-send`](../crates/push-send/docs/README.md) is the contract; a node is built with the services it holds credentials for (`NodeBuilder::push_senders`, `PushSenders { apns, fcm, unifiedpush }`), the link always on. The headless server reads `[notify]` from its configuration: the APNs `.p8` key file with its key id and team id, the FCM service account file, UnifiedPush on by default (`allow_private` for a ntfy server on the operator's network); the files are read once when `serve` starts and never copied into the configuration. A desktop leader without push services reaches online devices over the link only; sleeping phones need a server, or Peleda's push gateway once it exists (question 85).
+
+**Limits and answers.** Each device has a bucket of 10 pushes refilling one per 6 s; a delivery over it waits. `Unregistered` (APNs 410 or `BadDeviceToken`, FCM `UNREGISTERED`/404, UnifiedPush 404 or 410) withdraws the registration (when it still carries that token) and drops every delivery to that device. `RateLimited` (429, with `Retry-After` or a minute) holds every delivery to that device until then. `Unavailable` and `Offline` retry with exponential backoff (or the service's `Retry-After`), at most 8 times. `TooLarge`, `Rejected`, `Auth` and `Unsupported` drop the delivery and log the kind. At most 32 deliveries per account per round.
+
+## The app's surface
+
+`NodeApi` (documented in [NODE.md](NODE.md), "Push and notification rules"): `notify_rules`, `set_notify_rules`, `register_push`, `unregister_push`, `push_devices`, `push_secret` (the push key for a notification extension that opens pushes while the app is not running), `open_notification`, and `push_events` (sealed notifications that arrived over the link). The reserved command classes are `notify-rules` and `push-register`.
+
+## Tests
+
+- Rules: `rowboat-rules` unit and property tests; the pipeline's `decide` against muted senders, domains, categories, accounts and mailboxes, quiet hours in the rules' time zone, spam, freshness and the account switch, bento's buckets under a flood, once per page and once per ledger; local notifications follow the same mutes and quiet hours.
+- Exactly once across a handover: `crates/node/tests/push.rs` `exactly_one_node_pushes_and_a_handover_neither_repeats_nor_drops` (a desktop, a phone that registered, a server that takes the account and hands it back; every fresh message reaches the phone exactly once, over the link or the FCM stand-ins).
+- The payload never carries a subject or body: `the_sealed_payload_never_carries_a_subject_or_body` and the multi-node test's checks on what the phone opens; the `Notification` type has no field for them.
+- Attacks: forged registrations (another device's, a broken signature, another group's records, a replay of an older registration, a record of a removed device) in `forged_and_replayed_registrations_are_refused` and `rowboat-group` `records` tests; a removed device gets nothing (`a_removed_device_gets_nothing`); hostile payloads, frames and service answers in the crates' tests and fuzz targets; internal UnifiedPush endpoints refused.
+- Services: APNs, FCM and ntfy against `rowboat-push-mock` with every error code of the conformance suite, 410/`UNREGISTERED` removing the registration and 429 backing off (`a_gone_token_is_withdrawn_and_a_rate_limit_is_waited_out` at the node level).
+- Fuzz targets (`fuzz/`): `push_payload`, `push_records`, `push_answers`.
+
+[`notify_key`]: ../crates/push/docs/README.md

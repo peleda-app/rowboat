@@ -228,6 +228,7 @@ pub struct NodeBuilder {
     on_revoked: Option<RevokedHook>,
     signal: Option<Arc<dyn baton_signal::Signal>>,
     push: Option<Push>,
+    push_senders: crate::push::PushSenders,
     view_dir: Option<PathBuf>,
     store: Option<Arc<dyn Objects>>,
     fallback: Option<crate::FallbackTiming>,
@@ -284,6 +285,7 @@ pub(crate) struct Core {
     pub can_run: std::sync::atomic::AtomicBool,
     pub on_revoked: Option<RevokedHook>,
     pub push: Option<Push>,
+    pub notifier: Arc<crate::push::Notifier>,
     pub engine: std::sync::OnceLock<skein_engine::Engine>,
     pub background: crate::tasks::Background,
     pub directory: Arc<FsObjects>,
@@ -297,9 +299,28 @@ pub(crate) struct Core {
     pub led: Mutex<std::collections::BTreeSet<String>>,
     /// Which nodes may lead which account, as the engine asks it.
     pub eligibility: Mutex<crate::leases::Eligibility>,
+    /// The last export order given to an offer of this node's state.
+    pub offer_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Core {
+    /// The next export order: above the last one and at least the clock's Unix milliseconds, so
+    /// it keeps rising across restarts.
+    pub fn next_offer_seq(&self) -> u64 {
+        let now = u64::try_from(self.clock.now_ms()).unwrap_or(0);
+        let order = std::sync::atomic::Ordering::SeqCst;
+        let mut last = self.offer_seq.load(order);
+        loop {
+            let next = now.max(last.saturating_add(1));
+            match self
+                .offer_seq
+                .compare_exchange_weak(last, next, order, order)
+            {
+                Ok(_) => return next,
+                Err(seen) => last = seen,
+            }
+        }
+    }
     /// Whether this node leads `account` now: with shared leases, whether its engine holds the
     /// account's lease; with the local arbiter, whether this node added it.
     pub(crate) fn leads(&self, account: &str) -> bool {
@@ -371,6 +392,7 @@ impl Node {
             on_revoked: None,
             signal: None,
             push: None,
+            push_senders: crate::push::PushSenders::default(),
             view_dir: None,
             store: None,
             fallback: None,
@@ -609,6 +631,13 @@ impl NodeBuilder {
     /// default: accounts are synced every interval.
     pub fn push(mut self, push: Push) -> Self {
         self.push = Some(push);
+        self
+    }
+
+    /// The push services this node delivers notifications through (PUSH.md), besides the link
+    /// to online devices, which is always on. None by default.
+    pub fn push_senders(mut self, senders: crate::push::PushSenders) -> Self {
+        self.push_senders = senders;
         self
     }
 
@@ -898,6 +927,7 @@ impl NodeBuilder {
             .signal
             .unwrap_or_else(|| Arc::new(baton_signal_local::LocalSignal::new()));
         let (chores_tx, chores_rx) = mpsc::channel(1024);
+        let push_group = group.clone();
         let core = Arc::new(Core {
             profile: self.profile,
             node_id,
@@ -931,6 +961,7 @@ impl NodeBuilder {
             can_run: std::sync::atomic::AtomicBool::new(true),
             on_revoked: self.on_revoked,
             push: self.push,
+            notifier: Arc::new(crate::push::Notifier::new(&push_group, self.push_senders)),
             engine: std::sync::OnceLock::new(),
             background: crate::tasks::Background::default(),
             directory,
@@ -938,6 +969,7 @@ impl NodeBuilder {
             replication: std::sync::OnceLock::new(),
             led: Mutex::default(),
             eligibility: Mutex::default(),
+            offer_seq: std::sync::atomic::AtomicU64::new(0),
         });
         let led: std::collections::BTreeSet<String> = crate::api::all_metas(&core)
             .await

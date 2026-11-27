@@ -232,6 +232,45 @@ fn requests_round_trip_and_are_checked_on_decode() {
 }
 
 #[test]
+fn push_requests_round_trip_and_are_checked() {
+    let rules = Request::SetNotifyRules {
+        rules: crate::push::checked_rules(NotifyRules {
+            muted_senders: vec!["news.example.com".into()],
+            ..NotifyRules::default()
+        })
+        .unwrap(),
+    };
+    assert_eq!(decode_request(&encode_request(&rules)).unwrap(), rules);
+    assert_eq!(rules.class().as_str(), "notify-rules");
+    let unsorted = Request::SetNotifyRules {
+        rules: NotifyRules {
+            muted_accounts: vec!["b".into(), "a".into()],
+            ..NotifyRules::default()
+        },
+    };
+    assert_eq!(
+        decode_request(&encode_request(&unsorted)),
+        Err(NodeError::InvalidInput)
+    );
+    let register = Request::RegisterPush {
+        registration: PushRegistrationRequest {
+            platform: PushPlatform::UnifiedPush,
+            token: "https://ntfy.example.com/up1?up=1".into(),
+            topic: None,
+        },
+    };
+    assert_eq!(
+        decode_request(&encode_request(&register)).unwrap(),
+        register
+    );
+    assert_eq!(register.class(), CommandClass::PushRegister);
+    assert_eq!(Request::UnregisterPush.class().as_str(), "push-register");
+    let forged =
+        br#"{"op":"register_push","registration":{"platform":"fcm","token":"a\nb","topic":null}}"#;
+    assert_eq!(decode_request(forged), Err(NodeError::InvalidInput));
+}
+
+#[test]
 fn errors_serialize_as_kinds() {
     let e = NodeError::Throttled {
         retry_after_secs: Some(30),

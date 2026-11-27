@@ -10,6 +10,8 @@
 //!   and attempt limits.
 //! - [`sync`]: the group log exchange between nodes over the node's link (`peleda/group/1`).
 //! - [`notice`]: revocation notices for revoked nodes (`peleda/revoked/1`, B4).
+//! - [`records`]: signed group records beside the log (the notification rules, device push
+//!   registrations) and their exchange (`records`).
 //! - [`wire`]: the length-prefixed, canonically encoded frames the node's link protocols share.
 //!
 //! A library: storage, transports and the person's confirmation arrive as contracts
@@ -19,6 +21,7 @@ pub mod invite;
 mod membership;
 pub mod notice;
 pub mod pairing;
+pub mod records;
 mod resources;
 pub mod sync;
 pub mod wire;

@@ -1,0 +1,30 @@
+[package]
+name = "rowboat-push-send-link"
+description = "Push delivery directly to an online device of the group over the node's link, with no third party"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "implementation"
+implements = "rowboat-push-send"
+
+[dependencies]
+rowboat-push-send.workspace = true
+baton-identity.workspace = true
+baton-link.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["io-util", "time"] }
+
+[dev-dependencies]
+rowboat-push-send = { workspace = true, features = ["testing"] }
+baton-link-memory.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["io-util", "time", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

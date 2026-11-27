@@ -12,6 +12,7 @@ mod error;
 mod events;
 pub mod group;
 mod ids;
+pub mod push;
 pub mod request;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -32,6 +33,10 @@ pub use group::{
 pub use ids::{
     AccountId, CommandId, DraftId, EmailAddress, MAX_ADDRESS, MailboxId, MessageId, Tag, ThreadId,
     is_ulid, plausible_address,
+};
+pub use push::{
+    MailboxMute, NotifyRules, PushDevice, PushEvent, PushEventStream, PushNotification,
+    PushPlatform, PushRegistrationRequest, QuietHours,
 };
 pub use request::{CommandClass, Request, decode_request, encode_request};
 pub use rowboat_discover::{AuthHint, Candidate, Source, UsernameForm};
@@ -252,6 +257,43 @@ pub trait NodeApi: Send + Sync {
     /// Asks the arbiter for each account, so it may take up to its timeout when the arbiter is
     /// silent.
     async fn group_status(&self) -> Result<GroupStatus, NodeError>;
+
+    /// The person's notification rules, as every node of the group applies them (the defaults
+    /// until a device wrote some).
+    async fn notify_rules(&self) -> Result<NotifyRules, NodeError>;
+
+    /// Replaces the person's notification rules for every node of the group: normalized, checked
+    /// ([`push::checked_rules`]), signed by this node and spread to the others. Only a device may
+    /// write them ([`NodeError::Forbidden`] on a server).
+    async fn set_notify_rules(&self, rules: NotifyRules) -> Result<(), NodeError>;
+
+    /// Registers this device for push (replacing its earlier registration): the node keeps the
+    /// device's push key, signs the registration into the group, and every node that leads an
+    /// account delivers to it from then on. [`NodeError::InvalidInput`] when the token breaks its
+    /// platform's form.
+    async fn register_push(
+        &self,
+        registration: PushRegistrationRequest,
+    ) -> Result<PushDevice, NodeError>;
+
+    /// Withdraws this device's push registration from the group; `false` when it had none.
+    async fn unregister_push(&self) -> Result<bool, NodeError>;
+
+    /// The devices of the group registered for push, whose nodes still count.
+    async fn push_devices(&self) -> Result<Vec<PushDevice>, NodeError>;
+
+    /// This device's push secret key, for the platform's notification extension that opens
+    /// pushes while the app is not running; [`NodeError::NotFound`] before [`NodeApi::register_push`].
+    async fn push_secret(&self) -> Result<Secret, NodeError>;
+
+    /// Opens a sealed notification addressed to this device: the account, message, category,
+    /// the sender's display text when the policy shows it, never a subject or body.
+    /// [`NodeError::InvalidInput`] for anything that does not open with this device's key.
+    async fn open_notification(&self, sealed: &[u8]) -> Result<PushNotification, NodeError>;
+
+    /// Sealed notifications delivered to this device over the link, bounded like
+    /// [`NodeApi::events`].
+    fn push_events(&self) -> PushEventStream;
 
     /// A new subscription to the node's events, buffering at most [`EVENT_BUFFER`].
     fn events(&self) -> EventStream;

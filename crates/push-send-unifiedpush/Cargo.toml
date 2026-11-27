@@ -1,0 +1,31 @@
+[package]
+name = "rowboat-push-send-unifiedpush"
+description = "Push delivery to UnifiedPush and ntfy endpoints over HTTP, self-hostable"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "implementation"
+implements = "rowboat-push-send"
+
+[dependencies]
+rowboat-push-send.workspace = true
+async-trait.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+url.workspace = true
+
+[dev-dependencies]
+rowboat-push-send = { workspace = true, features = ["testing"] }
+rowboat-push-mock.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

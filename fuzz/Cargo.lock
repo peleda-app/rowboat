@@ -2695,9 +2695,11 @@ dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
  "js-sys",
+ "pem",
  "serde",
  "serde_json",
  "signature 3.0.0",
+ "simple_asn1",
  "zeroize",
 ]
 
@@ -3263,10 +3265,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "num-traits"
@@ -3455,6 +3476,16 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "pem"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+dependencies = [
+ "base64 0.23.1",
+ "serde_core",
 ]
 
 [[package]]
@@ -4029,6 +4060,10 @@ dependencies = [
  "rowboat-keystore",
  "rowboat-keystore-file",
  "rowboat-node",
+ "rowboat-push-send",
+ "rowboat-push-send-apns",
+ "rowboat-push-send-fcm",
+ "rowboat-push-send-unifiedpush",
  "serde",
  "serde_json",
  "skein-core",
@@ -4054,6 +4089,7 @@ dependencies = [
  "futures",
  "rowboat-discover",
  "rowboat-keystore",
+ "rowboat-rules",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4162,6 +4198,11 @@ dependencies = [
  "rowboat-discover-net",
  "rowboat-group",
  "rowboat-node",
+ "rowboat-push",
+ "rowboat-push-send-apns",
+ "rowboat-push-send-fcm",
+ "rowboat-push-send-link",
+ "rowboat-rules",
  "rowboat-sync",
  "serde_json",
 ]
@@ -4253,6 +4294,10 @@ dependencies = [
  "rowboat-endpoint-iroh",
  "rowboat-group",
  "rowboat-keystore",
+ "rowboat-push",
+ "rowboat-push-send",
+ "rowboat-push-send-link",
+ "rowboat-rules",
  "rowboat-spam",
  "rowboat-spam-signals",
  "rowboat-sync",
@@ -4278,6 +4323,92 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "rowboat-push"
+version = "0.0.0"
+dependencies = [
+ "baton-keys",
+ "blake3",
+ "postcard",
+ "rinse-text",
+ "serde",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "rowboat-push-send"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "rowboat-push",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rowboat-push-send-apns"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "jsonwebtoken",
+ "reqwest",
+ "rowboat-push-send",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rowboat-push-send-fcm"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "jsonwebtoken",
+ "reqwest",
+ "rowboat-push-send",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rowboat-push-send-link"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "baton-identity",
+ "baton-link",
+ "rowboat-push-send",
+ "tokio",
+]
+
+[[package]]
+name = "rowboat-push-send-unifiedpush"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "rowboat-push-send",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rowboat-rules"
+version = "0.0.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4758,6 +4889,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8aea2b78df6bbe38fb98d2c8140ada65fb63a314246a0c38626140dd21c69ff7"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "simple_asn1"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
+dependencies = [
+ "num-bigint",
+ "num-traits",
+ "thiserror 2.0.21",
+ "time",
 ]
 
 [[package]]

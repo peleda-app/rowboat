@@ -1,0 +1,28 @@
+[package]
+name = "rowboat-push"
+description = "The sealed push notification payload and the device push registration of Peleda's node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "library"
+
+[dependencies]
+baton-keys.workspace = true
+blake3.workspace = true
+postcard.workspace = true
+rinse-text.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

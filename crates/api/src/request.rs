@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::NodeError;
 use crate::check;
 use crate::ids::{AccountId, CommandId, DraftId, MailboxId};
+use crate::push::{NotifyRules, PushRegistrationRequest};
 use crate::types::{AccountPatch, AccountSetup, Draft, Targets};
 
 /// Most bytes of an encoded request.
@@ -39,6 +40,10 @@ pub enum CommandClass {
     Send,
     /// `cancel_send`.
     SendCancel,
+    /// `set_notify_rules`.
+    NotifyRules,
+    /// `register_push`, `unregister_push`.
+    PushRegister,
 }
 
 impl CommandClass {
@@ -57,6 +62,8 @@ impl CommandClass {
             Self::Draft => "mail-draft",
             Self::Send => "mail-send",
             Self::SendCancel => "mail-send-cancel",
+            Self::NotifyRules => "notify-rules",
+            Self::PushRegister => "push-register",
         }
     }
 }
@@ -143,6 +150,18 @@ pub enum Request {
         /// The command.
         command: CommandId,
     },
+    /// Replace the person's notification rules.
+    SetNotifyRules {
+        /// The rules.
+        rules: NotifyRules,
+    },
+    /// Register this device for push.
+    RegisterPush {
+        /// The registration.
+        registration: PushRegistrationRequest,
+    },
+    /// Withdraw this device's push registration.
+    UnregisterPush,
 }
 
 impl Request {
@@ -164,6 +183,8 @@ impl Request {
             Self::SaveDraft { .. } | Self::DeleteDraft { .. } => CommandClass::Draft,
             Self::Send { .. } => CommandClass::Send,
             Self::CancelSend { .. } => CommandClass::SendCancel,
+            Self::SetNotifyRules { .. } => CommandClass::NotifyRules,
+            Self::RegisterPush { .. } | Self::UnregisterPush => CommandClass::PushRegister,
         }
     }
 
@@ -181,6 +202,9 @@ impl Request {
             Self::MoveTo { targets, .. } => check::targets_of_one_account(targets),
             Self::SaveDraft { draft } => check::draft(draft),
             Self::Send { draft } => check::sendable(draft),
+            Self::SetNotifyRules { rules } => rules.check().map_err(|_| NodeError::InvalidInput),
+            Self::RegisterPush { registration } => registration.check(),
+            Self::UnregisterPush => Ok(()),
         }
     }
 }

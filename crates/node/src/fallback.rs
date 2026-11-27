@@ -409,5 +409,59 @@ pub(crate) fn admit(
     }
 }
 
+/// The accounts this node yields to a fallback holder: the fence it yielded at, when, and when
+/// the holder last showed that fence (a head it announced or this node judged). A yield ends
+/// after three takeover delays, or once the holder has not shown its fence for `stale_ms`: a
+/// holder that dropped its fallback journal stops announcing it, and keeping the yield then
+/// leaves the account with nobody leading it (question 84).
+#[derive(Debug, Default)]
+pub(crate) struct Yields {
+    held: HashMap<String, (u64, u64, u64)>,
+}
+
+impl Yields {
+    /// The holder of `account` showed `fence` at `now_ms`; a higher fence starts the yield again.
+    pub(crate) fn see(&mut self, account: &str, fence: u64, now_ms: u64) {
+        let entry = self
+            .held
+            .entry(account.to_owned())
+            .or_insert((fence, now_ms, now_ms));
+        if fence > entry.0 {
+            *entry = (fence, now_ms, now_ms);
+        } else if fence == entry.0 {
+            entry.2 = now_ms;
+        }
+    }
+
+    /// The fence `account` is yielded at.
+    pub(crate) fn fence(&self, account: &str) -> Option<u64> {
+        self.held.get(account).map(|(f, _, _)| *f)
+    }
+
+    pub(crate) fn contains(&self, account: &str) -> bool {
+        self.held.contains_key(account)
+    }
+
+    /// Every yield as `(account, fence)`.
+    pub(crate) fn entries(&self) -> Vec<(String, u64)> {
+        self.held
+            .iter()
+            .map(|(a, (f, _, _))| (a.clone(), *f))
+            .collect()
+    }
+
+    /// Whether the yield of `account` ran out at `now_ms`: held for `yield_ms`, or not shown for
+    /// `stale_ms`.
+    pub(crate) fn expired(&self, account: &str, now_ms: u64, yield_ms: u64, stale_ms: u64) -> bool {
+        self.held.get(account).is_none_or(|(_, since, seen)| {
+            now_ms.saturating_sub(*since) >= yield_ms || now_ms.saturating_sub(*seen) >= stale_ms
+        })
+    }
+
+    pub(crate) fn end(&mut self, account: &str) {
+        self.held.remove(account);
+    }
+}
+
 #[cfg(test)]
 mod tests;

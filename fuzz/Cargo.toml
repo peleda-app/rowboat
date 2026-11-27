@@ -22,6 +22,11 @@ rowboat-discover-net = { path = "../crates/discover-net" }
 rowboat-group = { path = "../crates/group" }
 rowboat-sync = { path = "../crates/sync" }
 rowboat = { path = "../apps/rowboat" }
+rowboat-push = { path = "../crates/push" }
+rowboat-rules = { path = "../crates/rules" }
+rowboat-push-send-link = { path = "../crates/push-send-link" }
+rowboat-push-send-apns = { path = "../crates/push-send-apns" }
+rowboat-push-send-fcm = { path = "../crates/push-send-fcm" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -86,6 +91,27 @@ bench = false
 [[bin]]
 name = "server_records"
 path = "fuzz_targets/server_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "push_payload"
+path = "fuzz_targets/push_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "push_records"
+path = "fuzz_targets/push_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "push_answers"
+path = "fuzz_targets/push_answers.rs"
 test = false
 doc = false
 bench = false

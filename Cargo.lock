@@ -4819,6 +4819,10 @@ dependencies = [
  "rowboat-keystore-file",
  "rowboat-keystore-memory",
  "rowboat-node",
+ "rowboat-push-send",
+ "rowboat-push-send-apns",
+ "rowboat-push-send-fcm",
+ "rowboat-push-send-unifiedpush",
  "serde",
  "serde_json",
  "skein-core",
@@ -4848,6 +4852,7 @@ dependencies = [
  "proptest",
  "rowboat-discover",
  "rowboat-keystore",
+ "rowboat-rules",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5032,6 +5037,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tracing-subscriber",
  "ulid",
 ]
 
@@ -5127,6 +5133,11 @@ dependencies = [
  "rowboat-group",
  "rowboat-keystore",
  "rowboat-keystore-memory",
+ "rowboat-push",
+ "rowboat-push-send",
+ "rowboat-push-send-link",
+ "rowboat-push-send-null",
+ "rowboat-rules",
  "rowboat-spam",
  "rowboat-spam-signals",
  "rowboat-sync",
@@ -5155,6 +5166,123 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroize",
+]
+
+[[package]]
+name = "rowboat-push"
+version = "0.0.0"
+dependencies = [
+ "baton-keys",
+ "blake3",
+ "postcard",
+ "proptest",
+ "rinse-text",
+ "serde",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "rowboat-push-mock"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "tokio",
+]
+
+[[package]]
+name = "rowboat-push-send"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "proptest",
+ "rowboat-push",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rowboat-push-send-apns"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "jsonwebtoken",
+ "rcgen",
+ "reqwest",
+ "rowboat-push-mock",
+ "rowboat-push-send",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rowboat-push-send-fcm"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "jsonwebtoken",
+ "rcgen",
+ "reqwest",
+ "rowboat-push-mock",
+ "rowboat-push-send",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rowboat-push-send-link"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "baton-identity",
+ "baton-link",
+ "baton-link-memory",
+ "futures",
+ "rowboat-push-send",
+ "tokio",
+]
+
+[[package]]
+name = "rowboat-push-send-null"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "rowboat-push-send",
+ "tokio",
+]
+
+[[package]]
+name = "rowboat-push-send-unifiedpush"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "rowboat-push-mock",
+ "rowboat-push-send",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rowboat-rules"
+version = "0.0.0"
+dependencies = [
+ "postcard",
+ "proptest",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

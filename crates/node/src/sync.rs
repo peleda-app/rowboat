@@ -239,7 +239,7 @@ pub(crate) async fn run(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut announced: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut offered: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut offered: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
     let mut ticks: u32 = 0;
     let mut interval = tokio::time::interval(tick);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -354,7 +354,7 @@ async fn fallback_tails(core: &Core, replication: &rowboat_sync::Replication) {
 /// round (every 20 ticks at least). Never while a worker of the account runs without the lease
 /// (it took it under an arbiter that changed since): a node that took the offer could lead while
 /// that worker still acts.
-async fn offer_states(core: &Core, offered: &mut BTreeMap<String, (u64, u64)>, round: bool) {
+async fn offer_states(core: &Core, offered: &mut BTreeMap<String, (u64, u64, u64)>, round: bool) {
     let me = core.group.membership().map(|m| m.node()).ok();
     let Ok(records) = core.accounts.list(&core.tenant).await else {
         return;
@@ -369,7 +369,13 @@ async fn offer_states(core: &Core, offered: &mut BTreeMap<String, (u64, u64)>, r
             .as_deref()
             .and_then(|a| rowboat_sync::attestation_signer(&head.head, a).ok())
             .is_some_and(|s| Some(s) == me);
-        let at = (head.head.seq.0, head.head.fence.0);
+        let at = (
+            head.head.seq.0,
+            head.head.fence.0,
+            core.notifier
+                .generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
         if !mine || (!round && offered.get(account.as_str()) == Some(&at)) {
             continue;
         }

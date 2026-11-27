@@ -48,6 +48,8 @@ pub struct Deps {
     pub store: Option<StoreFactory>,
     /// Extra roots for the mail providers (feature `test-roots`).
     pub roots: Option<skein_core::TlsRoots>,
+    /// The push services notifications go out through.
+    pub push_senders: rowboat_node::PushSenders,
 }
 
 /// What an invite shows the operator.
@@ -187,7 +189,8 @@ impl Tenants {
             .keystore(keystore)
             .content(self.deps.content.clone())
             .class(NodeClass::Server)
-            .endpoints(endpoints);
+            .endpoints(endpoints)
+            .push_senders(self.deps.push_senders.clone());
         if let Some(p) = &self.deps.providers {
             builder = builder.providers(p.clone());
         }

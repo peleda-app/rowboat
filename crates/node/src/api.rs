@@ -1602,6 +1602,44 @@ impl NodeApi for Api {
         Ok(GroupStatus { server, leaders })
     }
 
+    async fn notify_rules(&self) -> Result<rowboat_api::NotifyRules, NodeError> {
+        crate::push::rules(self.core()).await
+    }
+
+    async fn set_notify_rules(&self, rules: rowboat_api::NotifyRules) -> Result<(), NodeError> {
+        crate::push::set_rules(self.core(), rules).await
+    }
+
+    async fn register_push(
+        &self,
+        registration: rowboat_api::PushRegistrationRequest,
+    ) -> Result<rowboat_api::PushDevice, NodeError> {
+        crate::push::register(self.core(), registration).await
+    }
+
+    async fn unregister_push(&self) -> Result<bool, NodeError> {
+        crate::push::unregister(self.core()).await
+    }
+
+    async fn push_devices(&self) -> Result<Vec<rowboat_api::PushDevice>, NodeError> {
+        crate::push::devices(self.core()).await
+    }
+
+    async fn push_secret(&self) -> Result<rowboat_api::Secret, NodeError> {
+        crate::push::secret(self.core()).await
+    }
+
+    async fn open_notification(
+        &self,
+        sealed: &[u8],
+    ) -> Result<rowboat_api::PushNotification, NodeError> {
+        crate::push::open(self.core(), sealed).await
+    }
+
+    fn push_events(&self) -> rowboat_api::PushEventStream {
+        self.core().notifier.subscribe()
+    }
+
     fn group_events(&self) -> GroupEventStream {
         self.core().group.subscribe()
     }

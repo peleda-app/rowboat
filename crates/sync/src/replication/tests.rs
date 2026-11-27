@@ -23,6 +23,8 @@ use skein_storage_memory::MemoryObjects;
 use skein_storage_tiered::Tiered;
 
 use super::*;
+
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 use crate::{About, Caught, NodeAttestor, PeerTier, Peers, Settled, SyncError, attest};
 
 const T0: i64 = 1_800_000_000_000;
@@ -1404,9 +1406,16 @@ async fn an_offer_moves_the_state_sealed_until_the_next_holder_opens_it() {
     let ring_b = keyring(&w.b, 2);
     holder_state(&w, &ring_a).await;
     write(&w.a, &w.account, 1, 6, 3, 1).await;
-    let offer = crate::handover::export(&tenant(), &w.a.local, &ring_a, &w.a.m, &w.account)
-        .await
-        .unwrap();
+    let offer = crate::handover::export(
+        &tenant(),
+        &w.a.local,
+        &ring_a,
+        &w.a.m,
+        &w.account,
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+    )
+    .await
+    .unwrap();
     assert!(
         !offer.sealed.windows(12).any(|x| x == b"hunter2-test"),
         "credentials travel sealed"
@@ -1470,19 +1479,109 @@ async fn an_offer_moves_the_state_sealed_until_the_next_holder_opens_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_state_under_the_same_head_replaces_the_held_offer() {
+    let w = world().await;
+    let ring_a = keyring(&w.a, 1);
+    holder_state(&w, &ring_a).await;
+    write(&w.a, &w.account, 1, 4, 2, 1).await;
+    let first = crate::handover::export(
+        &tenant(),
+        &w.a.local,
+        &ring_a,
+        &w.a.m,
+        &w.account,
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+    )
+    .await
+    .unwrap();
+    put(
+        &w.a,
+        &format!("rowboat/notified/{}", w.account),
+        b"decided-more",
+    )
+    .await;
+    let second = crate::handover::export(
+        &tenant(),
+        &w.a.local,
+        &ring_a,
+        &w.a.m,
+        &w.account,
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.head, second.head, "the journal did not move");
+    assert_ne!(first, second);
+    w.b.r.receive_offer(&w.a.m.node(), first).await.unwrap();
+    w.b.r
+        .receive_offer(&w.a.m.node(), second.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        w.b.r.staged(&w.account).await,
+        Some(second),
+        "the holder's latest state is what the next holder continues from"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_state_under_the_same_head_never_replaces_a_newer_one() {
+    let w = world().await;
+    let ring_a = keyring(&w.a, 1);
+    holder_state(&w, &ring_a).await;
+    write(&w.a, &w.account, 1, 4, 2, 1).await;
+    let first = crate::handover::export(&tenant(), &w.a.local, &ring_a, &w.a.m, &w.account, 10)
+        .await
+        .unwrap();
+    put(
+        &w.a,
+        &format!("rowboat/notified/{}", w.account),
+        b"decided-more",
+    )
+    .await;
+    let second = crate::handover::export(&tenant(), &w.a.local, &ring_a, &w.a.m, &w.account, 11)
+        .await
+        .unwrap();
+    w.b.r
+        .receive_offer(&w.a.m.node(), second.clone())
+        .await
+        .unwrap();
+    let _ = w.b.r.receive_offer(&w.a.m.node(), first).await;
+    assert_eq!(
+        w.b.r.staged(&w.account).await,
+        Some(second),
+        "a late send of an earlier export leaves the latest state staged"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forged_stale_and_unauthorized_offers_are_refused() {
     let w = world().await;
     let ring_a = keyring(&w.a, 1);
     let ring_b = keyring(&w.b, 2);
     holder_state(&w, &ring_a).await;
     write(&w.a, &w.account, 1, 4, 2, 1).await;
-    let old = crate::handover::export(&tenant(), &w.a.local, &ring_a, &w.a.m, &w.account)
-        .await
-        .unwrap();
+    let old = crate::handover::export(
+        &tenant(),
+        &w.a.local,
+        &ring_a,
+        &w.a.m,
+        &w.account,
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+    )
+    .await
+    .unwrap();
     write(&w.a, &w.account, 5, 2, 2, 2).await;
-    let newer = crate::handover::export(&tenant(), &w.a.local, &ring_a, &w.a.m, &w.account)
-        .await
-        .unwrap();
+    let newer = crate::handover::export(
+        &tenant(),
+        &w.a.local,
+        &ring_a,
+        &w.a.m,
+        &w.account,
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+    )
+    .await
+    .unwrap();
     let c = third(&w).await;
     assert_eq!(
         w.b.r.receive_offer(&c.m.node(), newer.clone()).await,
@@ -1552,9 +1651,16 @@ async fn forged_stale_and_unauthorized_offers_are_refused() {
         .await
         .unwrap();
     put(&c, &path, &sealed).await;
-    let from_c = crate::handover::export(&tenant(), &c.local, &ring_c, &c.m, &w.account)
-        .await
-        .unwrap();
+    let from_c = crate::handover::export(
+        &tenant(),
+        &c.local,
+        &ring_c,
+        &c.m,
+        &w.account,
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+    )
+    .await
+    .unwrap();
     w.a.m.revoke(&c.m.node()).await.unwrap();
     let entries = w.a.m.with_log(|l| l.entries().to_vec());
     w.b.m.apply_remote(entries).await.unwrap();
@@ -1564,7 +1670,15 @@ async fn forged_stale_and_unauthorized_offers_are_refused() {
         "a revoked node cannot hand anything over"
     );
     assert_eq!(
-        crate::handover::export(&tenant(), &w.b.local, &ring_b, &w.b.m, &w.account).await,
+        crate::handover::export(
+            &tenant(),
+            &w.b.local,
+            &ring_b,
+            &w.b.m,
+            &w.account,
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        )
+        .await,
         Err(SyncError::NotHere),
         "a node without credentials has nothing to hand over"
     );

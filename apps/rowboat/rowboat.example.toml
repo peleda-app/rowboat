@@ -39,3 +39,17 @@ json = true
 
 [shutdown]
 handback_secs = 15           # how long a stopping tenant waits for devices to take its accounts
+
+# New-mail notifications to the person's devices (PUSH.md). Online devices always get them over
+# the link; these services reach devices that sleep. The files hold the credentials and are read
+# when `serve` starts; nothing secret goes into this file.
+# [notify.apns]
+# key_path = "/secrets/push/AuthKey_ABCDE12345.p8"
+# key_id = "ABCDE12345"
+# team_id = "TEAM123456"
+# topics = ["app.peleda.mobile"]   # bundle ids pushes may go to; others are refused
+# [notify.fcm]
+# service_account_path = "/secrets/push/fcm-service-account.json"
+[notify.unifiedpush]
+enabled = true
+allow_private = false        # true lets devices use a ntfy server on a private address

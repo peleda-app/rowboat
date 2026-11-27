@@ -135,6 +135,7 @@ impl LeaseHooks for NodeHooks {
                 }
             }
         }
+        crate::push::pipeline::resume(&core, account.as_str());
         if let Ok(id) = rowboat_api::AccountId::new(account.as_str())
             && let Some(mut meta) = crate::api::meta_of(&core, &id).await
             && meta.owner.is_some()
@@ -154,6 +155,7 @@ impl LeaseHooks for NodeHooks {
         if tenant != &core.tenant || !core.arbiter.shared() {
             return;
         }
+        crate::push::pipeline::stop(&core, account.as_str()).await;
         offer(&core, account).await;
         info!(%account, fence = lease.fence.0, "handed the account over");
     }
@@ -171,6 +173,7 @@ pub(crate) async fn offer(core: &Core, account: &AccountId) -> usize {
         &*core.keyring,
         &membership,
         account,
+        core.next_offer_seq(),
     )
     .await
     {

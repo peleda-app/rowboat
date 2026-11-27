@@ -168,6 +168,8 @@ Both hooks are synchronous, CPU-bound contracts (MOD-5) over `rinse_mail::Render
 
 The observer hands the node every message a committed page added once the account's first sync finished before that page (pages of a rebuild never count), unread arrivals only. The node reads each one's envelope, mailbox role and tags from the database and asks `bento_notify::decide_in_place` for a desktop decision with stored values only: the folder from the role, freshness (unread, with a receive time from the server, and received at most 24 hours before the node's clock and never after it, so a message moved into the inbox or listed late does not notify and no sender-written `Date` makes mail fresh), `spam.junk` as a tagged spam action and `spam.suspicious` as a suspicious score (a message the content pipeline refused, stored unavailable, counts as suspicious too, so it is at most silent), the kind from the category's taxonomy hint (`notification` when there is none), trust `unknown` (nothing is escalated until authentication facts are stored), no presence (desktops never defer). The settings are bento's defaults (`Important`) with the account `Off` when its `notify` switch is off and its skipped mailboxes excluded; the rate state lives in memory per node. Alerts the policy coalesced (rate limits, bursts) become `silent`; `none` and `digest` are dropped. One `NewMail` event per batch carries ids and the decision only; the app reads sender and subject itself.
 
+Since 2026-11-27 the person's rules (docs/PUSH.md, "The person's rules") apply here too: mail they mute never notifies, and their quiet hours and time zone feed bento's policy. The same page then goes to the push pipeline ("Push and notification rules" below).
+
 The app shows tags as filters and badges only; a tag never moves, deletes or hides a message in phase 1.
 
 ## The mail database
@@ -268,10 +270,27 @@ When nothing is found, the app asks for host, port and security by hand; `add_ac
 | `MessagesChanged { account, mailboxes }` | memberships, flags or messages changed in these mailboxes (`mailboxes` empty means many) |
 | `CommandSettled { account, command, outcome }` | `applied`, `failed { reason }`, `conflict`, `uncertain`, `cancelled` |
 | `SendSettled { account, command, outcome }` | `sent { refused }`, `failed { reason }`, `uncertain`, `waiting { due_at }` |
-| `NewMail { account, items }` | bento's notification policy wants arrivals shown: each item is a message, its thread and mailbox, `alert` or `silent`, and whether the sender's name and the subject may be shown; at most 64 per event (see "Notifications") |
+| `NewMail { account, items }` | bento's notification policy (after the person's mutes and quiet hours) wants arrivals shown: each item is a message, its thread and mailbox, `alert` or `silent`, and whether the sender's name and the subject may be shown; at most 64 per event (see "Notifications") |
 | `Lagged { missed }` | the subscriber fell behind |
 
 Sources: the `ViewObserver` (messages, mailboxes, outcomes, progress), the status reads (health), the node itself (accounts, waiting sends).
+
+## Push and notification rules
+
+Built 2026-11-27, specified in [PUSH.md](PUSH.md). The calls the app uses:
+
+| Operation | Does | Class |
+| --- | --- | --- |
+| `notify_rules()` | the person's rules as every node of the group applies them; the defaults until a device wrote some | |
+| `set_notify_rules(rules)` | normalizes and checks the rules (`push::checked_rules`: `InvalidInput` when they still break a rule), signs them as this node's group record and spreads them; `Forbidden` on a server | `notify-rules` |
+| `register_push(registration)` | `PushRegistrationRequest { platform, token, topic }`: creates the device's push key in the keystore on first use (`rowboat.push-key`), checks the token's form for the platform (`InvalidInput`), signs the registration into the group and returns the `PushDevice`; registering again replaces it | `push-register` |
+| `unregister_push()` | withdraws this device's registration (a tombstone record); `false` when it had none | `push-register` |
+| `push_devices()` | the registered devices whose nodes still count: node id, platform, when, whether it is this node | |
+| `push_secret()` | the push secret key for the platform's notification extension (it opens pushes while the app is not running: the app stores it where the extension can read it); `NotFound` before `register_push` | |
+| `open_notification(sealed)` | opens a payload sealed for this device: `PushNotification { account, message, category, sender, alert, received_at }`, never a subject or body; `InvalidInput` for anything else (at most 4,096 bytes) | |
+| `push_events()` | a bounded stream (64) of `PushEvent::Received { sealed }` for notifications another node delivered over the link (they opened with this device's key before they were offered) and `Lagged` | |
+
+The app shows each `(account, message)` once, whether it arrives as `NewMail`, as a push through the platform or over the link, and keeps the keys it showed (`rowboat_push::notify_key`). The node takes push services from `NodeBuilder::push_senders`; a device usually has none and is reached over the link, by UnifiedPush, or through a server that holds APNs and FCM credentials.
 
 ## Baton in phase 1
 

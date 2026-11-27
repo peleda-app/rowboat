@@ -18,6 +18,7 @@ testing = ["dep:tokio"]
 [dependencies]
 rowboat-discover.workspace = true
 rowboat-keystore.workspace = true
+rowboat-rules.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 data-encoding.workspace = true
