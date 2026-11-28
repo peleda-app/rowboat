@@ -5,7 +5,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use skein_core::{BlobHash, CommandBody, Credentials, Flags, ItemRef, MailboxRole};
 use skein_mail::testing::{conformance, write_conformance};
-use skein_mail::{Cursor, MailChange, MailError, MailProvider, MailSession, WriteOutcome};
+use skein_mail::{
+    Cursor, MailChange, MailError, MailProvider, MailSession, Refetched, WriteOutcome,
+};
 
 use crate::fake::{FakeGmail, TOKEN};
 use crate::*;
@@ -1100,4 +1102,96 @@ async fn manages_user_labels() {
             .await,
         Err(MailError::MailboxNotFound)
     ));
+}
+
+#[tokio::test]
+async fn refetches_by_id_and_refuses_other_bytes() {
+    let fake = FakeGmail::start().await;
+    let receipts = fake.add_label("Receipts");
+    let one = fake.insert(&msg(1), &["INBOX", &receipts]);
+    let two = fake.insert(&msg(2), &["INBOX"]);
+    let mut s = provider(&fake).connect().await.unwrap();
+    assert!(s.capabilities().await.unwrap().refetch);
+    let expected = BlobHash::of(&msg(1));
+
+    assert_eq!(
+        s.refetch("INBOX", &item(&one), &expected).await.unwrap(),
+        Refetched::Bytes(Bytes::from(msg(1)))
+    );
+    assert_eq!(
+        s.refetch(&receipts, &item(&one), &expected).await.unwrap(),
+        Refetched::Bytes(Bytes::from(msg(1)))
+    );
+    assert_eq!(
+        s.refetch("Label_404", &item(&one), &expected)
+            .await
+            .unwrap(),
+        Refetched::Bytes(Bytes::from(msg(1))),
+        "a message whose label is gone is found through All Mail"
+    );
+    assert_eq!(
+        s.refetch("INBOX", &item(&two), &expected).await.unwrap(),
+        Refetched::Mismatch,
+        "another message's bytes are refused"
+    );
+    assert_eq!(
+        s.refetch("INBOX", &item("../labels"), &expected)
+            .await
+            .unwrap(),
+        Refetched::Gone,
+        "an id that is not a Gmail id never reaches the API"
+    );
+    assert_eq!(
+        s.apply(
+            &CommandBody::Refetch {
+                mailbox: "INBOX".into(),
+                item: item(&one),
+                blob: Some(expected),
+            },
+            None
+        )
+        .await
+        .unwrap(),
+        WriteOutcome::Applied
+    );
+    assert_eq!(
+        s.apply(
+            &CommandBody::Refetch {
+                mailbox: "INBOX".into(),
+                item: item(&one),
+                blob: None,
+            },
+            None
+        )
+        .await
+        .unwrap(),
+        failed("missing_hash")
+    );
+
+    fake.set_raw(&one, b"From: mallory@example.com\r\n\r\nchanged\r\n");
+    assert_eq!(
+        s.refetch("INBOX", &item(&one), &expected).await.unwrap(),
+        Refetched::Mismatch,
+        "bytes changed behind the journal's back are refused"
+    );
+    assert_eq!(
+        s.apply(
+            &CommandBody::Refetch {
+                mailbox: "INBOX".into(),
+                item: item(&one),
+                blob: Some(expected),
+            },
+            None
+        )
+        .await
+        .unwrap(),
+        failed("hash_mismatch")
+    );
+    fake.remove(&two);
+    assert_eq!(
+        s.refetch("INBOX", &item(&two), &BlobHash::of(&msg(2)))
+            .await
+            .unwrap(),
+        Refetched::Gone
+    );
 }

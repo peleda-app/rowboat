@@ -43,6 +43,7 @@ pub use run::{
     AccountDirectory, AccountEntry, AccountObserver, ObserverError, PushConfig, RunConfig, run,
 };
 pub use snapshot::Maintenance;
+pub use state::mail_capabilities;
 pub use status::{STATUS_REFRESH_MS, load_status};
 pub use submit::{
     MAX_COMMENT, MAX_FLAG, MAX_FLAGS, MAX_ID, MAX_ITEMS, MAX_PATH, Submission, SubmitError,

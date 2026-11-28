@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use skein_core::{CommandBody, Flags, ItemRef, MailCapabilities, MailboxInfo, Timestamp};
+use skein_core::{BlobHash, CommandBody, Flags, ItemRef, MailCapabilities, MailboxInfo, Timestamp};
 
 /// An opaque position in one mailbox's changes. Only the provider that made it can read it; it
 /// never holds credentials. It may be large (an IMAP server without `QRESYNC` needs the known UIDs
@@ -81,6 +81,65 @@ pub struct RawMessage {
     pub item: ItemRef,
     /// RFC 5322 bytes exactly as the server holds them.
     pub bytes: Bytes,
+}
+
+/// What a refetch found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refetched {
+    /// The message's bytes, which hash to the expected value.
+    Bytes(Bytes),
+    /// The provider no longer holds the message.
+    Gone,
+    /// The provider holds different bytes under that id; nothing is to be stored.
+    Mismatch,
+    /// This provider cannot download a message again.
+    Unsupported,
+}
+
+impl Refetched {
+    /// The outcome of a `Refetch` command handed to `apply`, which verifies but stores nothing.
+    pub fn outcome(&self) -> WriteOutcome {
+        match self {
+            Refetched::Bytes(_) => WriteOutcome::Applied,
+            Refetched::Gone => WriteOutcome::Failed {
+                reason: "not_found".into(),
+            },
+            Refetched::Mismatch => WriteOutcome::Failed {
+                reason: "hash_mismatch".into(),
+            },
+            Refetched::Unsupported => WriteOutcome::Failed {
+                reason: "unsupported".into(),
+            },
+        }
+    }
+}
+
+/// Downloads `item` of `mailbox` through `fetch` and keeps it only when the provider answered for
+/// that very item with bytes that hash to `expected`.
+pub async fn refetch_by_fetch<S: MailSession + ?Sized>(
+    session: &mut S,
+    mailbox: &str,
+    item: &ItemRef,
+    expected: &BlobHash,
+) -> Result<Refetched, MailError> {
+    match session.fetch(mailbox, std::slice::from_ref(item)).await {
+        Ok(raw) => Ok(verify_refetch(raw, item, expected)),
+        Err(MailError::MailboxNotFound) => Ok(Refetched::Gone),
+        Err(e) => Err(e),
+    }
+}
+
+/// What a fetch of one item answered, as a refetch: the bytes only when exactly one message
+/// came back for that item and it hashes to `expected`.
+pub fn verify_refetch(raw: Vec<RawMessage>, item: &ItemRef, expected: &BlobHash) -> Refetched {
+    let mut found = raw.into_iter().filter(|m| m.item.id == item.id);
+    let Some(first) = found.next() else {
+        return Refetched::Gone;
+    };
+    if found.next().is_some() || !expected.matches(&first.bytes) {
+        return Refetched::Mismatch;
+    }
+    Refetched::Bytes(first.bytes)
 }
 
 /// What became of a write.
@@ -363,6 +422,21 @@ pub trait MailSession: Send {
         command: &CommandBody,
         content: Option<Bytes>,
     ) -> Result<WriteOutcome, MailError>;
+
+    /// Downloads `item` of `mailbox` again by its provider id, for a blob that expired from the
+    /// store. Bytes come back only when they hash to `expected`: a provider that answers with
+    /// other bytes under that id gets [`Refetched::Mismatch`], so nothing it says replaces what
+    /// the journal recorded. Providers that set `refetch` in [`MailSession::capabilities`]
+    /// implement it; the default is [`Refetched::Unsupported`].
+    async fn refetch(
+        &mut self,
+        mailbox: &str,
+        item: &ItemRef,
+        expected: &BlobHash,
+    ) -> Result<Refetched, MailError> {
+        let _ = (mailbox, item, expected);
+        Ok(Refetched::Unsupported)
+    }
 
     /// What `apply` can do for this account. The default is the least every provider offers:
     /// `\Seen`, `\Flagged`, `\Answered` and `\Draft`, nothing else.

@@ -113,6 +113,16 @@ pub(crate) async fn load_state(
     }
 }
 
+/// What the account's mail provider could do when the engine last asked, `None` before the
+/// first sync.
+pub async fn mail_capabilities(
+    control: &dyn ControlStore,
+    tenant: &TenantId,
+    account: &AccountId,
+) -> Result<Option<MailCapabilities>, EngineError> {
+    Ok(load_state(control, tenant, account).await?.0.capabilities)
+}
+
 pub(crate) async fn save_state(
     control: &dyn ControlStore,
     tenant: &TenantId,

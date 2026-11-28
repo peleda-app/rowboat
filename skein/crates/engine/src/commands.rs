@@ -8,7 +8,7 @@ use skein_core::{
     SendEnvelope, SentCopy, SyncOutcome, TenantId, Timestamp,
 };
 use skein_itip::imip::{Outgoing, compose, describe};
-use skein_mail::{MailError, MailProvider, MailSession, WriteOutcome};
+use skein_mail::{MailError, MailProvider, MailSession, Refetched, WriteOutcome};
 use skein_send::{Envelope, RecipientResult, SendError, SendReport, Sender};
 use skein_storage::{Expect, StorageError};
 use tracing::{info, warn};
@@ -350,24 +350,30 @@ impl Engine {
                             continue;
                         }
                     }
-                } else if let CommandBody::Refetch { mailbox, item } = &command.body {
-                    let raw = match open(&mut session, provider)
-                        .await?
-                        .fetch(mailbox, std::slice::from_ref(item))
-                        .await
-                    {
-                        Ok(raw) => raw,
-                        Err(MailError::MailboxNotFound) => Vec::new(),
-                        Err(e) => return Err(e.into()),
-                    };
-                    let outcome = match raw.into_iter().next() {
-                        Some(msg) => {
-                            self.storage.blobs.put(&config.tenant, msg.bytes).await?;
-                            WriteOutcome::Applied
-                        }
+                } else if let CommandBody::Refetch {
+                    mailbox,
+                    item,
+                    blob,
+                } = &command.body
+                {
+                    let outcome = match blob {
                         None => WriteOutcome::Failed {
-                            reason: "not_found".into(),
+                            reason: "missing_hash".into(),
                         },
+                        Some(blob) => {
+                            let found = open(&mut session, provider)
+                                .await?
+                                .refetch(mailbox, item, blob)
+                                .await?;
+                            match found {
+                                Refetched::Bytes(bytes) if blob.matches(&bytes) => {
+                                    self.storage.blobs.put(&config.tenant, bytes).await?;
+                                    WriteOutcome::Applied
+                                }
+                                Refetched::Bytes(_) => Refetched::Mismatch.outcome(),
+                                other => other.outcome(),
+                            }
+                        }
                     };
                     (outcome, None)
                 } else if started && !repeatable(&command.body) {

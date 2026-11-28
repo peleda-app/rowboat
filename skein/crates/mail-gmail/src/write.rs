@@ -4,8 +4,8 @@
 use bytes::Bytes;
 use reqwest::Method;
 use serde_json::json;
-use skein_core::{CommandBody, Flags, ItemRef};
-use skein_mail::{MailError, WriteOutcome};
+use skein_core::{BlobHash, CommandBody, Flags, ItemRef};
+use skein_mail::{MailError, MailSession, Refetched, WriteOutcome, verify_refetch};
 
 use crate::http::Wrote;
 use crate::labels::{self, INBOX, SPAM, STARRED, TRASH, UNREAD, is_builtin};
@@ -160,14 +160,45 @@ pub(crate) async fn apply(
         CommandBody::CreateMailbox { path } => create_label(s, path).await,
         CommandBody::RenameMailbox { mailbox, path } => rename_label(s, mailbox, path).await,
         CommandBody::DeleteMailbox { mailbox } => delete_label(s, mailbox).await,
-        CommandBody::Refetch { .. }
-        | CommandBody::Send { .. }
+        CommandBody::Refetch {
+            mailbox,
+            item,
+            blob: Some(blob),
+        } => refetch(s, mailbox, item, blob).await.map(|r| r.outcome()),
+        CommandBody::Refetch { blob: None, .. } => Ok(failed("missing_hash")),
+        CommandBody::Send { .. }
         | CommandBody::PutObject { .. }
         | CommandBody::DeleteObject { .. }
         | CommandBody::RespondObject { .. }
         | CommandBody::RespondInvitation { .. }
         | CommandBody::Unknown => Ok(failed("unsupported")),
     }
+}
+
+/// Downloads one message again by its Gmail id (`format=raw`), through All Mail when the
+/// label it was under is gone, and keeps it only when it hashes to `expected`.
+pub(crate) async fn refetch(
+    s: &mut GmailSession,
+    mailbox: &str,
+    item: &ItemRef,
+    expected: &BlobHash,
+) -> Result<Refetched, MailError> {
+    if !plausible_id(&item.id) {
+        return Ok(Refetched::Gone);
+    }
+    let raw = match s.fetch(mailbox, std::slice::from_ref(item)).await {
+        Ok(raw) => raw,
+        Err(MailError::MailboxNotFound) if mailbox != ALL => {
+            match s.fetch(ALL, std::slice::from_ref(item)).await {
+                Ok(raw) => raw,
+                Err(MailError::MailboxNotFound) => return Ok(Refetched::Gone),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(MailError::MailboxNotFound) => return Ok(Refetched::Gone),
+        Err(e) => return Err(e),
+    };
+    Ok(verify_refetch(raw, item, expected))
 }
 
 fn json_body(value: &serde_json::Value) -> (String, Bytes) {

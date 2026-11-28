@@ -63,7 +63,7 @@ skein_engine::run(engine, directory, RunConfig::new(liveness), shutdown).await;
 - `run` calls `maintain` after every successful sync with `RunConfig::maintenance` (defaults: a snapshot every 5,000 events, 7 days of retention).
 - `AccountObserver` — `after_run(tenant, account)`, called by an account's worker after every successful run (commands, sync, maintenance), in the order of `RunConfig::observers` (empty by default), while the node owns the account; calls for one account never overlap. An `ObserverError` (ids and kinds only) is logged and never fails the worker. `skein-webhooks` delivers webhooks this way.
 - Replay protection reads from the first remaining event when the log was compacted.
-- Blobs are not expired by the engine: use the object store's lifecycle rules on `tenants/*/blobs/` (for example 30 days) and the `refetch` command for blobs a consumer needs after they expired.
+- Blobs are not expired by the engine: use the object store's lifecycle rules on `tenants/*/blobs/` (for example 30 days), or a cache that evicts (rowboat's blob cache), and the `refetch` command for blobs a consumer needs after they expired. A `refetch` names the hash the journal recorded (`blob`); the engine asks `MailSession::refetch`, which downloads the message by its provider id, and stores the bytes only when they hash to it: other bytes are `WriteFailed { "hash_mismatch" }`, a vanished message `not_found`, a provider without `refetch` in its capabilities `unsupported`, and a command without `blob` `missing_hash`, each with nothing stored. `mail_capabilities(control, tenant, account)` reads what the provider could do at the last sync.
 
 ## Push
 

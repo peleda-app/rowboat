@@ -259,6 +259,9 @@ pub struct MailCapabilities {
     /// Whether `create_mailbox`, `rename_mailbox` and `delete_mailbox` work.
     #[serde(default)]
     pub mailboxes: bool,
+    /// Whether `refetch` downloads a message again by its provider id.
+    #[serde(default)]
+    pub refetch: bool,
 }
 
 /// A recipient the sending service refused.

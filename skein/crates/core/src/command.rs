@@ -159,12 +159,17 @@ pub enum CommandBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         received_at: Option<Timestamp>,
     },
-    /// Download a message again (its blob expired from the store).
+    /// Download a message again (its blob expired from the store). The bytes are stored only
+    /// when they hash to `blob`, the hash the journal recorded; a command without it fails with
+    /// `missing_hash`, and different bytes with `hash_mismatch`.
     Refetch {
         /// Mailbox id.
         mailbox: String,
         /// The message.
         item: ItemRef,
+        /// The hash the message's bytes must have.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blob: Option<BlobHash>,
     },
     /// Send a message from the blob store through the account's sending service.
     ///

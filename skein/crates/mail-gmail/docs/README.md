@@ -84,7 +84,8 @@ The cursor is one version byte and a zstd frame with the phase (and the `message
 | `RenameMailbox` | `labels.patch` with the new name. Only user labels: `ALL`, `TRASH`, `SPAM` and every system label are `Failed { "protected" }`, an unknown id is `MailboxNotFound`. A name another label has, or a `409`, is `Failed { "exists" }`; a change of case alone is a rename. Sub-labels (`Old/child`) keep their names, unlike in Gmail's web interface |
 | `DeleteMailbox` | `labels.delete`. Only user labels, as for rename. Messages are not deleted; they lose the label |
 | `Append` | `messages.insert` as a `multipart/related` upload with `internalDateSource=dateHeader`; `labelIds` = the mailbox (none for `ALL`) plus `UNREAD` without `\Seen` and `STARRED` with `\Flagged`; other flags are `Failed { "unsupported_flag" }`, no content is `Failed { "missing_content" }` |
-| `Refetch`, `Unknown` | `Failed { "unsupported" }` |
+| `Refetch` | `refetch`: `messages/{id}?format=raw` through the mailbox, or `ALL` when that label is gone; `Applied` when the bytes hash to `blob`, `Failed { "hash_mismatch" }` for other bytes, `Failed { "not_found" }` for a deleted message or an id that is not a Gmail id, `Failed { "missing_hash" }` without `blob`. Nothing is stored by `apply`; the engine stores what `MailSession::refetch` returns |
+| `Unknown` | `Failed { "unsupported" }` |
 
 Writes with labels map names or ids to the label list read once per session; label management reads it again before checking and drops it afterwards, so a later command sees the change.
 

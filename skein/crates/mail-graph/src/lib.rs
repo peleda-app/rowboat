@@ -541,6 +541,7 @@ impl MailSession for GraphSession {
             copy: true,
             append_received_at: false,
             mailboxes: true,
+            refetch: false,
         })
     }
 
