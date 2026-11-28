@@ -62,6 +62,7 @@ struct State {
     limit: Option<u32>,
     subscription: Option<String>,
     page_size: usize,
+    next_email: Option<String>,
     canned: VecDeque<Canned>,
     seen: Vec<Seen>,
 }
@@ -170,19 +171,22 @@ impl State {
                 }
                 self.next += 1;
                 let n = self.next;
-                let email = match body.get("format").and_then(Value::as_str) {
-                    Some("custom") => {
-                        let local = body
-                            .get("local_part")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        if domain == SHARED_DOMAIN {
-                            format!("{local}.x7k2q@{domain}")
-                        } else {
-                            format!("{local}@{domain}")
+                let email = match self.next_email.take() {
+                    Some(e) => e,
+                    None => match body.get("format").and_then(Value::as_str) {
+                        Some("custom") => {
+                            let local = body
+                                .get("local_part")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if domain == SHARED_DOMAIN {
+                                format!("{local}.x7k2q@{domain}")
+                            } else {
+                                format!("{local}@{domain}")
+                            }
                         }
-                    }
-                    _ => format!("r{n:06}k@{domain}"),
+                        _ => format!("r{n:06}k@{domain}"),
+                    },
                 };
                 if self.aliases.values().any(|a| a.email == email) {
                     return reply(
@@ -282,6 +286,10 @@ impl Mock {
 
     pub fn set_page_size(&self, n: usize) {
         self.state().page_size = n;
+    }
+
+    pub fn create_next_as(&self, email: &str) {
+        self.state().next_email = Some(email.into());
     }
 
     pub fn push(&self, canned: Canned) {

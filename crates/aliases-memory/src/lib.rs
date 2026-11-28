@@ -272,7 +272,15 @@ impl Client {
             Some(Hostile::LoopingPages) => next = after.cloned().or(next),
             _ => {}
         }
-        Ok((AliasPage { aliases, next }, s.hold.clone()))
+        let total = Some(u32::try_from(s.aliases.len()).unwrap_or(u32::MAX));
+        Ok((
+            AliasPage {
+                aliases,
+                next,
+                total,
+            },
+            s.hold.clone(),
+        ))
     }
 
     fn shown(s: &State, mut a: Alias) -> Alias {

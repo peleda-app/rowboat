@@ -57,8 +57,20 @@ fn reverse_addresses_follow_the_documented_form() {
         reverse_for(&addr("a+b@addy.io"), &addr("x@example.com")),
         None
     );
-    let long = addr(&format!("{}@example.com", "x".repeat(60)));
-    assert_eq!(reverse_for(&shop, &long), None);
+    let sixty = addr(&format!("{}@example.com", "x".repeat(60)));
+    let carried = reverse_for(&shop, &sixty).unwrap();
+    assert_eq!(
+        carried.local_part(),
+        format!("shop+{}=example.com", "x".repeat(60))
+    );
+    let domain = format!(
+        "{}.{}.{}.example",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(20)
+    );
+    let huge = addr(&format!("{}@{domain}", "x".repeat(64)));
+    assert_eq!(reverse_for(&shop, &huge), None);
 }
 
 #[test]

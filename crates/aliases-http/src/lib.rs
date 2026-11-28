@@ -134,12 +134,17 @@ pub struct Http {
 
 impl Http {
     /// A client for `endpoint` (see [`endpoint_ok`]) whose every request ends after `timeout`,
-    /// following no redirect.
+    /// following no redirect. A plain HTTP (loopback) endpoint never goes through a system
+    /// proxy, so its credentials never leave the host in clear text.
     pub fn new(endpoint: &str, timeout: Duration) -> Result<Self, Setup> {
         if !endpoint_ok(endpoint) {
             return Err(Setup::Endpoint);
         }
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        if Url::parse(endpoint).is_ok_and(|u| u.scheme() == "http") {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("rowboat/", env!("CARGO_PKG_VERSION")))

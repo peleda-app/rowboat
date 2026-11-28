@@ -131,10 +131,13 @@ pub fn create(info: &ServiceInfo, request: &CreateAlias) -> Result<(), AliasErro
     }
 }
 
-/// One alias from the service: a valid note, at most [`MAX_MAILBOXES`] distinct mailboxes, a
-/// creation time not before 1970. [`AliasError::Malformed`] otherwise.
+/// One alias from the service: an ordinary address and mailboxes
+/// ([`AliasAddress::is_ordinary`]), a valid note, at most [`MAX_MAILBOXES`] distinct mailboxes,
+/// a creation time not before 1970. [`AliasError::Malformed`] otherwise.
 pub fn alias(alias: &Alias) -> Result<(), AliasError> {
-    let ok = alias.note.as_deref().is_none_or(|n| note(n).is_ok())
+    let ok = alias.address.is_ordinary()
+        && alias.mailboxes.iter().all(AliasAddress::is_ordinary)
+        && alias.note.as_deref().is_none_or(|n| note(n).is_ok())
         && alias.mailboxes.len() <= MAX_MAILBOXES
         && alias.mailboxes.iter().collect::<BTreeSet<_>>().len() == alias.mailboxes.len()
         && alias.created_at.is_none_or(|t| t >= 0);

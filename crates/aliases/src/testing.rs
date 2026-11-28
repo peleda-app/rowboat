@@ -38,7 +38,16 @@ async fn all(service: &dyn AliasService) -> Vec<crate::Alias> {
         out.extend(page.aliases);
         match page.next {
             Some(n) => after = Some(n),
-            None => return out,
+            None => {
+                if let Some(total) = page.total {
+                    assert_eq!(
+                        total as usize,
+                        out.len(),
+                        "the last page's count differs from the listing"
+                    );
+                }
+                return out;
+            }
         }
     }
     panic!("listing never ended");

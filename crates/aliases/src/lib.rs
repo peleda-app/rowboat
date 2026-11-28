@@ -20,7 +20,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub use ids::{
-    AliasAddress, AliasId, MAX_ADDRESS, MAX_ALIAS_ID, MAX_KIND, ServiceKind, domain_ok, under,
+    AliasAddress, AliasId, MAX_ADDRESS, MAX_ALIAS_ID, MAX_KIND, MAX_LOCAL, MAX_REVERSE_LOCAL,
+    ServiceKind, domain_ok, under,
 };
 pub use rowboat_keystore::Secret;
 
@@ -216,6 +217,11 @@ pub struct AliasPage {
     pub aliases: Vec<Alias>,
     /// Where the next page starts; `None` on the last page.
     pub next: Option<PageToken>,
+    /// How many aliases the service held when it answered, when it says. Callers compare the
+    /// first and the last page's count with what they listed to notice a list that changed
+    /// while it was read.
+    #[serde(default)]
+    pub total: Option<u32>,
 }
 
 /// Which address a new alias gets.
@@ -258,7 +264,9 @@ pub struct CreateAlias {
 /// - An unknown alias id is [`AliasError::NotFound`]; deleting twice is `NotFound` the second
 ///   time; creating past the plan is [`AliasError::LimitReached`]; a custom address in use is
 ///   [`AliasError::Taken`].
-/// - Following [`AliasPage::next`] gives every alias once while nothing changes.
+/// - Following [`AliasPage::next`] gives every alias once while nothing changes. A list that
+///   changes while it is read may repeat or skip aliases; [`AliasPage::total`], where the
+///   service can say it, lets the caller notice and list again.
 /// - Calls may run concurrently. Every call is bounded by a timeout of the implementation.
 #[async_trait]
 pub trait AliasService: Send + Sync {

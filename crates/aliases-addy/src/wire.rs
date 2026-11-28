@@ -106,6 +106,21 @@ struct One {
     data: WireAlias,
 }
 
+#[derive(Deserialize)]
+struct WireId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct OneId {
+    data: WireId,
+}
+
+pub fn created_id(body: &[u8]) -> Option<String> {
+    let id = json::<OneId>(body).ok()?.data.id;
+    id_ok(&id).then_some(id)
+}
+
 pub fn one(body: &[u8]) -> Result<Alias, AliasError> {
     let w = json::<One>(body)?.data;
     if w.deleted_at.is_some() {
@@ -118,6 +133,8 @@ pub fn one(body: &[u8]) -> Result<Alias, AliasError> {
 struct Meta {
     current_page: u32,
     last_page: u32,
+    #[serde(default)]
+    total: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +152,7 @@ pub struct Page {
     pub aliases: Vec<Alias>,
     pub current_page: u32,
     pub last_page: u32,
+    pub total: Option<u32>,
 }
 
 pub fn page(body: &[u8]) -> Result<Page, AliasError> {
@@ -152,6 +170,7 @@ pub fn page(body: &[u8]) -> Result<Page, AliasError> {
         aliases,
         current_page: w.meta.current_page,
         last_page: w.meta.last_page,
+        total: w.meta.total,
     })
 }
 

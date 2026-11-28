@@ -6,6 +6,10 @@ use crate::AliasError;
 
 /// Most bytes of an [`AliasAddress`].
 pub const MAX_ADDRESS: usize = 254;
+/// Most bytes of the local part of an alias, mailbox or recipient address.
+pub const MAX_LOCAL: usize = 64;
+/// Most bytes of the local part of a reverse address, which carries a whole recipient.
+pub const MAX_REVERSE_LOCAL: usize = 200;
 /// Most bytes of an [`AliasId`].
 pub const MAX_ALIAS_ID: usize = 128;
 /// Most bytes of a [`ServiceKind`].
@@ -102,9 +106,9 @@ impl From<AliasId> for String {
     }
 }
 
-fn local_ok(local: &str) -> bool {
+fn local_ok(local: &str, max: usize) -> bool {
     !local.is_empty()
-        && local.len() <= 64
+        && local.len() <= max
         && !local.starts_with('.')
         && !local.ends_with('.')
         && !local.contains("..")
@@ -141,9 +145,11 @@ pub fn under(domain: &str, base: &str) -> bool {
             .is_some_and(|rest| rest.ends_with('.'))
 }
 
-/// An alias, mailbox or reverse address, lowercased: a dot-atom local part of 1 to 64 bytes and
-/// a domain passing [`domain_ok`], at most [`MAX_ADDRESS`] bytes in all. No quoted local parts,
-/// no address literals, no Unicode. `Debug` shows only the length (addresses never reach logs).
+/// An alias, mailbox or reverse address, lowercased: a dot-atom local part of 1 to [`MAX_LOCAL`]
+/// bytes ([`MAX_REVERSE_LOCAL`] for a reverse address) and a domain passing [`domain_ok`], at
+/// most [`MAX_ADDRESS`] bytes in all. No quoted local parts, no address literals, no Unicode.
+/// Deserializing accepts what either constructor builds. `Debug` shows only the length
+/// (addresses never reach logs).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct AliasAddress(String);
@@ -152,11 +158,21 @@ impl AliasAddress {
     /// Checks, lowercases and wraps `address`; [`AliasError::InvalidInput`] when it breaks the
     /// rules.
     pub fn new(address: impl AsRef<str>) -> Result<Self, AliasError> {
-        let address = address.as_ref().to_ascii_lowercase();
+        Self::checked(address.as_ref(), MAX_LOCAL)
+    }
+
+    /// As [`AliasAddress::new`] for a reverse address, whose local part may hold up to
+    /// [`MAX_REVERSE_LOCAL`] bytes.
+    pub fn new_reverse(address: impl AsRef<str>) -> Result<Self, AliasError> {
+        Self::checked(address.as_ref(), MAX_REVERSE_LOCAL)
+    }
+
+    fn checked(address: &str, max_local: usize) -> Result<Self, AliasError> {
+        let address = address.to_ascii_lowercase();
         let Some((local, domain)) = address.rsplit_once('@') else {
             return Err(AliasError::InvalidInput);
         };
-        if address.len() <= MAX_ADDRESS && local_ok(local) && domain_ok(domain) {
+        if address.len() <= MAX_ADDRESS && local_ok(local, max_local) && domain_ok(domain) {
             Ok(Self(address))
         } else {
             Err(AliasError::InvalidInput)
@@ -169,6 +185,19 @@ impl AliasAddress {
             return Err(AliasError::InvalidInput);
         }
         Self::new(format!("{local}@{domain}"))
+    }
+
+    /// Builds the reverse address `local@domain` and checks it as [`AliasAddress::new_reverse`].
+    pub fn reverse_from_parts(local: &str, domain: &str) -> Result<Self, AliasError> {
+        if local.contains('@') || domain.contains('@') {
+            return Err(AliasError::InvalidInput);
+        }
+        Self::new_reverse(format!("{local}@{domain}"))
+    }
+
+    /// Whether the local part fits [`MAX_LOCAL`], as every alias, mailbox and recipient does.
+    pub fn is_ordinary(&self) -> bool {
+        self.local_part().len() <= MAX_LOCAL
     }
 
     /// The address as text.
@@ -196,7 +225,7 @@ impl fmt::Debug for AliasAddress {
 impl TryFrom<String> for AliasAddress {
     type Error = AliasError;
     fn try_from(s: String) -> Result<Self, AliasError> {
-        Self::new(s)
+        Self::new_reverse(s)
     }
 }
 

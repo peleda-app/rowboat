@@ -229,7 +229,7 @@ async fn reverse_addresses_are_built_without_asking_the_service() {
     let odd = AliasAddress::new("a=b@example.org").unwrap();
     assert_eq!(
         s.reverse_address(&a.id, &odd).await.err(),
-        Some(AliasError::InvalidInput)
+        Some(AliasError::Unsupported)
     );
     let own = s.create(&custom("shop", "mydomain.example")).await.unwrap();
     assert_eq!(
@@ -387,4 +387,59 @@ async fn listing_follows_every_page_and_skips_deleted_aliases() {
     let p = s.list(None).await.unwrap();
     assert_eq!(p.aliases.len(), 1);
     assert_eq!(p.aliases[0].note.as_deref(), Some("line break"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reverse_addresses_carry_long_recipients() {
+    let mock = Mock::start();
+    let s = signed_in(&mock);
+    let a = s.create(&random()).await.unwrap();
+    let long = AliasAddress::new("noreply-notifications@accounts.examplecorporation.com").unwrap();
+    let r = s.reverse_address(&a.id, &long).await.unwrap();
+    assert_eq!(
+        r.local_part(),
+        format!(
+            "{}+noreply-notifications=accounts.examplecorporation.com",
+            a.address.local_part()
+        )
+    );
+    let sixty = AliasAddress::new(format!("{}@example.org", "n".repeat(60))).unwrap();
+    assert!(s.reverse_address(&a.id, &sixty).await.is_ok());
+    let uuid = s
+        .create(&custom(
+            "8c3d2a5e-1f4b-4c6d-9e7f-0a1b2c3d4e5f",
+            USERNAME_DOMAIN,
+        ))
+        .await
+        .unwrap();
+    assert!(s.reverse_address(&uuid.id, &sixty).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_created_alias_that_fails_the_checks_is_deleted_again() {
+    let mock = Mock::start();
+    let s = signed_in(&mock);
+    mock.create_next_as("shop+friend=example.org@anonaddy.me");
+    assert_eq!(s.create(&random()).await.err(), Some(AliasError::Malformed));
+    assert!(
+        mock.emails().is_empty(),
+        "the reverse-shaped alias was left"
+    );
+
+    mock.create_next_as("evil@anonaddy.me\r\nBcc: x@example.net");
+    assert_eq!(s.create(&random()).await.err(), Some(AliasError::Malformed));
+    assert!(mock.emails().is_empty(), "the unreadable alias was left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_clean_up_is_not_reported_as_a_refusal() {
+    let mock = Mock::start();
+    let s = signed_in(&mock);
+    mock.create_next_as("shop.x@anonaddy.me");
+    mock.push(Canned::new(500, "{}").on("/api/v1/aliases/50c9e585-e7f5-41c4-9016-000000000001"));
+    assert_eq!(
+        s.create(&custom("shop", SHARED_DOMAIN)).await.err(),
+        Some(AliasError::Unreachable)
+    );
+    assert_eq!(mock.emails().len(), 1);
 }

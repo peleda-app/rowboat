@@ -219,3 +219,59 @@ fn retry_after_is_seconds_and_capped() {
     assert_eq!(retry_after(Some("-1")), None);
     assert_eq!(retry_after(None), None);
 }
+
+const CHILD_TARGET: &str = "ROWBOAT_ALIASES_HTTP_CHILD_TARGET";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn loopback_child_reaches_its_endpoint() {
+    let Ok(target) = std::env::var(CHILD_TARGET) else {
+        return;
+    };
+    let h = Http::new(&target, Duration::from_millis(1500)).unwrap();
+    let key = Header::sensitive(b"Bearer proxy-test-key").unwrap();
+    let ok = h
+        .call(Method::Get, "/ok", &[("authorization", &key)], None)
+        .await
+        .unwrap();
+    assert_eq!(ok.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn system_proxies_never_see_a_loopback_endpoint() {
+    let seen = Seen::default();
+    let target = serve(seen.clone()).await.replacen("http", "HTTP", 1);
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let proxied = Arc::new(Mutex::new(0usize));
+    let count = proxied.clone();
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = proxy.accept().await {
+            *count.lock().unwrap() += 1;
+            std::mem::forget(conn);
+        }
+    });
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "tests::loopback_child_reaches_its_endpoint"])
+        .env(CHILD_TARGET, &target)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy");
+    for var in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        child.env(var, &proxy_url);
+    }
+    let status = child.status().await.unwrap();
+    assert_eq!(
+        *proxied.lock().unwrap(),
+        0,
+        "the request went through the proxy"
+    );
+    assert!(status.success());
+    assert!(seen.lock().unwrap().iter().any(|(p, _)| p == "/ok"));
+}

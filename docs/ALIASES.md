@@ -22,7 +22,7 @@ A connector describes its service (`ServiceInfo`: kind, display name, `Capabilit
 
 Replies (`ReplyMode`) differ per service: `none`; `reverse_address`, where forwarded mail names a reverse address in `From` or `Reply-To` and replying to it from a mailbox of the alias goes out from the alias; `reverse_lookup`, where the service also hands out a reverse address for any recipient, so new mail can go out from the alias. A plan without replies (`Limits::replies` false) counts as `none`.
 
-Everything a service returns is untrusted. The node runs `check::page`, `check::created`, `check::toggled` and `check::reverse` on every answer, and an answer that fails changes nothing and is `ServerRefused`. Addresses (`AliasAddress`) are strict lowercase dot-atoms on DNS names; ids, tokens and addresses check themselves when deserialized and hide themselves in `Debug`.
+Everything a service returns is untrusted. The node runs `check::page`, `check::created`, `check::toggled` and `check::reverse` on every answer, and an answer that fails changes nothing and is `ServerRefused`. Addresses (`AliasAddress`) are strict lowercase dot-atoms on DNS names, local parts of at most 64 bytes except reverse addresses (200, since they carry the whole recipient); ids, tokens and addresses check themselves when deserialized and hide themselves in `Debug`.
 
 ## Credentials
 
@@ -83,7 +83,7 @@ Each provider uses only the service's documented public API, checks every answer
 | --- | --- | --- |
 | Credential | API key in `Authentication` | API key as `Authorization: Bearer` |
 | Endpoint | `https://app.simplelogin.io` or a self-hosted instance (`SimpleLoginConfig`) | `https://app.addy.io` or a self-hosted instance (`AddyConfig`) |
-| Page size | 20 (4,000 aliases within the node's 200 pages) | 100 (20,000) |
+| Page size | 20 today, not relied on: an empty page ends the listing (4,000 aliases within the node's 200 pages) | 100 (20,000) |
 | Plan limit | `max_alias_free_plan` on the free plan, none for premium or trial | the shared-domain alias limit, none when 0 |
 | Random aliases | the account's own mode | `random_characters` on the account's default domain |
 | Custom aliases | only on the person's own domains (an exact `@domain` suffix); SimpleLogin adds a word on its shared domains (question 110) | any domain; an address the service changed (a suffix) is deleted again and `Refused` |
@@ -97,7 +97,7 @@ Since the node keeps one connector per kind, a node reaches either the hosted se
 
 ## Limits
 
-At most `MAX_KEPT_ALIASES` (10,000) aliases per connection (the rest marks it `truncated` and is not recognized), 200 pages per refresh, a repeated page token or alias id is `Malformed`, at most 100 recipients read per message, 500 aliases per page, 16 mailboxes per alias, notes of 256 characters, credentials of 4,096 printable bytes.
+At most `MAX_KEPT_ALIASES` (10,000) aliases per connection (the rest marks it `truncated` and is not recognized), 200 pages per refresh, a repeated page token is `Malformed`, an alias id a later page repeats is kept once (both services page by offset over a list that moves while it is read), and when the first or last page's `total` differs from the distinct aliases listed the node lists once more and marks a second disagreement `truncated`, at most 100 recipients read per message, 500 aliases per page, 16 mailboxes per alias, notes of 256 characters, credentials of 4,096 printable bytes.
 
 ## Tests
 

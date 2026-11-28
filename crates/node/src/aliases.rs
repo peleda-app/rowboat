@@ -442,31 +442,66 @@ fn health_of(e: AliasError) -> Option<AliasHealth> {
     }
 }
 
-/// Reads every alias from the service, each page checked; at most [`MAX_KEPT_ALIASES`] are kept
-/// and the rest marks the list truncated.
-async fn read_all(service: &dyn AliasService) -> Result<(Vec<Alias>, bool), AliasError> {
+/// One pass over the service's pages: the aliases (at most [`MAX_KEPT_ALIASES`]), how many
+/// distinct ones were seen, whether the pages ran out or the kept list overflowed, and the counts
+/// the first and the last page reported.
+struct Pass {
+    aliases: Vec<Alias>,
+    seen: usize,
+    cut: bool,
+    first_total: Option<u32>,
+    last_total: Option<u32>,
+}
+
+impl Pass {
+    fn consistent(&self) -> bool {
+        let seen = u32::try_from(self.seen).ok();
+        match (self.first_total, self.last_total) {
+            (None, None) => true,
+            (a, b) => a.is_none_or(|t| Some(t) == seen) && b.is_none_or(|t| Some(t) == seen),
+        }
+    }
+}
+
+async fn read_pass(service: &dyn AliasService) -> Result<Pass, AliasError> {
     let mut out: Vec<Alias> = Vec::new();
     let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_addresses = std::collections::BTreeMap::new();
     let mut seen_tokens = std::collections::BTreeSet::new();
     let mut after: Option<PageToken> = None;
-    let mut truncated = false;
-    for _ in 0..MAX_PAGES {
+    let mut cut = false;
+    let mut first_total = None;
+    for n in 0..MAX_PAGES {
         let page = service.list(after.as_ref()).await?;
         check::page(&page, after.as_ref())?;
+        if n == 0 {
+            first_total = page.total;
+        }
         for a in page.aliases {
             if !seen_ids.insert(a.id.clone()) {
+                continue;
+            }
+            if seen_addresses
+                .insert(a.address.clone(), a.id.clone())
+                .is_some()
+            {
                 return Err(AliasError::Malformed);
             }
             if out.len() < MAX_KEPT_ALIASES {
                 out.push(a);
             } else {
-                truncated = true;
+                cut = true;
             }
         }
         match page.next {
             None => {
-                out.sort_by(|a, b| a.address.cmp(&b.address));
-                return Ok((out, truncated));
+                return Ok(Pass {
+                    aliases: out,
+                    seen: seen_ids.len(),
+                    cut,
+                    first_total,
+                    last_total: page.total,
+                });
             }
             Some(next) => {
                 if !seen_tokens.insert(next.as_str().to_owned()) {
@@ -476,8 +511,28 @@ async fn read_all(service: &dyn AliasService) -> Result<(Vec<Alias>, bool), Alia
             }
         }
     }
+    Ok(Pass {
+        aliases: out,
+        seen: seen_ids.len(),
+        cut: true,
+        first_total,
+        last_total: None,
+    })
+}
+
+/// Reads every alias from the service, each page checked; at most [`MAX_KEPT_ALIASES`] are kept
+/// and the rest marks the list truncated. An alias a later page repeats is kept once. When the
+/// counts the service reports disagree with what was listed, the list changed while it was read
+/// and is read once more; a second disagreement marks it truncated.
+async fn read_all(service: &dyn AliasService) -> Result<(Vec<Alias>, bool), AliasError> {
+    let mut pass = read_pass(service).await?;
+    if !pass.cut && !pass.consistent() {
+        pass = read_pass(service).await?;
+    }
+    let truncated = pass.cut || !pass.consistent();
+    let mut out = pass.aliases;
     out.sort_by(|a, b| a.address.cmp(&b.address));
-    Ok((out, true))
+    Ok((out, truncated))
 }
 
 /// The services the parser adapter tags forwards of: kind and forwarding domains.
@@ -900,7 +955,7 @@ impl Api {
     ) -> Result<EmailAddress, NodeError> {
         self.led(account, CommandClass::Send).await?;
         let recipient =
-            AliasAddress::new(recipient.as_str()).map_err(|_| NodeError::InvalidInput)?;
+            AliasAddress::new_reverse(recipient.as_str()).map_err(|_| NodeError::InvalidInput)?;
         let (service, info, connection) = self.client(account, kind).await?;
         let alias = connection
             .aliases
@@ -929,6 +984,9 @@ impl Api {
             } else {
                 Err(NodeError::InvalidInput)
             };
+        }
+        if !recipient.is_ordinary() {
+            return Err(NodeError::InvalidInput);
         }
         if mode != ReplyMode::ReverseLookup {
             return Err(NodeError::Unsupported);
@@ -989,7 +1047,8 @@ impl Api {
             .chain(draft.cc.iter())
             .chain(draft.bcc.iter())
         {
-            let a = AliasAddress::new(r.address.as_str()).map_err(|_| NodeError::InvalidInput)?;
+            let a = AliasAddress::new_reverse(r.address.as_str())
+                .map_err(|_| NodeError::InvalidInput)?;
             let through_service = !is_known_alias(&all, &a)
                 && check::is_reverse(&*connector, &a)
                 && self
@@ -1126,5 +1185,162 @@ mod tests {
             recipient_header: None,
             custom_domains: vec![],
         }
+    }
+
+    enum Change {
+        Insert,
+        Delete,
+    }
+
+    struct Shifting {
+        aliases: std::sync::Mutex<Vec<Alias>>,
+        size: usize,
+        change: std::sync::Mutex<Option<(usize, Change)>>,
+        extra: std::sync::atomic::AtomicUsize,
+        lists: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Shifting {
+        fn new(n: usize, size: usize, change: Option<(usize, Change)>) -> Self {
+            Self {
+                aliases: std::sync::Mutex::new((0..n).rev().map(|i| alias(i, 0)).collect()),
+                size,
+                change: std::sync::Mutex::new(change),
+                extra: std::sync::atomic::AtomicUsize::new(900_000),
+                lists: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AliasService for Shifting {
+        async fn limits(&self) -> Result<rowboat_aliases::Limits, AliasError> {
+            Ok(rowboat_aliases::Limits::default())
+        }
+
+        async fn list(
+            &self,
+            after: Option<&PageToken>,
+        ) -> Result<rowboat_aliases::AliasPage, AliasError> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let page: usize = after.map_or(0, |t| t.as_str().parse().unwrap());
+            {
+                let mut change = self.change.lock().unwrap();
+                if change.as_ref().is_some_and(|(at, _)| *at == page) {
+                    let mut all = self.aliases.lock().unwrap();
+                    match change.take().unwrap().1 {
+                        Change::Insert => {
+                            let n = self.extra.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            all.insert(0, alias(n, 0));
+                        }
+                        Change::Delete => {
+                            all.remove(0);
+                        }
+                    }
+                }
+            }
+            let all = self.aliases.lock().unwrap();
+            let aliases: Vec<Alias> = all
+                .iter()
+                .skip(page * self.size)
+                .take(self.size)
+                .cloned()
+                .collect();
+            let next =
+                (!aliases.is_empty()).then(|| PageToken::new((page + 1).to_string()).unwrap());
+            Ok(rowboat_aliases::AliasPage {
+                aliases,
+                next,
+                total: Some(u32::try_from(all.len()).unwrap()),
+            })
+        }
+
+        async fn create(&self, _: &CreateAlias) -> Result<Alias, AliasError> {
+            Err(AliasError::Unsupported)
+        }
+
+        async fn set_enabled(&self, _: &AliasId, _: bool) -> Result<Alias, AliasError> {
+            Err(AliasError::Unsupported)
+        }
+
+        async fn delete(&self, _: &AliasId) -> Result<(), AliasError> {
+            Err(AliasError::Unsupported)
+        }
+
+        async fn reverse_address(
+            &self,
+            _: &AliasId,
+            _: &AliasAddress,
+        ) -> Result<AliasAddress, AliasError> {
+            Err(AliasError::Unsupported)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_alias_created_while_listing_neither_fails_nor_hides_one() {
+        let s = Shifting::new(45, 20, Some((1, Change::Insert)));
+        let (got, truncated) = read_all(&s).await.unwrap();
+        assert_eq!(got.len(), 46);
+        assert!(!truncated);
+        let ids: std::collections::BTreeSet<_> = got.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(ids.len(), 46);
+    }
+
+    #[tokio::test]
+    async fn an_alias_deleted_while_listing_is_noticed() {
+        let s = Shifting::new(45, 20, Some((1, Change::Delete)));
+        let (got, truncated) = read_all(&s).await.unwrap();
+        assert_eq!(got.len(), 44);
+        assert!(!truncated);
+        assert!(!got.iter().any(|a| a.id.as_str() == "id000044"));
+    }
+
+    #[tokio::test]
+    async fn a_list_that_keeps_changing_is_marked_truncated() {
+        struct Restless(Shifting);
+        #[async_trait::async_trait]
+        impl AliasService for Restless {
+            async fn limits(&self) -> Result<rowboat_aliases::Limits, AliasError> {
+                self.0.limits().await
+            }
+            async fn list(
+                &self,
+                after: Option<&PageToken>,
+            ) -> Result<rowboat_aliases::AliasPage, AliasError> {
+                if after.is_some_and(|t| t.as_str() == "1") {
+                    *self.0.change.lock().unwrap() = Some((1, Change::Delete));
+                }
+                self.0.list(after).await
+            }
+            async fn create(&self, r: &CreateAlias) -> Result<Alias, AliasError> {
+                self.0.create(r).await
+            }
+            async fn set_enabled(&self, a: &AliasId, e: bool) -> Result<Alias, AliasError> {
+                self.0.set_enabled(a, e).await
+            }
+            async fn delete(&self, a: &AliasId) -> Result<(), AliasError> {
+                self.0.delete(a).await
+            }
+            async fn reverse_address(
+                &self,
+                a: &AliasId,
+                r: &AliasAddress,
+            ) -> Result<AliasAddress, AliasError> {
+                self.0.reverse_address(a, r).await
+            }
+        }
+        let s = Restless(Shifting::new(45, 20, None));
+        let (got, truncated) = read_all(&s).await.unwrap();
+        assert!(truncated);
+        assert!(!got.is_empty());
+        assert!(s.0.lists.load(std::sync::atomic::Ordering::SeqCst) <= 8);
+    }
+
+    #[tokio::test]
+    async fn a_steady_list_is_read_once() {
+        let s = Shifting::new(45, 20, None);
+        let (got, truncated) = read_all(&s).await.unwrap();
+        assert_eq!((got.len(), truncated), (45, false));
+        assert_eq!(s.lists.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }

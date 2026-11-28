@@ -62,6 +62,9 @@ struct State {
     canned: VecDeque<Canned>,
     seen: Vec<Seen>,
     hang: bool,
+    page_size: Option<usize>,
+    next_email: Option<String>,
+    contact_reverses: bool,
 }
 
 #[derive(Clone)]
@@ -165,7 +168,11 @@ impl State {
                 }
                 let n = self.next + 1;
                 let note = body.get("note").and_then(Value::as_str).map(str::to_owned);
-                let id = self.add(format!("happy_word{n}@simplelogin.com"), note);
+                let email = self
+                    .next_email
+                    .take()
+                    .unwrap_or_else(|| format!("happy_word{n}@simplelogin.com"));
+                let id = self.add(email, note);
                 reply(201, alias_json(id, &self.aliases[&id]))
             }
             ("POST", ["api", "v3", "alias", "custom", "new"]) => {
@@ -206,6 +213,7 @@ impl State {
                     );
                 }
                 let note = body.get("note").and_then(Value::as_str).map(str::to_owned);
+                let email = self.next_email.take().unwrap_or(email);
                 let id = self.add(email, note);
                 reply(201, alias_json(id, &self.aliases[&id]))
             }
@@ -225,8 +233,8 @@ impl State {
                     .aliases
                     .iter()
                     .rev()
-                    .skip(page.saturating_mul(20))
-                    .take(20)
+                    .skip(page.saturating_mul(self.page_size.unwrap_or(20)))
+                    .take(self.page_size.unwrap_or(20))
                     .map(|(id, a)| alias_json(*id, a))
                     .collect();
                 reply(200, json!({"aliases": list}))
@@ -262,10 +270,20 @@ impl State {
                         let key = (id, contact.to_owned());
                         let existed = self.contacts.contains_key(&key);
                         let n = self.contacts.len();
+                        let named = self.contact_reverses;
                         let reverse = self
                             .contacts
                             .entry(key)
-                            .or_insert_with(|| format!("ra+r{id}x{n}@simplelogin.co"))
+                            .or_insert_with(|| {
+                                if named {
+                                    format!(
+                                        "{}_xyzwq{n}@simplelogin.co",
+                                        contact.replace('@', "_at_")
+                                    )
+                                } else {
+                                    format!("ra+r{id}x{n}@simplelogin.co")
+                                }
+                            })
                             .clone();
                         reply(
                             if existed { 200 } else { 201 },
@@ -308,6 +326,18 @@ impl Mock {
 
     pub fn set_limit(&self, limit: Option<u32>) {
         self.state().limit = limit;
+    }
+
+    pub fn set_page_size(&self, n: usize) {
+        self.state().page_size = Some(n);
+    }
+
+    pub fn create_next_as(&self, email: &str) {
+        self.state().next_email = Some(email.into());
+    }
+
+    pub fn name_contacts_in_reverses(&self) {
+        self.state().contact_reverses = true;
     }
 
     pub fn forbid_contacts(&self) {

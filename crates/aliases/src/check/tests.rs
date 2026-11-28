@@ -75,6 +75,41 @@ fn addresses_are_lowercased_and_strict() {
 }
 
 #[test]
+fn reverse_addresses_may_carry_a_whole_recipient_and_aliases_may_not() {
+    let local = format!("shop+{}=accounts.examplecorporation.com", "n".repeat(60));
+    let reverse = AliasAddress::reverse_from_parts(&local, "anonaddy.me").unwrap();
+    assert!(!reverse.is_ordinary());
+    assert!(AliasAddress::from_parts(&local, "anonaddy.me").is_err());
+    assert!(AliasAddress::new(reverse.as_str()).is_err());
+    assert_eq!(
+        AliasAddress::new_reverse(reverse.as_str().to_ascii_uppercase()).unwrap(),
+        reverse
+    );
+    assert!(AliasAddress::new_reverse(format!("{}@c.example", "a".repeat(200))).is_ok());
+    assert!(AliasAddress::new_reverse(format!("{}@c.example", "a".repeat(201))).is_err());
+    let over = format!("{}@{}.example", "a".repeat(190), "b".repeat(60));
+    assert!(over.len() > 254);
+    assert!(AliasAddress::new_reverse(&over).is_err());
+    assert!(AliasAddress::reverse_from_parts("a@b", "c.example").is_err());
+    for bad in [
+        "a..b@c.example",
+        "a b@c.example",
+        "a@c.example\r\nBcc: x@y.example",
+    ] {
+        assert!(AliasAddress::new_reverse(bad).is_err());
+    }
+    let back: AliasAddress =
+        serde_json::from_str(&serde_json::to_string(&reverse).unwrap()).unwrap();
+    assert_eq!(back, reverse);
+    let mut long_alias = alias("1", "a@relay.example.net");
+    long_alias.address = reverse.clone();
+    assert_eq!(super::alias(&long_alias), Err(AliasError::Malformed));
+    let mut long_box = alias("1", "a@relay.example.net");
+    long_box.mailboxes = vec![reverse];
+    assert_eq!(super::alias(&long_box), Err(AliasError::Malformed));
+}
+
+#[test]
 fn debug_of_addresses_and_ids_hides_them() {
     let a = addr("secret-shop@relay.example.net");
     assert!(!format!("{a:?}").contains("secret"));
@@ -183,6 +218,7 @@ fn hostile_pages_are_refused() {
             alias("2", "b@relay.example.net"),
         ],
         next: None,
+        total: Some(2),
     };
     assert!(page(&ok, None).is_ok());
     let mut dup_id = ok.clone();
@@ -204,12 +240,14 @@ fn hostile_pages_are_refused() {
             .map(|i| alias(&i.to_string(), &format!("a{i}@relay.example.net")))
             .collect(),
         next: None,
+        total: None,
     };
     assert_eq!(page(&big, None), Err(AliasError::Malformed));
     let token = PageToken::new("p2").unwrap();
     let looping = AliasPage {
         aliases: vec![],
         next: Some(token.clone()),
+        total: None,
     };
     assert_eq!(page(&looping, Some(&token)), Err(AliasError::Malformed));
 }

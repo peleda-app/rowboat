@@ -2,6 +2,8 @@
 //! simple-login/app): the API key in the `Authentication` header, aliases listed 20 to a page,
 //! random and custom aliases, a toggle for enabling, deletion, and reverse aliases through the
 //! alias's contacts, so replies and new mail go out from the alias (`ReplyMode::ReverseLookup`).
+//! A listing ends on the first empty page, whatever page size the service uses, and its first
+//! and last pages carry the count of `/api/stats`.
 //!
 //! Every answer is read through [`fuzz_answers`]' decoders and checked against the contract
 //! before it is returned. Ids are SimpleLogin's numeric alias ids; anything else is `NotFound`
@@ -26,8 +28,6 @@ pub const DEFAULT_ENDPOINT: &str = "https://app.simplelogin.io";
 pub const KIND: &str = "simplelogin";
 /// The domain SimpleLogin signs forwarded mail with and keeps reverse aliases under.
 pub const DEFAULT_DOMAIN: &str = "simplelogin.co";
-/// Aliases on one page of `GET /api/v2/aliases`.
-pub const PAGE_SIZE: usize = 20;
 /// The highest page number a token may name.
 pub const MAX_PAGE_ID: u32 = 100_000;
 /// Most characters of a custom alias's prefix (SimpleLogin's own rule).
@@ -259,13 +259,37 @@ impl Client {
             .ok_or(AliasError::Refused)
     }
 
-    fn created(&self, request: &CreateAlias, a: Answer) -> Result<Alias, AliasError> {
-        let alias = wire::alias(&a.body)?;
-        check::created(request, &alias)?;
-        if self.is_reverse(&alias.address) {
-            return Err(AliasError::Malformed);
+    async fn created(&self, request: &CreateAlias, a: Answer) -> Result<Alias, AliasError> {
+        let checked = wire::alias(&a.body).and_then(|alias| {
+            check::created(request, &alias)?;
+            if self.is_reverse(&alias.address) {
+                return Err(AliasError::Malformed);
+            }
+            Ok(alias)
+        });
+        let e = match checked {
+            Ok(alias) => return Ok(alias),
+            Err(e) => e,
+        };
+        let Some(id) = wire::created_id(&a.body) else {
+            return Err(e);
+        };
+        let gone = self
+            .call(Method::Delete, &format!("/api/aliases/{id}"), None)
+            .await;
+        match gone.map(|g| g.status) {
+            Ok(200 | 403 | 404) => Err(e),
+            Err(t @ AliasError::Throttled { .. }) => Err(t),
+            _ => Err(AliasError::Unreachable),
         }
-        Ok(alias)
+    }
+
+    async fn total(&self) -> Result<u32, AliasError> {
+        let s = self.call(Method::Get, "/api/stats", None).await?;
+        if s.status != 200 {
+            return Err(AliasError::Refused);
+        }
+        Ok(wire::stats(&s.body)?.nb_alias)
     }
 
     fn is_reverse(&self, address: &AliasAddress) -> bool {
@@ -319,12 +343,21 @@ impl AliasService for Client {
             return Err(AliasError::Refused);
         }
         let aliases = wire::page(&a.body)?;
-        let next = if aliases.len() < PAGE_SIZE || page >= MAX_PAGE_ID {
+        let next = if aliases.is_empty() || page >= MAX_PAGE_ID {
             None
         } else {
             Some(PageToken::new((page + 1).to_string())?)
         };
-        let out = AliasPage { aliases, next };
+        let total = if page == 0 || next.is_none() {
+            Some(self.total().await?)
+        } else {
+            None
+        };
+        let out = AliasPage {
+            aliases,
+            next,
+            total,
+        };
         check::page(&out, after)?;
         Ok(out)
     }
@@ -345,7 +378,7 @@ impl AliasService for Client {
                     )
                     .await?;
                 match a.status {
-                    200 | 201 => self.created(request, a),
+                    200 | 201 => self.created(request, a).await,
                     s => Err(self.refused_create(s).await),
                 }
             }
@@ -375,7 +408,7 @@ impl AliasService for Client {
                     )
                     .await?;
                 match a.status {
-                    200 | 201 => self.created(request, a),
+                    200 | 201 => self.created(request, a).await,
                     s => Err(self.refused_create(s).await),
                 }
             }
@@ -458,6 +491,7 @@ pub fn fuzz_answers(body: &[u8]) {
     let _ = wire::toggled(body);
     let _ = wire::deleted(body);
     let _ = wire::contact(body);
+    let _ = wire::created_id(body);
 }
 
 #[cfg(test)]

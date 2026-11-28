@@ -134,14 +134,15 @@ pub fn reverse_form(local: &str) -> bool {
 }
 
 /// The reverse address that sends to `recipient` from `alias`, or `None` when addy.io's form
-/// cannot carry it (an alias with `+` or `=`, a recipient with `=`, or one too long).
+/// cannot carry it (an alias with `+` or `=`, a recipient with `=`, or a result over
+/// [`rowboat_aliases::MAX_REVERSE_LOCAL`] or [`rowboat_aliases::MAX_ADDRESS`] bytes).
 pub fn reverse_for(alias: &AliasAddress, recipient: &AliasAddress) -> Option<AliasAddress> {
     let local = alias.local_part();
     if local.contains(['+', '=']) || recipient.local_part().contains('=') {
         return None;
     }
     let reverse = format!("{local}+{}={}", recipient.local_part(), recipient.domain());
-    AliasAddress::from_parts(&reverse, alias.domain()).ok()
+    AliasAddress::reverse_from_parts(&reverse, alias.domain()).ok()
 }
 
 fn local_ok(local: &str) -> bool {
@@ -321,6 +322,7 @@ impl AliasService for Client {
         let out = AliasPage {
             aliases: got.aliases,
             next,
+            total: got.total,
         };
         check::page(&out, after)?;
         Ok(out)
@@ -369,21 +371,33 @@ impl AliasService for Client {
             422 if wire::local_part_refused(&a.body) => return Err(AliasError::Taken),
             _ => return Err(AliasError::Refused),
         }
-        let alias = wire::one(&a.body)?;
-        if check::created(request, &alias).is_err() || self.is_reverse(&alias.address) {
-            if matches!(request.mode, AliasMode::Custom { .. })
-                && alias.enabled
-                && !self.is_reverse(&alias.address)
-                && let Ok(id) = path_id(&alias.id)
+        let parsed = wire::one(&a.body);
+        let refusal = match &parsed {
+            Ok(alias)
+                if check::created(request, alias).is_ok() && !self.is_reverse(&alias.address) =>
             {
-                let _ = self
-                    .call(Method::Delete, &format!("/api/v1/aliases/{id}"), None)
-                    .await;
-                return Err(AliasError::Refused);
+                return parsed;
             }
-            return Err(AliasError::Malformed);
+            Ok(alias)
+                if matches!(request.mode, AliasMode::Custom { .. })
+                    && alias.enabled
+                    && !self.is_reverse(&alias.address) =>
+            {
+                AliasError::Refused
+            }
+            _ => AliasError::Malformed,
+        };
+        let Some(id) = wire::created_id(&a.body) else {
+            return Err(refusal);
+        };
+        let gone = self
+            .call(Method::Delete, &format!("/api/v1/aliases/{id}"), None)
+            .await;
+        match gone.map(|g| g.status) {
+            Ok(200 | 204 | 404) => Err(refusal),
+            Err(t @ AliasError::Throttled { .. }) => Err(t),
+            _ => Err(AliasError::Unreachable),
         }
-        Ok(alias)
     }
 
     async fn set_enabled(&self, alias: &AliasId, enabled: bool) -> Result<Alias, AliasError> {
@@ -448,7 +462,7 @@ impl AliasService for Client {
         if found.address.local_part().contains(['+', '=']) {
             return Err(AliasError::Unsupported);
         }
-        let reverse = reverse_for(&found.address, recipient).ok_or(AliasError::InvalidInput)?;
+        let reverse = reverse_for(&found.address, recipient).ok_or(AliasError::Unsupported)?;
         check::reverse(&self.info, recipient, &reverse)?;
         if !self.is_reverse(&reverse) {
             return Err(AliasError::Malformed);
@@ -464,6 +478,7 @@ pub fn fuzz_answers(body: &[u8]) {
     let _ = wire::page(body);
     let _ = wire::account(body);
     let _ = wire::local_part_refused(body);
+    let _ = wire::created_id(body);
 }
 
 #[cfg(test)]

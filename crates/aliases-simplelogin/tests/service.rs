@@ -251,7 +251,7 @@ async fn hostile_answers_are_malformed() {
     mock.push(Canned::new(200, dup));
     assert_eq!(s.list(None).await.err(), Some(AliasError::Malformed));
 
-    let long: Vec<String> = (0..21)
+    let long: Vec<String> = (0..=rowboat_aliases::MAX_PAGE as u64)
         .map(|i| sl_alias(i, &format!("a{i}@simplelogin.com"), true))
         .collect();
     mock.push(Canned::new(
@@ -377,5 +377,80 @@ async fn notes_written_on_the_website_are_one_line() {
         page.aliases[0].note.as_deref(),
         Some("first line second line")
     );
-    assert!(page.next.is_none());
+    assert_eq!(page.next.as_ref().map(PageToken::as_str), Some("1"));
+    assert_eq!(page.total, Some(0));
+}
+
+async fn list_all(s: &dyn AliasService) -> Vec<rowboat_aliases::Alias> {
+    let mut got = Vec::new();
+    let mut after: Option<PageToken> = None;
+    for _ in 0..100 {
+        let p = s.list(after.as_ref()).await.unwrap();
+        got.extend(p.aliases);
+        match p.next {
+            Some(n) => after = Some(n),
+            None => return got,
+        }
+    }
+    panic!("listing never ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_ends_on_an_empty_page_whatever_the_page_size() {
+    for size in [10, 20, 25] {
+        let mock = Mock::start();
+        mock.set_page_size(size);
+        let s = signed_in(&mock);
+        for _ in 0..45 {
+            s.create(&random()).await.unwrap();
+        }
+        let got = list_all(&*s).await;
+        assert_eq!(got.len(), 45, "page size {size}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reverse_aliases_naming_a_long_contact_are_kept() {
+    let mock = Mock::start();
+    mock.name_contacts_in_reverses();
+    let s = signed_in(&mock);
+    let a = s.create(&random()).await.unwrap();
+    let long = AliasAddress::new(format!("{}@example.org", "n".repeat(60))).unwrap();
+    let r = s.reverse_address(&a.id, &long).await.unwrap();
+    assert!(r.local_part().len() > 64);
+    assert!(r.as_str().ends_with("@simplelogin.co"));
+    assert_eq!(s.reverse_address(&a.id, &long).await.unwrap(), r);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_created_alias_that_fails_the_checks_is_deleted_again() {
+    let mock = Mock::start();
+    let s = signed_in(&mock);
+    mock.create_next_as("ra+x@simplelogin.co");
+    assert_eq!(s.create(&random()).await.err(), Some(AliasError::Malformed));
+    assert_eq!(mock.alias_count(), 0, "the reverse-shaped alias was left");
+
+    mock.create_next_as("evil@simplelogin.com\r\nBcc: x@example.net");
+    assert_eq!(s.create(&random()).await.err(), Some(AliasError::Malformed));
+    assert_eq!(mock.alias_count(), 0, "the unreadable alias was left");
+
+    mock.create_next_as("other@custom.example");
+    assert_eq!(
+        s.create(&custom("shop")).await.err(),
+        Some(AliasError::Malformed)
+    );
+    assert_eq!(mock.alias_count(), 0, "the changed custom alias was left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_clean_up_is_not_reported_as_a_refusal() {
+    let mock = Mock::start();
+    let s = signed_in(&mock);
+    mock.create_next_as("ra+x@simplelogin.co");
+    mock.push(Canned::new(500, "{}").on("/api/aliases/1"));
+    assert_eq!(
+        s.create(&random()).await.err(),
+        Some(AliasError::Unreachable)
+    );
+    assert_eq!(mock.alias_count(), 1);
 }

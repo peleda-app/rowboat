@@ -1,10 +1,8 @@
 use rowboat_aliases::{
-    Alias, AliasAddress, AliasError, AliasId, MAX_MAILBOXES, MAX_PAGE_TOKEN, check,
+    Alias, AliasAddress, AliasError, AliasId, MAX_MAILBOXES, MAX_PAGE, MAX_PAGE_TOKEN, check,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-
-use crate::PAGE_SIZE;
 
 const MAX_SUFFIXES: usize = 256;
 const MAX_MAILBOX_LIST: usize = 256;
@@ -61,6 +59,15 @@ pub fn alias(body: &[u8]) -> Result<Alias, AliasError> {
 }
 
 #[derive(Deserialize)]
+struct WireId {
+    id: u64,
+}
+
+pub fn created_id(body: &[u8]) -> Option<u64> {
+    json::<WireId>(body).ok().map(|w| w.id)
+}
+
+#[derive(Deserialize)]
 struct WirePage {
     aliases: Vec<serde::de::IgnoredAny>,
 }
@@ -72,7 +79,7 @@ struct WirePageFull {
 
 pub fn page(body: &[u8]) -> Result<Vec<Alias>, AliasError> {
     let shallow: WirePage = json(body)?;
-    if shallow.aliases.len() > PAGE_SIZE {
+    if shallow.aliases.len() > MAX_PAGE {
         return Err(AliasError::Malformed);
     }
     let full: WirePageFull = json(body)?;
@@ -192,5 +199,5 @@ pub fn contact(body: &[u8]) -> Result<AliasAddress, AliasError> {
         }
         (None, None) => return Err(AliasError::Malformed),
     };
-    AliasAddress::new(raw.trim()).map_err(|_| AliasError::Malformed)
+    AliasAddress::new_reverse(raw.trim()).map_err(|_| AliasError::Malformed)
 }

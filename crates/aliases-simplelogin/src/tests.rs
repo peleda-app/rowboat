@@ -1,6 +1,7 @@
 use proptest::prelude::*;
 
 use super::*;
+use rowboat_aliases::MAX_PAGE;
 
 fn connector() -> SimpleLogin {
     SimpleLogin::new(SimpleLoginConfig::default()).unwrap()
@@ -152,17 +153,17 @@ fn aliases_decode_and_hostile_ones_are_malformed() {
 }
 
 #[test]
-fn pages_longer_than_simplelogin_sends_are_malformed() {
-    let list: Vec<_> = (0..21)
+fn pages_longer_than_the_contract_allows_are_malformed() {
+    let list: Vec<_> = (0..=MAX_PAGE as u64)
         .map(|i| alias_json(i, &format!("a{i}@example.com")))
         .collect();
     let body = serde_json::json!({ "aliases": list }).to_string();
     assert_eq!(wire::page(body.as_bytes()), Err(AliasError::Malformed));
-    let ok: Vec<_> = (0..20)
+    let ok: Vec<_> = (0..MAX_PAGE as u64)
         .map(|i| alias_json(i, &format!("a{i}@example.com")))
         .collect();
     let body = serde_json::json!({ "aliases": ok }).to_string();
-    assert_eq!(wire::page(body.as_bytes()).unwrap().len(), 20);
+    assert_eq!(wire::page(body.as_bytes()).unwrap().len(), MAX_PAGE);
 }
 
 #[test]
