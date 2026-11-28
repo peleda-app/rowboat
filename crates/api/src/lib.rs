@@ -7,6 +7,7 @@
 //! [`testing::validation`] and [`testing::seeded`].
 
 pub mod activity;
+pub mod aliases;
 pub mod check;
 pub mod cursor;
 mod error;
@@ -25,6 +26,11 @@ use bytes::Bytes;
 pub use activity::{
     ACTIVITY_EVENT_BUFFER, Activity, ActivityEvent, ActivityEventStream, ActivityView,
     MAX_ACTIVITY_TTL_SECS,
+};
+pub use aliases::{
+    AliasAddress, AliasCapabilities, AliasConnection, AliasHealth, AliasId, AliasInfo, AliasMatch,
+    AliasMode, CreateAlias, Limits as AliasLimits, ReplyMode, ServiceInfo as AliasServiceInfo,
+    ServiceKind,
 };
 pub use error::NodeError;
 pub use events::{
@@ -390,6 +396,108 @@ pub trait NodeApi: Send + Sync {
 
     /// Whether this device publishes its activity.
     async fn activity_publishing(&self) -> Result<bool, NodeError>;
+
+    /// The alias services this node can reach, sorted by kind (docs/ALIASES.md).
+    async fn alias_services(&self) -> Result<Vec<AliasServiceInfo>, NodeError>;
+
+    /// Connects an alias service to `account` (the account its aliases forward to) with the
+    /// person's credential: checks it with the service first ([`NodeError::AuthFailed`] when
+    /// refused, and then nothing is stored), seals it like the account's mail password, reads the
+    /// aliases and keeps them. Connecting again replaces the credential. The credential and the
+    /// aliases move with the account's lease; only the account's leader calls the service, so
+    /// another node answers [`NodeError::Unavailable`]. [`NodeError::NotFound`] for an unknown
+    /// account or service.
+    async fn connect_alias_service(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+        credential: Secret,
+    ) -> Result<AliasConnection, NodeError>;
+
+    /// Forgets the service's credential and aliases for `account` (the aliases stay at the
+    /// service); `false` when it was not connected.
+    async fn disconnect_alias_service(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+    ) -> Result<bool, NodeError>;
+
+    /// The connected services of one account or of every account, by account then kind.
+    async fn alias_connections(
+        &self,
+        account: Option<&AccountId>,
+    ) -> Result<Vec<AliasConnection>, NodeError>;
+
+    /// Reads the account's aliases from the service again and replaces what the node keeps
+    /// (a service that cannot list keeps the aliases made through this node). Every answer is
+    /// checked: a malformed one is [`NodeError::ServerRefused`] and changes nothing.
+    async fn refresh_aliases(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+    ) -> Result<AliasConnection, NodeError>;
+
+    /// The aliases the node keeps for `account`, of one service or all, sorted by address.
+    async fn list_aliases(
+        &self,
+        account: &AccountId,
+        service: Option<&ServiceKind>,
+    ) -> Result<Vec<AliasInfo>, NodeError>;
+
+    /// Creates an alias at the service and keeps it. [`NodeError::Unsupported`] for a mode or a
+    /// note the service lacks, [`NodeError::QuotaFull`] past the plan,
+    /// [`NodeError::AddressTaken`] for a custom address in use, [`NodeError::InvalidInput`] for
+    /// a request breaking [`check::alias_request`] or the service's domains.
+    async fn create_alias(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+        request: CreateAlias,
+    ) -> Result<AliasInfo, NodeError>;
+
+    /// Turns forwarding of an alias on or off at the service.
+    async fn set_alias_enabled(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+        alias: &AliasId,
+        enabled: bool,
+    ) -> Result<AliasInfo, NodeError>;
+
+    /// Deletes an alias at the service for good; `false` when neither the node nor the service
+    /// knew it.
+    async fn delete_alias(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+        alias: &AliasId,
+    ) -> Result<bool, NodeError>;
+
+    /// The address to write to so that mail to `recipient` goes out from `alias`: `recipient`
+    /// itself when it already is one of the service's reverse addresses, else the service's
+    /// reverse address for it ([`ReplyMode::ReverseLookup`] services only;
+    /// [`NodeError::Unsupported`] otherwise or without the plan's replies). Never logged.
+    async fn alias_reply_address(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+        alias: &AliasId,
+        recipient: &EmailAddress,
+    ) -> Result<EmailAddress, NodeError>;
+
+    /// Sends `draft` from the alias, as [`NodeApi::send`] does, after checking that it can only
+    /// leave through the service: the alias is enabled and of the draft's account, the service
+    /// and plan allow replies ([`NodeError::Unsupported`]), the account's address is one of the
+    /// alias's mailboxes when the service names them, and every recipient (`to`, `cc`, `bcc`) is
+    /// one of the service's reverse addresses ([`NodeError::InvalidInput`] otherwise, so the
+    /// person's own address never reaches a correspondent directly). Only on the account's
+    /// leader ([`NodeError::Unavailable`] elsewhere).
+    async fn send_from_alias(
+        &self,
+        draft: Draft,
+        service: &ServiceKind,
+        alias: &AliasId,
+    ) -> Result<SendQueued, NodeError>;
 
     /// Activities from the group's other devices that passed every check on receipt (the sender
     /// counts in the group log, not expired by this node's clock, every id in this node's replica

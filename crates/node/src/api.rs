@@ -395,7 +395,7 @@ impl Api {
     }
 
     /// The account's record, when this node may read it and, with `class`, issue that class.
-    async fn meta_for(
+    pub(crate) async fn meta_for(
         &self,
         account: &AccountId,
         class: Option<CommandClass>,
@@ -651,7 +651,7 @@ impl Api {
 }
 
 impl Api {
-    fn unlocked(&self) -> Result<(), NodeError> {
+    pub(crate) fn unlocked(&self) -> Result<(), NodeError> {
         let core = self.core();
         match core.group.membership() {
             Ok(m) if core.group.lost.locked(&m) => Err(NodeError::MembershipLocked),
@@ -1122,6 +1122,18 @@ impl NodeApi for Api {
             .await?
             .ok_or(NodeError::NotFound)?;
         let message_id = detail.envelope.message_id.clone();
+        let recipients: Vec<String> = detail
+            .envelope
+            .to
+            .iter()
+            .chain(detail.envelope.cc.iter())
+            .filter_map(|a| a.address.clone())
+            .collect();
+        let alias = crate::aliases::recognize(
+            &crate::aliases::connections(self.core(), account).await?,
+            &recipients,
+            &detail.envelope.tags,
+        );
         let env = envelope(account, detail.envelope).ok_or(NodeError::Internal)?;
         let env = self.core().overlay.apply(env.clone(), None).unwrap_or(env);
         Ok(MessageDetail {
@@ -1149,6 +1161,7 @@ impl NodeApi for Api {
                     size: a.size,
                 })
                 .collect(),
+            alias,
         })
     }
 
@@ -1872,6 +1885,100 @@ impl NodeApi for Api {
 
     async fn activity_publishing(&self) -> Result<bool, NodeError> {
         Ok(self.core().activity.publishing())
+    }
+
+    async fn alias_services(&self) -> Result<Vec<AliasServiceInfo>, NodeError> {
+        self.alias_services_impl().await
+    }
+
+    async fn connect_alias_service(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+        credential: Secret,
+    ) -> Result<AliasConnection, NodeError> {
+        self.connect_alias_service_impl(account, service, credential)
+            .await
+    }
+
+    async fn disconnect_alias_service(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+    ) -> Result<bool, NodeError> {
+        self.disconnect_alias_service_impl(account, service).await
+    }
+
+    async fn alias_connections(
+        &self,
+        account: Option<&AccountId>,
+    ) -> Result<Vec<AliasConnection>, NodeError> {
+        self.alias_connections_impl(account).await
+    }
+
+    async fn refresh_aliases(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+    ) -> Result<AliasConnection, NodeError> {
+        self.refresh_aliases_impl(account, service).await
+    }
+
+    async fn list_aliases(
+        &self,
+        account: &AccountId,
+        service: Option<&ServiceKind>,
+    ) -> Result<Vec<AliasInfo>, NodeError> {
+        self.list_aliases_impl(account, service).await
+    }
+
+    async fn create_alias(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+        request: CreateAlias,
+    ) -> Result<AliasInfo, NodeError> {
+        self.create_alias_impl(account, service, request).await
+    }
+
+    async fn set_alias_enabled(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+        alias: &AliasId,
+        enabled: bool,
+    ) -> Result<AliasInfo, NodeError> {
+        self.set_alias_enabled_impl(account, service, alias, enabled)
+            .await
+    }
+
+    async fn delete_alias(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+        alias: &AliasId,
+    ) -> Result<bool, NodeError> {
+        self.delete_alias_impl(account, service, alias).await
+    }
+
+    async fn alias_reply_address(
+        &self,
+        account: &AccountId,
+        service: &ServiceKind,
+        alias: &AliasId,
+        recipient: &EmailAddress,
+    ) -> Result<EmailAddress, NodeError> {
+        self.alias_reply_address_impl(account, service, alias, recipient)
+            .await
+    }
+
+    async fn send_from_alias(
+        &self,
+        draft: Draft,
+        service: &ServiceKind,
+        alias: &AliasId,
+    ) -> Result<SendQueued, NodeError> {
+        self.send_from_alias_impl(draft, service, alias).await
     }
 
     fn activity_events(&self) -> ActivityEventStream {

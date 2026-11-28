@@ -44,6 +44,10 @@ pub(crate) struct Arrival {
     pub sender_address: Option<String>,
     /// That sender's display name, when it has one.
     pub sender_name: Option<String>,
+    /// The `To` and `Cc` addresses, for recognizing the alias it came through.
+    pub recipients: Vec<String>,
+    /// The address of the alias it came through, when the node recognizes one.
+    pub alias: Option<String>,
 }
 
 fn folder(role: Option<&str>) -> FolderRole {
@@ -154,7 +158,7 @@ pub(crate) fn is_muted(account: &str, a: &Arrival, rules: &NotifyRules) -> bool 
             mailbox: &a.mailbox,
             sender: a.sender_address.as_deref(),
             category: a.tags.iter().find_map(|t| t.strip_prefix("category.")),
-            alias: None,
+            alias: a.alias.as_deref(),
         },
     )
     .is_some()
@@ -271,7 +275,14 @@ pub(crate) async fn arrived(core: &Core, account: AccountId, checkpoint: u64, ad
                     .as_deref()
                     .and_then(|a| a.rsplit_once('@'))
                     .map(|(_, d)| d.to_owned());
+                let recipients =
+                    e.to.iter()
+                        .chain(e.cc.iter())
+                        .filter_map(|r| r.address.clone())
+                        .collect();
                 Some(Arrival {
+                    recipients,
+                    alias: None,
                     role: roles.get(&a.mailbox).cloned().flatten(),
                     message: e.id,
                     thread: e.thread,
@@ -293,6 +304,17 @@ pub(crate) async fn arrived(core: &Core, account: AccountId, checkpoint: u64, ad
     if arrivals.is_empty() {
         return;
     }
+    let connections = crate::aliases::connections(core, &account)
+        .await
+        .unwrap_or_default();
+    let arrivals: Vec<Arrival> = arrivals
+        .into_iter()
+        .map(|mut a| {
+            a.alias = crate::aliases::recognize(&connections, &a.recipients, &a.tags)
+                .map(|m| m.address.as_str().to_owned());
+            a
+        })
+        .collect();
     crate::push::ensure_loaded(core).await;
     let rules = core
         .group
@@ -339,6 +361,8 @@ mod tests {
             sender_domain: Some("example.com".into()),
             sender_address: Some(format!("sender{n}@example.com")),
             sender_name: Some(format!("Sender {n}")),
+            recipients: vec!["ada@example.com".into()],
+            alias: None,
         }
     }
 
@@ -353,6 +377,28 @@ mod tests {
             &mut rate,
             NOW,
         )
+    }
+
+    #[test]
+    fn mail_through_a_muted_alias_never_notifies() {
+        let rules = NotifyRules {
+            muted_aliases: vec!["shop@relay.example.net".into()],
+            ..NotifyRules::default()
+        };
+        let mut through = arrival(1);
+        through.alias = Some("shop@relay.example.net".into());
+        let mut rate = RateState::default();
+        let settings = settings(account().as_str(), true, &[]);
+        let got = decide(
+            &account(),
+            &[through, arrival(2)],
+            &settings,
+            &rules,
+            &mut rate,
+            NOW,
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].thread, ThreadId::new(3).unwrap());
     }
 
     #[test]

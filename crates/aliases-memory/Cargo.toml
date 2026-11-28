@@ -1,0 +1,26 @@
+[package]
+name = "rowboat-aliases-memory"
+description = "An alias service in memory, with failure and hostile-answer injection, for tests and the test profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "implementation"
+implements = "rowboat-aliases"
+
+[dependencies]
+rowboat-aliases.workspace = true
+rowboat-keystore.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+rowboat-aliases = { workspace = true, features = ["testing"] }
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -4080,6 +4080,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowboat-aliases"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "rowboat-keystore",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rowboat-api"
 version = "0.0.0"
 dependencies = [
@@ -4087,6 +4097,7 @@ dependencies = [
  "bytes",
  "data-encoding",
  "futures",
+ "rowboat-aliases",
  "rowboat-discover",
  "rowboat-keystore",
  "rowboat-rules",
@@ -4289,6 +4300,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "rinse-mail",
+ "rowboat-aliases",
  "rowboat-api",
  "rowboat-category",
  "rowboat-category-bento",

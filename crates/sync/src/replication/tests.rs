@@ -1394,6 +1394,17 @@ async fn holder_state(w: &World, ring: &dyn skein_keyring::Keyring) {
     put(&w.a, &format!("state/{a}"), b"state-1").await;
     put(&w.a, &format!("rowboat/cmdkeys/{a}/k1"), b"key-1").await;
     put(&w.a, &format!("rowboat/drafts/{a}/d1"), b"draft-1").await;
+    put(&w.a, &format!("rowboat/aliases/{a}/memory"), b"aliases-1").await;
+    let alias_path = format!("credentials/{a}/alias-memory");
+    let alias_sealed = ring
+        .seal(
+            &skein_keyring::KeyScope::account_of(&tenant(), a),
+            &alias_path,
+            b"alias-key-test",
+        )
+        .await
+        .unwrap();
+    put(&w.a, &alias_path, &alias_sealed).await;
     let path = format!("credentials/{a}/password");
     let sealed = ring
         .seal(
@@ -1470,6 +1481,31 @@ async fn an_offer_moves_the_state_sealed_until_the_next_holder_opens_it() {
         get(&w.b, &format!("rowboat/drafts/{a}/d1")).await.unwrap(),
         b"draft-1",
         "the drafts index moves with the account"
+    );
+    assert_eq!(
+        get(&w.b, &format!("rowboat/aliases/{a}/memory"))
+            .await
+            .unwrap(),
+        b"aliases-1",
+        "the alias records move with the account"
+    );
+    assert!(
+        !offer.sealed.windows(14).any(|x| x == b"alias-key-test"),
+        "alias credentials travel sealed"
+    );
+    let alias_path = format!("credentials/{a}/alias-memory");
+    let alias_sealed = get(&w.b, &alias_path).await.unwrap();
+    assert_eq!(
+        ring_b
+            .open(
+                &skein_keyring::KeyScope::account_of(&tenant(), a),
+                &alias_path,
+                &alias_sealed,
+            )
+            .await
+            .unwrap(),
+        b"alias-key-test",
+        "the alias credential is sealed again under the new holder's keyring"
     );
     let path = format!("credentials/{a}/password");
     let sealed = get(&w.b, &path).await.unwrap();

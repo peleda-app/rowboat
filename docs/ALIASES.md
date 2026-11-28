@@ -1,0 +1,82 @@
+# Aliases
+
+[PLAN.md](PLAN.md) item 4 and phase 5: email aliases from external services (SimpleLogin, addy.io, Firefox Relay, DuckDuckGo Email Protection). The person creates, lists, enables, disables and deletes aliases from the app; incoming mail is marked with the alias it came through; replies go out from the alias where the service supports it; the person's notification rules can mute an alias.
+
+Status: the contract (`rowboat-aliases`), the memory service (`rowboat-aliases-memory`) and the node's wiring were built on 2026-11-28. The four providers (`aliases-simplelogin`, `aliases-addy`, `aliases-firefox`, `aliases-duck`) are the next steps. Where this document and the code disagree, the crates' `docs/README.md` win.
+
+## Crates
+
+| Crate | Package | Kind | Job |
+| --- | --- | --- | --- |
+| `crates/aliases` | `rowboat-aliases` | contract | `AliasConnector` and `AliasService`, the types in their signatures, `AliasError`, the checks of every answer, the recognition rules, the conformance suite |
+| `crates/aliases-memory` | `rowboat-aliases-memory` | implementation | one service in memory with failure and hostile-answer injection; the test profile's fakes reach it as kind `memory` |
+
+The node takes its connectors from `NodeBuilder::alias_services(Vec<Arc<dyn AliasConnector>>)` (none by default; a connector whose description fails `check::info` or repeats a kind is left out).
+
+## The contract
+
+A connector describes its service (`ServiceInfo`: kind, display name, `Capabilities`, the DKIM domains it forwards from, the domains of its reverse addresses, an optional recipient header, the domains custom aliases may use) and turns a credential into an `AliasService` without I/O. The service answers `limits` (the plan: alias limit, aliases used, whether replies are included; also proves the credential), `list` (pages of at most 500 with an opaque token), `create` (random or `local_part@domain`, with an optional note), `set_enabled`, `delete` and `reverse_address` (the address that makes mail to a recipient go out from the alias). Errors are kinds: `InvalidInput`, `AuthFailed`, `NotFound`, `Unsupported`, `LimitReached`, `Taken`, `Throttled { retry_after_secs }`, `Unreachable`, `Refused`, `Malformed`.
+
+Replies (`ReplyMode`) differ per service: `none`; `reverse_address`, where forwarded mail names a reverse address in `From` or `Reply-To` and replying to it from a mailbox of the alias goes out from the alias; `reverse_lookup`, where the service also hands out a reverse address for any recipient, so new mail can go out from the alias. A plan without replies (`Limits::replies` false) counts as `none`.
+
+Everything a service returns is untrusted. The node runs `check::page`, `check::created`, `check::toggled` and `check::reverse` on every answer, and an answer that fails changes nothing and is `ServerRefused`. Addresses (`AliasAddress`) are strict lowercase dot-atoms on DNS names; ids, tokens and addresses check themselves when deserialized and hide themselves in `Debug`.
+
+## Credentials
+
+A service is connected to one account: the account its aliases forward to. `connect_alias_service` checks the credential with the service first (nothing is stored when it is refused), then seals it under the account's keyring scope at `credentials/{account}/alias-{kind}`, as the mail password is sealed at `credentials/{account}/password`, and keeps the alias list at `rowboat/aliases/{account}/{kind}`. Both live in the sealed objects: the credential is never on disk in the clear, never returned, logged or put into an event or error.
+
+Both move with the account's lease. `rowboat_sync::handover::export` takes every secret under `credentials/{account}/` (opened and carried inside the offer sealed with the account resource's secret key) and the node tree `rowboat/aliases` (`ALIAS_RECORDS`); `import` seals the credential again under the new holder's keyring. When the account is removed, the credential goes with the account's credentials and keyring scope and the records are deleted; the aliases stay at the service. This answers the second half of question 6: only the account's leader calls a service.
+
+## The node's calls
+
+| Operation | Does | Class |
+| --- | --- | --- |
+| `alias_services()` | the services the node can reach, by kind | |
+| `connect_alias_service(account, service, credential)` | checks the credential, seals it, reads the aliases (a service that cannot list keeps what the node made), returns `AliasConnection`; connecting again replaces the credential | `alias-connect` |
+| `disconnect_alias_service(account, service)` | forgets the credential and the aliases (they stay at the service); `false` when not connected | `alias-connect` |
+| `alias_connections(account?)` | `AliasConnection { account, service, connected_at, refreshed_at, limits, aliases, truncated, health }` by account then kind | |
+| `refresh_aliases(account, service)` | reads the plan and the aliases again; `health` back to `ok` | `alias-refresh` |
+| `list_aliases(account, service?)` | `AliasInfo { account, service, id, address, enabled, note, mailboxes, created_at, reply }`, sorted by address | |
+| `create_alias(account, service, CreateAlias)` | creates and keeps it; `Unsupported` for a mode or note the service lacks, `QuotaFull` past the plan, `AddressTaken`, `InvalidInput` for a request breaking `check::alias_request` or the service's domains | `alias-create` |
+| `set_alias_enabled(account, service, alias, enabled)` | at the service, then kept | `alias-update` |
+| `delete_alias(account, service, alias)` | at the service for good; `false` when neither knew it | `alias-delete` |
+| `alias_reply_address(account, service, alias, recipient)` | the recipient itself when it already is a reverse address, else the service's reverse address for it (`reverse_lookup` only, else `Unsupported`), checked; never logged | `mail-send` |
+| `send_from_alias(draft, service, alias)` | `send` after the checks below | `mail-send` |
+
+Every call that reaches a service runs only on the account's leader; another node answers `Unavailable`, as `update_password` does. A failed call records the connection's `health` (`auth_failed`, `throttled`, `unreachable`); `AuthFailed` asks the person for a new credential. The requests are reserved as Baton payloads (`Request::ConnectAliasService` without the credential, `DisconnectAliasService`, `RefreshAliases`, `CreateAlias`, `SetAliasEnabled`, `DeleteAlias`, `SendFromAlias`), and the five `alias-*` classes are granted with every account (accounts made before they existed get them on the first alias call, from a node of their creator). New errors: `NodeError::Unsupported` and `NodeError::AddressTaken`.
+
+## Recognizing the alias of a message
+
+The node never parses message bytes, so recognition uses what rinse's checked render gives and what the database stores.
+
+1. **Forwarded by the service.** The parser adapter tags a message `alias.via.<kind>` when the topmost `Authentication-Results` field (position 0) has an authserv-id of the account's own receivers (`rowboat_spam_signals::is_receiver`, the same rule the spam filter uses) and reports `dkim=pass` for one of the service's forwarding domains or a name under one (`check::forwarded_by`). Fields lower in the header, and fields from any other server, are written by the sender and never count. At most two such tags. The parser's version names the services and their forwarding domains, so a change re-parses.
+2. **Which alias.** On read (`get_message`) and for every arrival the notify pipeline decides, `check::recognize` looks at the `To` and `Cc` addresses against the aliases the leader keeps for the account: a recipient that is an alias of a service that forwarded the message is attached `verified`; a recipient that is any known alias is attached unverified. Only known aliases are ever attached: an unknown address at a service's domain is nothing.
+3. **The service's own header.** A service may write the alias into a header of its own (`ServiceInfo::recipient_header`). `check::header_recipient` trusts it only under a DKIM signature of one of the service's forwarding domains that covers the field and that the receiver passed for exactly that signer; a header the service does not sign, or one signed by anybody else, is ignored. Rinse does not expose header values or the signed field list today, so the node passes none and recognition rests on steps 1 and 2 (question 105).
+
+`MessageDetail::alias` carries the result as `AliasMatch { service, alias, address, verified }`. The app shows an unverified match as unconfirmed. A match only ever lowers attention (a mute) or labels; it never raises a grade (SEC-8).
+
+## Rules and notifications
+
+`NotifyRules::muted_aliases` (reserved in PUSH.md) now applies: an arrival whose recognized alias address is muted never notifies on the desktop (`NewMail`) and is never pushed. A sender who writes a muted alias into `To` can only silence their own mail.
+
+## Replies from an alias
+
+`send_from_alias` sends only when the reply can leave through the service and nowhere else:
+
+- the alias is one the leader keeps for the draft's account, and enabled (`InvalidInput` otherwise);
+- the service and the plan allow replies (`Unsupported` otherwise);
+- when the service names the alias's mailboxes, the account's address is one of them (`InvalidInput`), since the service relays only from them;
+- every recipient in `to`, `cc` and `bcc` is one of the service's reverse addresses (`InvalidInput`), so the person's own address never reaches a correspondent directly. For a new correspondent the app asks `alias_reply_address` first.
+
+The message is then sent like any other from the account's address; the service rewrites the sender to the alias. A send cancelled inside its undo window comes back as an ordinary draft.
+
+## Limits
+
+At most `MAX_KEPT_ALIASES` (10,000) aliases per connection (the rest marks it `truncated` and is not recognized), 200 pages per refresh, a repeated page token or alias id is `Malformed`, at most 100 recipients read per message, 500 aliases per page, 16 mailboxes per alias, notes of 256 characters, credentials of 4,096 printable bytes.
+
+## Tests
+
+- `rowboat-aliases`: unit and property tests of every check (strict addresses and their injections, hostile pages, created and toggled answers, reverse addresses at the recipient or outside the reply domains, forwarding only from the receiver's own field, headers only under the service's signature, recognition that never invents an alias); the conformance suite `testing::service`.
+- `rowboat-aliases-memory`: the suite with every capability, with few, and without replies; hostile answers fail the callers' checks; injected failures.
+- `rowboat-api`: alias requests round trip and are checked on decode (custom addresses, notes, forged kinds and ids); error mapping without content.
+- `rowboat-node` (`tests/aliases.rs`): the credential is checked before anything is stored; create, custom, taken, toggle, delete, limits, throttling and a rotated credential with the health they leave; recognition with a verified forward, a forward claimed by an outside authserv-id, a forged field under the receiver's, another signer, an unknown address at the service; replies refused to a direct recipient or a hidden `Bcc`, from a disabled alias, without the plan's replies, from an alias of another mailbox, and sent to the reverse address only; hostile service answers change nothing; a service that cannot list; removal forgets records and credentials; the credential and alias addresses never reach logs, answers or the objects directory in the clear. `tests/handover.rs`: the credential and the aliases move to the server with the account, open there, and come back with a withdrawal; only the leader calls the service. Unit tests: a muted alias never notifies and is never pushed.

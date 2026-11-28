@@ -15,6 +15,7 @@ kind = "library"
 [features]
 testing = [
   "dep:rowboat-keystore-memory",
+  "dep:rowboat-aliases-memory",
   "dep:rowboat-endpoint-memory",
   "dep:rinse-mail-direct",
   "dep:tempfile",
@@ -26,6 +27,7 @@ testing = [
 
 [dependencies]
 rowboat-api.workspace = true
+rowboat-aliases.workspace = true
 rowboat-keystore.workspace = true
 rowboat-discover.workspace = true
 rowboat-discover-table.workspace = true
@@ -93,6 +95,7 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 tracing.workspace = true
 zeroize.workspace = true
 rowboat-keystore-memory = { workspace = true, optional = true }
+rowboat-aliases-memory = { workspace = true, optional = true }
 rowboat-endpoint-memory = { workspace = true, optional = true }
 rinse-mail-direct = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
@@ -112,6 +115,7 @@ skein-send = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 rowboat-push-send = { workspace = true, features = ["testing"] }
 rowboat-push-send-null.workspace = true
+rowboat-aliases-memory.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "net", "io-util"] }
 tracing-subscriber.workspace = true
@@ -150,6 +154,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "activity"
+required-features = ["testing"]
+
+[[test]]
+name = "aliases"
 required-features = ["testing"]
 
 [lints]

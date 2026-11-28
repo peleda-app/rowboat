@@ -35,6 +35,22 @@ fn ok(cond: bool) -> Result<(), NodeError> {
     }
 }
 
+/// A request for a new alias as far as it can be checked without the service: a custom address
+/// that forms a valid lowercase address, a note of one line of at most
+/// [`rowboat_aliases::MAX_NOTE_CHARS`] characters. The node runs [`crate::aliases::create`]
+/// against the service's description as well.
+pub fn alias_request(r: &rowboat_aliases::CreateAlias) -> Result<(), NodeError> {
+    if let rowboat_aliases::AliasMode::Custom { local_part, domain } = &r.mode {
+        let a = rowboat_aliases::AliasAddress::from_parts(local_part, domain)
+            .map_err(|_| NodeError::InvalidInput)?;
+        ok(a.as_str() == format!("{local_part}@{domain}"))?;
+    }
+    match &r.note {
+        Some(n) => rowboat_aliases::check::note(n).map_err(|_| NodeError::InvalidInput),
+        None => Ok(()),
+    }
+}
+
 /// A new account's setup.
 pub fn setup(s: &AccountSetup) -> Result<(), NodeError> {
     ok(s.display_name

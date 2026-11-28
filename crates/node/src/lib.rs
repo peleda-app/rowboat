@@ -22,6 +22,7 @@
 //! master key, in the objects directory (account passwords). Logs carry ids, counts and kinds.
 
 mod activity;
+mod aliases;
 mod api;
 mod boot;
 mod clock;

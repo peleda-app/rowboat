@@ -4,7 +4,9 @@
 //! continue lives in the holder's control store: the account record, its credentials, the
 //! engine's cursors, state and start markers, the push and status records, the node's own record
 //! of the account (address, display name), the notify pipeline's ledger (the last page decided
-//! and the deliveries not yet made, PUSH.md), the drafts index (bodies travel apart), the point a holder took the account over from a
+//! and the deliveries not yet made, PUSH.md), the drafts index (bodies travel apart), the alias
+//! services connected to the account with their aliases (their credentials travel with the
+//! account's other credentials, ALIASES.md), the point a holder took the account over from a
 //! silent server, the `cmdkey` records and the queued commands. [`export`] collects them into an [`Offer`]: the holder's signed head
 //! in the clear, and the state sealed with the account resource's **secret key** (only nodes with
 //! `lead` hold it) bound to that head, the account and the key epoch. Credentials travel as
@@ -38,7 +40,11 @@ pub const MAX_STATE: usize = 32 * 1024 * 1024;
 pub const MAX_RECORDS: usize = 100_000;
 const PURPOSE: &str = "rowboat-handover-v1";
 const CREDENTIALS: &str = "credentials";
-const NODE_TREES: [&str; 2] = ["rowboat/cmdkeys", crate::drafts::DRAFTS];
+const NODE_TREES: [&str; 3] = ["rowboat/cmdkeys", crate::drafts::DRAFTS, ALIAS_RECORDS];
+/// Where a node keeps, per account, the alias services connected to it and their aliases
+/// (`{ALIAS_RECORDS}/{account}/{service}`); they move with the account's state, as the services'
+/// sealed credentials (`credentials/{account}/alias-{service}`) do.
+pub const ALIAS_RECORDS: &str = "rowboat/aliases";
 const NODE_RECORDS: [&str; 3] = ["rowboat/accounts", "rowboat/notified", TAKEOVER_RECORDS];
 /// Where a node keeps, per account, the point it took the account over from a silent server
 /// (`{TAKEOVER_RECORDS}/{account}`); it moves with the account's state ([`crate::Host::silent_takeover`]).

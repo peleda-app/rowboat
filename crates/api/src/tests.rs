@@ -293,6 +293,107 @@ fn push_requests_round_trip_and_are_checked() {
 }
 
 #[test]
+fn alias_requests_round_trip_and_are_checked() {
+    let service = ServiceKind::new("memory").unwrap();
+    let alias = AliasId::new("m00000001").unwrap();
+    let custom = |local: &str, note: Option<&str>| Request::CreateAlias {
+        account: account(),
+        service: service.clone(),
+        request: CreateAlias {
+            mode: AliasMode::Custom {
+                local_part: local.into(),
+                domain: "relay.example.net".into(),
+            },
+            note: note.map(String::from),
+        },
+    };
+    let ok = custom("shop", Some("Garden shop"));
+    assert_eq!(decode_request(&encode_request(&ok)).unwrap(), ok);
+    assert_eq!(ok.class().as_str(), "alias-create");
+    for bad in [
+        custom("a@b", None),
+        custom("Shop", None),
+        custom("a\r\nbcc", None),
+        custom("shop", Some("one\ntwo")),
+    ] {
+        assert_eq!(
+            decode_request(&encode_request(&bad)),
+            Err(NodeError::InvalidInput)
+        );
+    }
+    let others = [
+        Request::ConnectAliasService {
+            account: account(),
+            service: service.clone(),
+        },
+        Request::DisconnectAliasService {
+            account: account(),
+            service: service.clone(),
+        },
+        Request::RefreshAliases {
+            account: account(),
+            service: service.clone(),
+        },
+        Request::SetAliasEnabled {
+            account: account(),
+            service: service.clone(),
+            alias: alias.clone(),
+            enabled: false,
+        },
+        Request::DeleteAlias {
+            account: account(),
+            service: service.clone(),
+            alias: alias.clone(),
+        },
+        Request::SendFromAlias {
+            draft: draft(),
+            service: service.clone(),
+            alias,
+        },
+    ];
+    let mut classes = std::collections::BTreeSet::new();
+    for r in &others {
+        assert_eq!(&decode_request(&encode_request(r)).unwrap(), r);
+        classes.insert(r.class().as_str());
+    }
+    assert!(classes.contains("alias-connect") && classes.contains("mail-send"));
+    for forged in [
+        br#"{"op":"delete_alias","account":"abbbbbbbbbbbbbbbbbbbbbbbbbb","service":"Memory","alias":"x"}"#.as_slice(),
+        br#"{"op":"delete_alias","account":"abbbbbbbbbbbbbbbbbbbbbbbbbb","service":"memory","alias":"a b"}"#,
+    ] {
+        assert_eq!(decode_request(forged), Err(NodeError::InvalidInput));
+    }
+}
+
+#[test]
+fn alias_errors_map_to_kinds_without_content() {
+    use rowboat_aliases::AliasError as A;
+    assert_eq!(aliases::error(A::LimitReached), NodeError::QuotaFull);
+    assert_eq!(aliases::error(A::Taken), NodeError::AddressTaken);
+    assert_eq!(aliases::error(A::Unsupported), NodeError::Unsupported);
+    assert_eq!(aliases::error(A::Malformed), NodeError::ServerRefused);
+    assert_eq!(
+        aliases::error(A::Throttled {
+            retry_after_secs: Some(5)
+        }),
+        NodeError::Throttled {
+            retry_after_secs: Some(5)
+        }
+    );
+    assert_eq!(
+        serde_json::to_string(&NodeError::AddressTaken).unwrap(),
+        r#"{"kind":"address_taken"}"#
+    );
+    let m = AliasMatch {
+        service: ServiceKind::new("memory").unwrap(),
+        alias: AliasId::new("secret-id").unwrap(),
+        address: AliasAddress::new("secret@relay.example.net").unwrap(),
+        verified: false,
+    };
+    assert!(!format!("{m:?}").contains("secret"));
+}
+
+#[test]
 fn errors_serialize_as_kinds() {
     let e = NodeError::Throttled {
         retry_after_secs: Some(30),
