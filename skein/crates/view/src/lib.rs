@@ -32,6 +32,6 @@ pub use search::{MAX_TERMS, fts_query};
 pub use store::{
     AccountRow, AddressRow, CollectionRow, Envelope, Filter, MAX_LIMIT, MAX_SUGGESTIONS,
     MailboxRow, Membership, MessageDetail, ObjectDetail, ObjectInCollection, ObjectSummary,
-    Placement, Range, StaleMessage, Store, StoreError, ThreadMessage, ThreadRow,
+    Placement, Range, RefetchSource, StaleMessage, Store, StoreError, ThreadMessage, ThreadRow,
 };
 pub use threads::{Link, Node, subject_key, tree};

@@ -5160,6 +5160,7 @@ dependencies = [
  "skein-send-smtp",
  "skein-storage",
  "skein-storage-fs",
+ "skein-storage-memory",
  "skein-storage-sealed",
  "skein-storage-tiered",
  "skein-view",

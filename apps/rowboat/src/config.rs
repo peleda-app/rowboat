@@ -56,9 +56,13 @@ pub struct Config {
     /// The inbound HTTP listener: provider push and `GET /v1/health`.
     #[serde(default)]
     pub listener: ListenerConfig,
-    /// Keeps every tenant's objects in an S3 bucket instead of `data_dir`.
+    /// An S3 bucket for tenants' objects: every object instead of `data_dir` (`role = "store"`),
+    /// or a sealed copy of every blob next to `data_dir` (`role = "blobs"`).
     #[serde(default)]
     pub s3: Option<S3Config>,
+    /// The blob cache's limits per tenant, applied unless the bucket is the store.
+    #[serde(default)]
+    pub blobs: BlobsConfig,
     /// Logging.
     #[serde(default)]
     pub logs: LogConfig,
@@ -324,10 +328,102 @@ pub struct PushConfig {
     pub gmail_oidc_email: Option<String>,
 }
 
+/// Where a tenant's blobs live, from `[s3]` and `[blobs]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobPlan {
+    /// The bucket is the tenant's store.
+    pub store: bool,
+    /// The bucket holds a sealed copy of every blob.
+    pub backup: bool,
+    /// The blob cache's limits; `None` keeps every blob (also whenever the bucket is the store).
+    pub cache: Option<rowboat_node::BlobCache>,
+}
+
+impl Config {
+    /// Where the tenants' blobs live.
+    pub fn blob_plan(&self) -> BlobPlan {
+        let role = self.s3.as_ref().map(|s| s.role);
+        BlobPlan {
+            store: role == Some(S3Role::Store),
+            backup: role == Some(S3Role::Blobs),
+            cache: (self.blobs.cache && role != Some(S3Role::Store)).then(|| self.blobs.limits()),
+        }
+    }
+}
+
+/// What the bucket holds.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum S3Role {
+    /// Every object of a tenant, instead of `data_dir`; nothing is evicted.
+    #[default]
+    Store,
+    /// A copy of every blob, sealed with the tenant's objects key; `data_dir` keeps the rest and
+    /// the blob cache may evict blobs the bucket holds.
+    Blobs,
+}
+
+/// The blob cache of each tenant (question 5): blobs past the size cap (least recently used
+/// first) or unused for longer than the age are evicted when they come back from the bucket or
+/// from the provider.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BlobsConfig {
+    /// Whether blobs are evicted at all.
+    #[serde(default = "yes")]
+    pub cache: bool,
+    /// The most blob bytes per tenant, in GiB; 8 by default.
+    #[serde(default = "default_blob_gib")]
+    pub max_gib: u64,
+    /// Days a blob may stay unused; 90 by default.
+    #[serde(default = "default_blob_days")]
+    pub max_age_days: u64,
+    /// Minutes between passes; 10 by default.
+    #[serde(default = "default_blob_minutes")]
+    pub every_minutes: u64,
+}
+
+fn default_blob_gib() -> u64 {
+    8
+}
+
+fn default_blob_days() -> u64 {
+    90
+}
+
+fn default_blob_minutes() -> u64 {
+    10
+}
+
+impl Default for BlobsConfig {
+    fn default() -> Self {
+        Self {
+            cache: true,
+            max_gib: default_blob_gib(),
+            max_age_days: default_blob_days(),
+            every_minutes: default_blob_minutes(),
+        }
+    }
+}
+
+impl BlobsConfig {
+    /// The node's cache limits.
+    pub fn limits(&self) -> rowboat_node::BlobCache {
+        rowboat_node::BlobCache {
+            max_bytes: self.max_gib.saturating_mul(1 << 30),
+            max_age: std::time::Duration::from_secs(self.max_age_days.saturating_mul(86_400)),
+            every: std::time::Duration::from_secs(self.every_minutes.saturating_mul(60)),
+        }
+    }
+}
+
 /// An S3-compatible bucket for tenants' objects (`{prefix}/tenants/{id}/...`), sealed as on disk.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct S3Config {
+    /// What the bucket holds: `store` (default) or `blobs`.
+    #[serde(default)]
+    pub role: S3Role,
     /// The endpoint for stores other than AWS S3.
     #[serde(default)]
     pub endpoint: Option<String>,
@@ -503,6 +599,16 @@ impl Config {
                 "listener.push.gmail_oidc_audience and gmail_oidc_email go together",
             ));
         }
+        if self.blobs.cache {
+            if self.blobs.max_gib == 0 || self.blobs.max_age_days == 0 {
+                return Err(invalid(
+                    "blobs.max_gib and blobs.max_age_days must be at least 1",
+                ));
+            }
+            if !(1..=1440).contains(&self.blobs.every_minutes) {
+                return Err(invalid("blobs.every_minutes must be 1 to 1440"));
+            }
+        }
         if let Some(s3) = &self.s3 {
             if s3.bucket.is_empty() {
                 return Err(invalid("s3.bucket must not be empty"));
@@ -677,6 +783,11 @@ mod tests {
         let text = include_str!("../rowboat.example.toml");
         let c = Config::parse(text).unwrap();
         assert!(c.s3.is_none(), "the example keeps S3 commented out");
+        assert_eq!(
+            c.blobs,
+            BlobsConfig::default(),
+            "the example shows the defaults"
+        );
     }
 
     #[test]
@@ -790,6 +901,74 @@ mod tests {
                 Err(ConfigError::Parse(_))
             ),
             "a key itself has no setting"
+        );
+    }
+
+    #[test]
+    fn the_bucket_role_decides_where_blobs_live_and_whether_they_are_evicted() {
+        let bucket = |role: &str| {
+            format!(
+                "[s3]\nbucket = \"b\"\n{role}access_key_id_env = \"A\"\nsecret_access_key_env = \"S\"\n"
+            )
+        };
+        let plain = with("").unwrap().blob_plan();
+        assert!(!plain.store && !plain.backup);
+        let limits = plain.cache.unwrap();
+        assert_eq!(limits.max_bytes, 8 << 30);
+        assert_eq!(limits.max_age, std::time::Duration::from_secs(90 * 86_400));
+        assert_eq!(limits.every, std::time::Duration::from_secs(600));
+
+        let store = with(&bucket("")).unwrap().blob_plan();
+        assert!(store.store && !store.backup);
+        assert_eq!(store.cache, None, "nothing is evicted from the only store");
+        let explicit = with(&bucket("role = \"store\"\n")).unwrap().blob_plan();
+        assert_eq!(explicit, store);
+
+        let tier = with(&bucket("role = \"blobs\"\n")).unwrap().blob_plan();
+        assert!(!tier.store && tier.backup && tier.cache.is_some());
+        assert!(matches!(
+            with(&bucket("role = \"everything\"\n")),
+            Err(ConfigError::Parse(_))
+        ));
+
+        let sized = with("[blobs]\nmax_gib = 2\nmax_age_days = 7\nevery_minutes = 5\n")
+            .unwrap()
+            .blob_plan()
+            .cache
+            .unwrap();
+        assert_eq!(sized.max_bytes, 2 << 30);
+        assert_eq!(sized.max_age, std::time::Duration::from_secs(7 * 86_400));
+        assert_eq!(sized.every, std::time::Duration::from_secs(300));
+        assert_eq!(
+            with("[blobs]\ncache = false\n").unwrap().blob_plan().cache,
+            None
+        );
+        for bad in [
+            "[blobs]\nmax_gib = 0\n",
+            "[blobs]\nmax_age_days = 0\n",
+            "[blobs]\nevery_minutes = 0\n",
+            "[blobs]\nevery_minutes = 1441\n",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        assert!(matches!(
+            with("[blobs]\nmax_bytes = 1\n"),
+            Err(ConfigError::Parse(_))
+        ));
+        assert!(
+            with("[blobs]\ncache = false\nmax_gib = 0\n").is_ok(),
+            "limits of a cache that is off are not checked"
+        );
+        let huge =
+            with("[blobs]\nmax_gib = 18446744073709551615\nmax_age_days = 18446744073709551615\n")
+                .unwrap()
+                .blob_plan()
+                .cache
+                .unwrap();
+        assert_eq!(
+            huge.max_bytes,
+            u64::MAX,
+            "limits saturate instead of wrapping"
         );
     }
 

@@ -132,6 +132,8 @@ impl TestHost {
             content: Arc::new(rinse_mail_direct::DirectContent::new()),
             net: Net::Given(endpoints.clone()),
             store: None,
+            backup: None,
+            blob_cache: None,
             roots: None,
             push_senders: rowboat_node::PushSenders::default(),
         };

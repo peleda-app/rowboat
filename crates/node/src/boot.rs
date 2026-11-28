@@ -233,6 +233,8 @@ pub struct NodeBuilder {
     push_senders: crate::push::PushSenders,
     view_dir: Option<PathBuf>,
     store: Option<Arc<dyn Objects>>,
+    blob_cache: Option<crate::BlobCache>,
+    blob_backup: Option<Arc<dyn Objects>>,
     fallback: Option<crate::FallbackTiming>,
     label: Option<String>,
     advertise: Vec<std::net::SocketAddr>,
@@ -304,6 +306,8 @@ pub(crate) struct Core {
     pub withdrawals: Mutex<crate::withdraw::Withdrawals>,
     /// The activity signal's switch, stamps, replay guard and subscribers.
     pub activity: crate::activity::Activities,
+    /// The blob cache and backup tier, when either is configured.
+    pub blobs: Option<Arc<crate::blobs::Blobs>>,
 }
 
 impl Core {
@@ -400,6 +404,8 @@ impl Node {
             push_senders: crate::push::PushSenders::default(),
             view_dir: None,
             store: None,
+            blob_cache: None,
+            blob_backup: None,
             fallback: None,
             #[cfg(feature = "testing")]
             flush: true,
@@ -686,6 +692,23 @@ impl NodeBuilder {
         self
     }
 
+    /// Keeps blobs as a cache within `limits`: past the size cap or the maximum age a blob is
+    /// evicted, but only one that comes back (held by the backup tier, or a message this node
+    /// leads in an account whose provider refetches it, and named by no pending command). Off
+    /// by default: every blob stays.
+    pub fn blob_cache(mut self, limits: crate::BlobCache) -> Self {
+        self.blob_cache = Some(limits);
+        self
+    }
+
+    /// Copies every blob to `backup` (an S3 bucket's prefix for this node), sealed with the
+    /// node's objects key so the bucket sees only ciphertext, and reads blobs missing locally
+    /// from it after the peers, checked against their hash.
+    pub fn blob_backup(mut self, backup: Arc<dyn Objects>) -> Self {
+        self.blob_backup = Some(backup);
+        self
+    }
+
     /// Tests only: the data directory's objects are not flushed to disk, so a crash of the
     /// machine may lose them (`FsObjects::without_flush`).
     #[cfg(feature = "testing")]
@@ -791,6 +814,15 @@ impl NodeBuilder {
         let master = key32(master.as_ref()).ok_or(BuildError::KeysLost)?;
         let objects_key = Zeroizing::new(blake3::derive_key(OBJECTS_CONTEXT, &master[..]));
         let keyring_key = Zeroizing::new(blake3::derive_key(KEYRING_CONTEXT, &master[..]));
+        let blobs = (self.blob_cache.is_some() || self.blob_backup.is_some()).then(|| {
+            Arc::new(crate::blobs::Blobs::new(
+                self.blob_cache,
+                self.blob_backup.clone().map(|b| {
+                    Arc::new(SealedObjects::new(b, objects_key.clone())) as Arc<dyn Objects>
+                }),
+                self.clock.clone(),
+            ))
+        });
         let objects: Arc<dyn Objects> = Arc::new(SealedObjects::new(fs.clone(), objects_key));
         let me = baton_identity::Identity::from_secret_bytes(&identity);
         let node_id = me.node_id().to_string();
@@ -899,11 +931,17 @@ impl NodeBuilder {
         };
         let membership = Arc::new(membership);
         let attestor = Arc::new(rowboat_sync::NodeAttestor::new(membership.clone()));
-        let local = Storage::over_attested(objects.clone(), attestor.clone());
+        let mut local = Storage::over_attested(objects.clone(), attestor.clone());
+        if let Some(b) = &blobs {
+            local.blobs = b.track(local.blobs.clone());
+        }
         let peers = Arc::new(rowboat_sync::Peers::new(membership.clone()));
-        let storage = skein_storage_tiered::Tiered::new(local.clone())
-            .with_tier(Arc::new(rowboat_sync::PeerTier::new(peers.clone())))
-            .build();
+        let mut tiered = skein_storage_tiered::Tiered::new(local.clone())
+            .with_tier(Arc::new(rowboat_sync::PeerTier::new(peers.clone())));
+        if let Some(backup) = blobs.as_ref().and_then(|b| b.backup.clone()) {
+            tiered = tiered.with_tier(Arc::new(skein_storage_tiered::StorageTier::new(backup)));
+        }
+        let storage = tiered.build();
         let hub = Hub::new();
         let endpoints = self.endpoints.or_else(|| match self.profile {
             Profile::Desktop | Profile::Server | Profile::Phone => Some(Arc::new(
@@ -1040,6 +1078,7 @@ impl NodeBuilder {
             offer_seq: std::sync::atomic::AtomicU64::new(0),
             withdrawals: Mutex::default(),
             activity: crate::activity::Activities::default(),
+            blobs,
         });
         crate::activity::load(&core).await;
         let _ = core

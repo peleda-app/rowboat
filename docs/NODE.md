@@ -8,7 +8,7 @@ Status: built on 2026-11-26, including (later the same day) Skein change 9 (the 
 
 - A Peleda desktop app (macOS first, Linux compiling) embeds `rowboat-node` with the desktop profile. The node is the only owner of every account on that device (a group of one node).
 - Accounts: IMAP for reading, SMTP submission for sending, one password or app password per account, TLS or STARTTLS only.
-- Sync through Skein's engine under a local lease, into a journal and blobs on local disk (`skein-storage-fs` under a directory the app gives), followed into `skein-view` as the mail database.
+- Sync through Skein's engine under a local lease, into a journal and blobs on local disk (`skein-storage-fs` under a directory the app gives), followed into `skein-view` as the mail database. Blobs stay unless the node is given a blob cache (`NodeBuilder::blob_cache`, the server's `[blobs]`; GROUP.md "The headless server").
 - Commands: add and remove an account, sync now, list mailboxes, list threads and messages, open a message, mark read, flag, move, archive, delete, send with an undo window, search, local drafts.
 - An event stream the app subscribes to; ids, counts and kinds only.
 - Hooks for spam and categories, minimal: spam from the provider's Junk placement and rinse's authentication facts, categories from bento. Pellet joins later inside the sandbox (question 41).
@@ -206,7 +206,7 @@ Lists are newest first with an opaque cursor (`(sort_date, id)` and, for scopes 
 | `get_thread(account, thread)` | the thread's envelopes and reply tree | |
 | `list_messages(query)` | envelopes for a scope | |
 | `get_message(account, message)` | envelope, memberships, attachments list, references, tags | |
-| `message_raw(account, message)` | the original bytes from the blob store (checked against the hash), for the app to render through rinse; `Unavailable` when the blob is missing | |
+| `message_raw(account, message)` | the original bytes from the blob store (checked against the hash), for the app to render through rinse; `Unavailable` when the blob is missing, after queuing a `refetch` pinned to the hash when the node has a blob cache (at most once per blob per five minutes) | |
 | `set_read(targets, read)`, `set_flagged(targets, flagged)` | `set_flags` per mailbox the targets sit in | `mail-flags` |
 | `move_to(targets, mailbox)` | `move` per source mailbox; refuses a mailbox of another account | `mail-move` |
 | `archive(targets)` | a move to the account's archive mailbox (the `archive` role, else the one set with `update_account`; `NoArchive` otherwise); on Gmail, a move out of the inbox to All Mail | `mail-move` |

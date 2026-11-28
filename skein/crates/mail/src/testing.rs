@@ -54,6 +54,7 @@ struct State {
     waiting: u64,
     fetched: u64,
     next_validity: u32,
+    no_refetch: bool,
 }
 
 /// An in-memory mail server and its provider.
@@ -166,6 +167,11 @@ impl FakeMail {
         }
         drop(st);
         self.notify.notify_waiters();
+    }
+
+    /// Whether sessions claim and carry out `refetch` (on by default).
+    pub fn set_refetch(&self, on: bool) {
+        self.state.lock().unwrap().no_refetch = !on;
     }
 
     /// Replaces the bytes the server holds under the message whose bytes are `bytes`, keeping its
@@ -654,6 +660,9 @@ impl MailSession for FakeSession {
         item: &ItemRef,
         expected: &skein_core::BlobHash,
     ) -> Result<Refetched, MailError> {
+        if self.fake.state.lock().unwrap().no_refetch {
+            return Ok(Refetched::Unsupported);
+        }
         crate::refetch_by_fetch(self, mailbox, item, expected).await
     }
 
@@ -666,7 +675,7 @@ impl MailSession for FakeSession {
         caps.copy = true;
         caps.append_received_at = true;
         caps.mailboxes = true;
-        caps.refetch = true;
+        caps.refetch = !self.fake.state.lock().unwrap().no_refetch;
         Ok(caps)
     }
 

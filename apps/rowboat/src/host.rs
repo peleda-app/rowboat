@@ -46,6 +46,10 @@ pub struct Deps {
     pub net: Net,
     /// Tenants' object stores outside the data directory.
     pub store: Option<StoreFactory>,
+    /// Tenants' blob backup tiers (an S3 prefix each), sealed by the node.
+    pub backup: Option<StoreFactory>,
+    /// The blob cache's limits per tenant; every blob stays when `None`.
+    pub blob_cache: Option<rowboat_node::BlobCache>,
     /// Extra roots for the mail providers (feature `test-roots`).
     pub roots: Option<skein_core::TlsRoots>,
     /// The push services notifications go out through.
@@ -202,6 +206,12 @@ impl Tenants {
         }
         if let Some(f) = &self.deps.store {
             builder = builder.store(f(id).map_err(|e| TenantError::Node(id.to_string(), e))?);
+        }
+        if let Some(f) = &self.deps.backup {
+            builder = builder.blob_backup(f(id).map_err(|e| TenantError::Node(id.to_string(), e))?);
+        }
+        if let Some(c) = self.deps.blob_cache {
+            builder = builder.blob_cache(c);
         }
         #[cfg(feature = "test-roots")]
         if let Some(r) = &self.deps.roots {
@@ -382,11 +392,11 @@ impl Tenants {
         Ok((node, binding))
     }
 
-    /// Deletes the tenant's objects in its store outside the data directory (an S3 prefix), when
-    /// it has one, then its local data and keys ([`Layout::wipe`]). The store goes first: a
-    /// failure there leaves the keys, so the tenant still opens.
+    /// Deletes the tenant's objects in its store and its blob backup outside the data directory
+    /// (S3 prefixes), when it has them, then its local data and keys ([`Layout::wipe`]). The
+    /// buckets go first: a failure there leaves the keys, so the tenant still opens.
     async fn wipe(&self, id: &TenantId, all: bool) -> Result<(), TenantError> {
-        if let Some(f) = &self.deps.store {
+        for f in [&self.deps.store, &self.deps.backup].into_iter().flatten() {
             let objects = f(id).map_err(|e| TenantError::Node(id.to_string(), e))?;
             let failed = |e: skein_storage::StorageError| {
                 TenantError::Node(id.to_string(), format!("deleting the stored objects: {e}"))

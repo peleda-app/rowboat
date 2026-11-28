@@ -372,6 +372,40 @@ pub async fn reopen_as_with_push(
     Ok(node)
 }
 
+/// A started test node with a blob cache, a backup tier or both, on `clock`.
+pub async fn test_node_with_blobs(
+    clock: Arc<dyn crate::Clock>,
+    cache: Option<crate::BlobCache>,
+    backup: Option<Arc<dyn skein_storage::Objects>>,
+) -> Result<TestNode, BuildError> {
+    let dir = Arc::new(tempfile::tempdir().map_err(|_| BuildError::DataDir)?);
+    let fakes = FakeProviders::new();
+    let keystore = MemoryKeystore::new();
+    let content: Arc<dyn Content> = Arc::new(rinse_mail_direct::DirectContent::new());
+    let mut builder = Node::builder()
+        .profile(Profile::Test(fast(0)))
+        .data_dir(dir.path().join("node"))
+        .keystore(Arc::new(keystore.clone()))
+        .content(content)
+        .providers(fakes.providers())
+        .clock(clock)
+        .without_flush();
+    if let Some(c) = cache {
+        builder = builder.blob_cache(c);
+    }
+    if let Some(b) = backup {
+        builder = builder.blob_backup(b);
+    }
+    let node = builder.build().await?;
+    node.start().await;
+    Ok(TestNode {
+        node,
+        fakes,
+        keystore,
+        dir,
+    })
+}
+
 async fn reopen_timed(
     dir: &tempfile::TempDir,
     fakes: &FakeProviders,

@@ -552,6 +552,37 @@ impl Api {
         Ok(out)
     }
 
+    /// Asks the account's leaseholder to download a message whose blob nobody holds any more
+    /// (Skein's `refetch`, pinned to the hash), once per five minutes at most; a later read finds
+    /// it locally or through the peers.
+    async fn refetch_missing(&self, account: &AccountId, hash: &BlobHash) {
+        let core = self.core();
+        let Some(blobs) = core.blobs.clone() else {
+            return;
+        };
+        let hex = hash.to_hex();
+        let Ok(sources) = db(&core.store, move |s| s.refetch_sources(&hex)).await else {
+            return;
+        };
+        let Some(source) = sources.into_iter().find(|s| s.account == account.as_str()) else {
+            return;
+        };
+        if !blobs.should_refetch(hash, core.clock.now_ms()) {
+            return;
+        }
+        let body = CommandBody::Refetch {
+            mailbox: source.mailbox,
+            item: ItemRef {
+                id: source.item_id,
+                uid: source.uid,
+            },
+            blob: Some(*hash),
+        };
+        if let Err(e) = self.submit(account, body).await {
+            tracing::warn!(account = %account, error = ?e, "a refetch could not be queued");
+        }
+    }
+
     async fn submit(&self, account: &AccountId, body: CommandBody) -> Result<CommandId, NodeError> {
         self.submit_as(account, skein_core::CommandId::generate(), body)
             .await
@@ -1173,7 +1204,10 @@ impl NodeApi for Api {
             .await
         {
             Ok(Some(bytes)) if hash.matches(&bytes) => Ok(bytes),
-            Ok(_) | Err(StorageError::Corrupt(_)) => Err(NodeError::Unavailable),
+            Ok(_) | Err(StorageError::Corrupt(_)) => {
+                self.refetch_missing(account, &hash).await;
+                Err(NodeError::Unavailable)
+            }
             Err(e) => Err(errors::storage(e)),
         }
     }

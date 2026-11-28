@@ -23,6 +23,7 @@
 
 mod activity;
 mod api;
+mod blobs;
 mod boot;
 mod clock;
 mod discovery;
@@ -48,6 +49,7 @@ mod tasks;
 pub mod testing;
 mod withdraw;
 
+pub use blobs::{BlobCache, BlobCacheReport};
 pub use boot::{BuildError, KEY_NAMES, Node, NodeBuilder, Profile, Push, TestTiming};
 pub use clock::{Clock, ManualClock, MonotonicClock, SystemClock};
 pub use fallback::{FallbackTiming, fuzz_leaving};
