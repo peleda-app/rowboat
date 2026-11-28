@@ -70,6 +70,23 @@ fn runs(group: &str) -> bool {
     })
 }
 
+/// Whether the server container has a UDP socket on a link port (`seed/rowboat/rowboat.toml`).
+/// `serve` reports a tenant running once its tasks are spawned; its link binds later, from the
+/// first sync tick.
+fn listening() -> bool {
+    compose()
+        .args([
+            "exec",
+            "-T",
+            "rowboat",
+            "sh",
+            "-c",
+            "cat /proc/net/udp /proc/net/udp6",
+        ])
+        .output()
+        .is_ok_and(|out| udp_listens(&String::from_utf8_lossy(&out.stdout), 49400..=49409))
+}
+
 /// Freezes the server container for `secs` seconds.
 async fn freeze_server(secs: u64) {
     let ran = |verb: &str| {
@@ -83,7 +100,7 @@ async fn freeze_server(secs: u64) {
     assert!(ran("unpause"), "docker compose unpause");
 }
 
-async fn desktop(dir: &std::path::Path, keystore: &MemoryKeystore) -> Node {
+async fn desktop(dir: &std::path::Path, keystore: &MemoryKeystore, dials: Arc<HeldDials>) -> Node {
     let node = Node::builder()
         .profile(Profile::Test(TestTiming {
             fallback: Some(FallbackTiming::after(TAKEOVER)),
@@ -92,7 +109,7 @@ async fn desktop(dir: &std::path::Path, keystore: &MemoryKeystore) -> Node {
         .data_dir(dir.join("node"))
         .keystore(Arc::new(keystore.clone()))
         .content(Arc::new(rinse_mail_direct::DirectContent::new()))
-        .endpoints(Arc::new(rowboat_endpoint_iroh::IrohEndpoints::loopback()))
+        .endpoints(dials)
         .test_roots(ca())
         .build()
         .await
@@ -138,7 +155,10 @@ async fn the_server_container_is_adopted_and_takes_the_account_over() {
     }
     let dir = tempfile::tempdir().unwrap();
     let keystore = MemoryKeystore::new();
-    let node = desktop(dir.path(), &keystore).await;
+    let dials = Arc::new(HeldDials::new(Arc::new(
+        rowboat_endpoint_iroh::IrohEndpoints::loopback(),
+    )));
+    let node = desktop(dir.path(), &keystore, dials.clone()).await;
     let api = node.api();
     let account = api
         .add_account(mail.setup(&user), Secret::from_text(&user.password))
@@ -173,6 +193,9 @@ async fn the_server_container_is_adopted_and_takes_the_account_over() {
         }
     }
     let (code, address, server) = (code.unwrap(), address.unwrap(), server.unwrap());
+    // OrbStack stops forwarding to a container port once a burst meets it closed (held.rs): the
+    // desktop's dials to the server wait until the tenant's link listens, as for a silent server.
+    dials.hold(&server);
 
     let confirming = {
         let api = api.clone();
@@ -209,6 +232,8 @@ async fn the_server_container_is_adopted_and_takes_the_account_over() {
     // and longer on a slow runner: the desktop must not take such a gap for a silent server.
     let group = node.group_id().to_owned();
     until("the server to run the tenant", 60, async || runs(&group)).await;
+    until("the tenant's link to listen", 30, async || listening()).await;
+    dials.release();
     freeze_server(8).await;
 
     until("the server to hold the lease", 180, async || {

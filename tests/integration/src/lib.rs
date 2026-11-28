@@ -2,6 +2,10 @@
 //! them, an independent IMAP client to seed and inspect mailboxes, a byte-counting TCP relay and
 //! nodes built on the test profile with real IMAP and SMTP trusting the stack's test CA.
 
+mod held;
+
+pub use held::{HELD_DIAL, HeldDials, udp_listens};
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
