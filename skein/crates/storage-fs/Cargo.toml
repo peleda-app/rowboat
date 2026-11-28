@@ -16,6 +16,9 @@ categories = ["database", "filesystem"]
 kind = "implementation"
 implements = "skein-storage"
 
+[features]
+testing = []
+
 [dependencies]
 skein-storage.workspace = true
 async-trait.workspace = true

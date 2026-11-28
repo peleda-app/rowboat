@@ -10,4 +10,5 @@ fuzz_target!(|data: &[u8]| {
     rowboat_sync::fuzz_locator(data);
     rowboat_sync::handover::fuzz_offer(data);
     rowboat_sync::drafts::fuzz_drafts(data);
+    rowboat_sync::activity::fuzz_activity(data);
 });

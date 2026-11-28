@@ -216,21 +216,25 @@ impl Host for NodeHost {
             return;
         };
         core.overlay.settled(account.as_str(), command, false);
-        if core.sends.remove(command) {
+        if core.sends.contains(command) {
             let outcome = match outcome {
                 Settled::Failed { reason } => SendOutcome::Failed { reason },
                 Settled::Uncertain => SendOutcome::Uncertain,
             };
             let sent = !matches!(outcome, SendOutcome::Failed { .. });
-            let _ = core.chores.try_send(Chore::SendDone {
+            let chore = Chore::SendDone {
                 command: command.to_owned(),
                 sent,
-            });
-            core.hub.send(NodeEvent::SendSettled {
+            };
+            let event = NodeEvent::SendSettled {
                 account,
                 command: id,
                 outcome,
-            });
+            };
+            if let Some((chore, event)) = core.sends.settle(command, chore, event) {
+                let _ = core.chores.try_send(chore);
+                core.hub.send(event);
+            }
             return;
         }
         let outcome = match outcome {

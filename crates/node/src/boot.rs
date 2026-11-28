@@ -236,6 +236,8 @@ pub struct NodeBuilder {
     fallback: Option<crate::FallbackTiming>,
     label: Option<String>,
     advertise: Vec<std::net::SocketAddr>,
+    #[cfg(feature = "testing")]
+    flush: bool,
 }
 
 /// Provider push for the node's accounts: subscriptions are recorded in `registry` (the root
@@ -300,6 +302,8 @@ pub(crate) struct Core {
     pub offer_seq: std::sync::atomic::AtomicU64,
     /// Accounts being taken back from the group's server.
     pub withdrawals: Mutex<crate::withdraw::Withdrawals>,
+    /// The activity signal's switch, stamps, replay guard and subscribers.
+    pub activity: crate::activity::Activities,
 }
 
 impl Core {
@@ -397,6 +401,8 @@ impl Node {
             view_dir: None,
             store: None,
             fallback: None,
+            #[cfg(feature = "testing")]
+            flush: true,
             label: None,
             advertise: Vec::new(),
         }
@@ -680,6 +686,14 @@ impl NodeBuilder {
         self
     }
 
+    /// Tests only: the data directory's objects are not flushed to disk, so a crash of the
+    /// machine may lose them (`FsObjects::without_flush`).
+    #[cfg(feature = "testing")]
+    pub fn without_flush(mut self) -> Self {
+        self.flush = false;
+        self
+    }
+
     /// The clock for the node's own decisions; the system clock by default.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
@@ -724,10 +738,17 @@ impl NodeBuilder {
         let view_dir = self.view_dir.unwrap_or_else(|| data_dir.join("view"));
         let fresh_dir = is_empty_dir(&data_dir)?;
         private_dir(&objects_dir)?;
-        let directory = Arc::new(FsObjects::open(&objects_dir).map_err(|e| match e {
+        let directory = FsObjects::open(&objects_dir).map_err(|e| match e {
             OpenError::Locked { .. } => BuildError::Locked,
             OpenError::Io(_) => BuildError::DataDir,
-        })?);
+        })?;
+        #[cfg(feature = "testing")]
+        let directory = if self.flush {
+            directory
+        } else {
+            directory.without_flush()
+        };
+        let directory = Arc::new(directory);
         let fs: Arc<dyn Objects> = match self.store {
             Some(store) => store,
             None => directory.clone(),
@@ -1018,7 +1039,9 @@ impl NodeBuilder {
             eligibility: Mutex::default(),
             offer_seq: std::sync::atomic::AtomicU64::new(0),
             withdrawals: Mutex::default(),
+            activity: crate::activity::Activities::default(),
         });
+        crate::activity::load(&core).await;
         let _ = core
             .group
             .lost

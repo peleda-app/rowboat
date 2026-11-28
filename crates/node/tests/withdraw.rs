@@ -82,6 +82,21 @@ async fn count(api: &dyn NodeApi, account: &AccountId) -> usize {
     .unwrap_or(0)
 }
 
+async fn count_in(api: &dyn NodeApi, account: &AccountId, role: MailboxRole) -> usize {
+    api.list_messages(ListQuery {
+        scope: Scope::Role {
+            account: Some(account.clone()),
+            role,
+        },
+        unread_only: false,
+        cursor: None,
+        limit: 200,
+    })
+    .await
+    .map(|p| p.items.len())
+    .unwrap_or(0)
+}
+
 async fn shows(t: &TestNode, account: &AccountId, n: usize) {
     let api = t.node.api();
     let what = format!("{n} messages to show on {}", t.node.node_id());
@@ -174,7 +189,7 @@ fn draft(account: &AccountId) -> Draft {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_account_taken_back_continues_its_journal_and_sends_its_queue_once() {
     log();
     let h = hosted().await;
@@ -267,10 +282,19 @@ async fn an_account_taken_back_continues_its_journal_and_sends_its_queue_once() 
     let fake = h.fakes.server("ada");
     fake.add("INBOX", &message(3, "Note 3"), Default::default())
         .await;
-    shows(&h.desktop, &h.account, 4).await;
-    assert_eq!(count(&*api, &h.account).await, 4);
+    until("the new message in the inbox and the Sent copy", || async {
+        count_in(&*api, &h.account, MailboxRole::Inbox).await >= 4
+            && count_in(&*api, &h.account, MailboxRole::Sent).await >= 1
+    })
+    .await;
+    assert_eq!(count_in(&*api, &h.account, MailboxRole::Inbox).await, 4);
+    assert_eq!(count_in(&*api, &h.account, MailboxRole::Sent).await, 1);
+    assert_eq!(count(&*api, &h.account).await, 5, "nothing imported twice");
     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
     assert_eq!(h.fakes.sender().deliveries().len(), 1, "never sent again");
+    assert_eq!(count_in(&*api, &h.account, MailboxRole::Inbox).await, 4);
+    assert_eq!(count_in(&*api, &h.account, MailboxRole::Sent).await, 1);
+    assert_eq!(count(&*api, &h.account).await, 5, "nothing imported twice");
     assert!(h.desktop.node.leads(&h.account));
     assert!(!h.server.node.leads(&h.account));
 
@@ -278,7 +302,7 @@ async fn an_account_taken_back_continues_its_journal_and_sends_its_queue_once() 
     h.server.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_withdrawal_nobody_can_take_is_busy_and_changes_nothing() {
     log();
     let h = hosted().await;
@@ -312,7 +336,7 @@ async fn a_withdrawal_nobody_can_take_is_busy_and_changes_nothing() {
     drop(h.endpoints);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn only_a_member_device_withdraws_and_only_its_own_accounts() {
     log();
     let h = hosted().await;

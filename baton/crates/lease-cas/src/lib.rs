@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use baton_core::{FencingToken, GroupId, LeaseKey, NodeId, Timestamp};
@@ -19,6 +19,7 @@ use baton_lease::{Lease, LeaseError, Leases, Liveness, NodeProfile, TakeoverOutc
 use baton_state::{Expect, RecordName, StateError, StateStore, Version};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 const ATTEMPTS: usize = 64;
 const MAX_CACHED_GROUPS: usize = 1024;

@@ -20,6 +20,10 @@ use skein_mail::testing::ServerControl;
 
 use common::{add, message, seed, until, within};
 
+/// The phone profile's shutdown budget: what the app gives the hand-back before the system
+/// suspends it.
+const SUSPENSION_BUDGET: Duration = Duration::from_secs(10);
+
 fn log() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -211,7 +215,7 @@ async fn group(with_desktop: bool) -> Group {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_phone_follows_a_desktop_and_leads_only_what_it_added() {
     log();
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
@@ -241,7 +245,7 @@ async fn a_phone_follows_a_desktop_and_leads_only_what_it_added() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_phone_takes_a_silent_servers_accounts_only_when_no_desktop_answers_and_hands_back() {
     log();
     let mut g = group(true).await;
@@ -286,7 +290,7 @@ async fn a_phone_takes_a_silent_servers_accounts_only_when_no_desktop_answers_an
     assert_eq!(g.phone.node.fallback_for_tests(), None);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_phone_in_the_background_never_arbitrates_and_hands_back_on_suspension() {
     log();
     let mut g = group(false).await;
@@ -321,7 +325,7 @@ async fn a_phone_in_the_background_never_arbitrates_and_hands_back_on_suspension
     );
     g.phone.node.set_can_run(false);
     assert!(
-        g.phone.node.hand_back(common::HANG).await,
+        g.phone.node.hand_back(SUSPENSION_BUDGET).await,
         "the hand-back on suspension finishes"
     );
     assert!(

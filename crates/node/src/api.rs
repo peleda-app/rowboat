@@ -338,6 +338,58 @@ impl Api {
         &self.0
     }
 
+    /// Queues a composed send, keeps its draft behind it and reports it waiting; runs in a task
+    /// of its own, so a caller that stops waiting never leaves the settlement held.
+    async fn queue_send(
+        &self,
+        mut draft: Draft,
+        draft_id: DraftId,
+        body: CommandBody,
+    ) -> Result<SendQueued, NodeError> {
+        let core = self.core();
+        let created = Timestamp::now();
+        let preset = skein_core::CommandId::generate();
+        core.sends.announce(preset.as_str());
+        let submitted = self.submit_as(&draft.account, preset.clone(), body).await;
+        let command = match submitted {
+            Ok(c) => c,
+            Err(e) => {
+                core.sends.remove(preset.as_str());
+                return Err(e);
+            }
+        };
+        if command.as_str() != preset.as_str() {
+            core.sends.remove(preset.as_str());
+            core.sends.add(command.as_str());
+        }
+        let account = draft.account.clone();
+        let base = known_drafts(core)
+            .await
+            .ok()
+            .and_then(|k| k.get(draft_id.as_str()).map(|k| k.entry.revision))
+            .unwrap_or(0);
+        draft.revision = next_revision(core, base);
+        if let Err(e) = put_sealed(core, &draft, Some(command.to_string())).await {
+            tracing::warn!(error = %e, "the draft of a queued send could not be kept");
+        }
+        let due_at = created.0 + core.profile.timing().undo_ms.max(0);
+        core.hub.send(NodeEvent::SendSettled {
+            account: account.clone(),
+            command: command.clone(),
+            outcome: SendOutcome::Waiting { due_at },
+        });
+        if let Some((chore, event)) = core.sends.announced(command.as_str()) {
+            let _ = core.chores.try_send(chore);
+            core.hub.send(event);
+        }
+        Ok(SendQueued {
+            account,
+            command,
+            draft: draft_id,
+            due_at,
+        })
+    }
+
     async fn meta(&self, account: &AccountId) -> Result<AccountMeta, NodeError> {
         self.meta_for(account, None).await
     }
@@ -501,6 +553,18 @@ impl Api {
     }
 
     async fn submit(&self, account: &AccountId, body: CommandBody) -> Result<CommandId, NodeError> {
+        self.submit_as(account, skein_core::CommandId::generate(), body)
+            .await
+    }
+
+    /// Submits under `id` when this node leads the account; through the owner, under the id the
+    /// owner's queue gives it, when it does not.
+    async fn submit_as(
+        &self,
+        account: &AccountId,
+        id: skein_core::CommandId,
+        body: CommandBody,
+    ) -> Result<CommandId, NodeError> {
         let core = self.core();
         if !core.leads(account.as_str()) {
             let id = core
@@ -510,7 +574,6 @@ impl Api {
                 .map_err(crate::sync::err)?;
             return CommandId::new(id.to_string());
         }
-        let id = skein_core::CommandId::generate();
         let command = Command {
             id: id.clone(),
             account: skein_id(account)?,
@@ -1423,47 +1486,22 @@ impl NodeApi for Api {
             .into_iter()
             .next()
             .map(String::from);
-        let created = Timestamp::now();
-        let command = self
-            .submit(
-                &draft.account,
-                CommandBody::Send {
-                    blob,
-                    envelope,
-                    save_to_sent: sent,
-                    send_at: None,
-                    dry_run: false,
-                },
-            )
-            .await?;
-        core.sends.add(command.as_str());
         let draft_id = match &draft.id {
             Some(id) => id.clone(),
             None => DraftId::new(skein_core::CommandId::generate().to_string())?,
         };
         draft.id = Some(draft_id.clone());
-        let account = draft.account.clone();
-        let base = known_drafts(core)
+        let body = CommandBody::Send {
+            blob,
+            envelope,
+            save_to_sent: sent,
+            send_at: None,
+            dry_run: false,
+        };
+        let api = Api(self.0.clone());
+        tokio::spawn(async move { api.queue_send(draft, draft_id, body).await })
             .await
-            .ok()
-            .and_then(|k| k.get(draft_id.as_str()).map(|k| k.entry.revision))
-            .unwrap_or(0);
-        draft.revision = next_revision(core, base);
-        if let Err(e) = put_sealed(core, &draft, Some(command.to_string())).await {
-            tracing::warn!(error = %e, "the draft of a queued send could not be kept");
-        }
-        let due_at = created.0 + core.profile.timing().undo_ms.max(0);
-        core.hub.send(NodeEvent::SendSettled {
-            account: account.clone(),
-            command: command.clone(),
-            outcome: SendOutcome::Waiting { due_at },
-        });
-        Ok(SendQueued {
-            account,
-            command,
-            draft: draft_id,
-            due_at,
-        })
+            .map_err(|_| NodeError::Unavailable)?
     }
 
     async fn cancel_send(&self, account: &AccountId, command: &CommandId) -> Result<(), NodeError> {
@@ -1820,6 +1858,24 @@ impl NodeApi for Api {
     ) -> Result<rowboat_api::PushNotification, NodeError> {
         self.unlocked()?;
         crate::push::open(self.core(), sealed).await
+    }
+
+    async fn publish_activity(&self, activity: Activity) -> Result<u32, NodeError> {
+        check::activity(&activity)?;
+        self.unlocked()?;
+        Ok(crate::activity::publish(&self.0, activity).await)
+    }
+
+    async fn set_activity_publishing(&self, on: bool) -> Result<(), NodeError> {
+        crate::activity::set_publishing(&self.0, on).await
+    }
+
+    async fn activity_publishing(&self) -> Result<bool, NodeError> {
+        Ok(self.core().activity.publishing())
+    }
+
+    fn activity_events(&self) -> ActivityEventStream {
+        self.core().activity.subscribe()
     }
 
     fn push_events(&self) -> rowboat_api::PushEventStream {

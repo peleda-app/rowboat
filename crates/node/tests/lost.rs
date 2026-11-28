@@ -74,7 +74,7 @@ async fn status(t: &TestNode) -> MembershipStatus {
     t.node.api().membership_status().await.unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_silent_device_locks_at_the_limit_and_a_valid_head_unlocks_it() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -140,7 +140,7 @@ async fn a_silent_device_locks_at_the_limit_and_a_valid_head_unlocks_it() {
     b.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_locked_device_cannot_pair_a_node_or_change_the_group() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -204,7 +204,7 @@ async fn a_locked_device_cannot_pair_a_node_or_change_the_group() {
     b.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn the_silence_limit_lives_in_the_node_and_cannot_be_lifted_while_silent() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -255,5 +255,61 @@ async fn the_silence_limit_lives_in_the_node_and_cannot_be_lifted_while_silent()
     let s = status(&b).await;
     assert!(s.locked, "the stored limit survives a restart");
     assert_eq!(s.limit_ms, 7 * day);
+    b.node.shutdown().await;
+}
+
+/// Regression (review): an activity frame raised after its checks awaited the replica was not
+/// checked again against the self-lock, so a device that locked meanwhile still raised it.
+#[tokio::test(start_paused = true)]
+async fn a_device_that_locks_while_checking_an_activity_raises_nothing() {
+    let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
+    let fakes = FakeProviders::new();
+    let clock_a = ManualClock::at(1_000);
+    let clock_b = ManualClock::at(1_000);
+    let spec_a = spec(&fakes, &endpoints, &clock_a);
+    let spec_b = spec(&fakes, &endpoints, &clock_b);
+    let a = test_node_as(&spec_a).await.unwrap();
+    let mut b = test_node_as(&spec_b).await.unwrap();
+    join(&a, &mut b, &spec_b).await;
+    until("the second device to confirm", || async {
+        status(&b).await.confirmed
+    })
+    .await;
+    let a_id = a.node.node_id().to_owned();
+    let b_id = b.node.node_id().to_owned();
+    a.node.shutdown().await;
+    let search = |n: usize| {
+        Activity::new(
+            ActivityView::Search {
+                account: None,
+                query: format!("garden {n}"),
+            },
+            120,
+        )
+    };
+    let control =
+        a.node
+            .activity_frame_for_tests(&b_id, &search(1), baton_core::Timestamp::now().0);
+    assert!(
+        b.node
+            .receive_activity_with_for_tests(&a_id, &control, async {})
+            .await,
+        "a frame from a member while unlocked"
+    );
+    let frame =
+        a.node
+            .activity_frame_for_tests(&b_id, &search(2), baton_core::Timestamp::now().0 + 1);
+    let clock = clock_b.clone();
+    let raised = b
+        .node
+        .receive_activity_with_for_tests(&a_id, &frame, async move {
+            clock.advance(LIMIT.as_millis() as i64);
+        })
+        .await;
+    assert!(status(&b).await.locked);
+    assert!(
+        !raised,
+        "a frame raised on a device that locked during its checks"
+    );
     b.node.shutdown().await;
 }

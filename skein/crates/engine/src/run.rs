@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use baton_core::GroupId;
@@ -11,6 +11,7 @@ use skein_core::{AccountId, TenantId, Timestamp, coordination};
 use skein_mail::{MailError, MailProvider};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::{AccountConfig, Engine, EngineError};

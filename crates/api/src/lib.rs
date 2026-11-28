@@ -6,6 +6,7 @@
 //! ([`CommandClass`]); in phase 1 every call is in process. Implementations run
 //! [`testing::validation`] and [`testing::seeded`].
 
+pub mod activity;
 pub mod check;
 pub mod cursor;
 mod error;
@@ -21,6 +22,10 @@ mod types;
 use async_trait::async_trait;
 use bytes::Bytes;
 
+pub use activity::{
+    ACTIVITY_EVENT_BUFFER, Activity, ActivityEvent, ActivityEventStream, ActivityView,
+    MAX_ACTIVITY_TTL_SECS,
+};
 pub use error::NodeError;
 pub use events::{
     Attention, CommandOutcome, EVENT_BUFFER, EventStream, GroupEvent, GroupEventStream,
@@ -367,6 +372,30 @@ pub trait NodeApi: Send + Sync {
     /// the sender's display text when the policy shows it, never a subject or body.
     /// [`NodeError::InvalidInput`] for anything that does not open with this device's key.
     async fn open_notification(&self, sealed: &[u8]) -> Result<PushNotification, NodeError>;
+
+    /// Publishes what this device shows to the group's other desktops and phones ("Continue on
+    /// another device", GROUP.md): stamped with this node's clock and sealed to each receiving
+    /// node, sent once over the link to every one that answers within a short limit, never queued
+    /// or retried, never logged. Returns how many devices took it: `0` when publishing is off
+    /// ([`NodeApi::set_activity_publishing`], nothing is sent then), when this node is a server or
+    /// when no device answered. The ids are not checked against this node's replica (receivers
+    /// check them against theirs). [`NodeError::InvalidInput`] when the activity breaks
+    /// [`activity::check`]; [`NodeError::MembershipLocked`] while locked.
+    async fn publish_activity(&self, activity: Activity) -> Result<u32, NodeError>;
+
+    /// Turns publishing of this device's activity on or off, kept in the node's own state across
+    /// restarts (on by default). Turning it off while an activity is live here sends its end to
+    /// the devices first, so they drop the offer.
+    async fn set_activity_publishing(&self, on: bool) -> Result<(), NodeError>;
+
+    /// Whether this device publishes its activity.
+    async fn activity_publishing(&self) -> Result<bool, NodeError>;
+
+    /// Activities from the group's other devices that passed every check on receipt (the sender
+    /// counts in the group log, not expired by this node's clock, every id in this node's replica
+    /// for an account it reads), bounded by [`ACTIVITY_EVENT_BUFFER`]. Anything else is dropped
+    /// silently.
+    fn activity_events(&self) -> ActivityEventStream;
 
     /// Sealed notifications delivered to this device over the link, bounded like
     /// [`NodeApi::events`].

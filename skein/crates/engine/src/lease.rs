@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use baton_core::{GroupId, Timestamp};
 use baton_lease::{Lease, LeaseError, Liveness, NodeClass, NodeProfile};
 use skein_core::{AccountId, FencingToken, NodeId, TenantId, coordination};
+use tokio::time::Instant;
 
 use crate::{AccountConfig, Engine, EngineError};
 

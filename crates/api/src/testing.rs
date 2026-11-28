@@ -242,7 +242,54 @@ pub async fn validation(api: &dyn NodeApi) {
     );
     assert!(api.outbox().await.is_ok());
 
+    activity(api, &ghost).await;
     group(api, &info).await;
+}
+
+async fn activity(api: &dyn NodeApi, ghost: &AccountId) {
+    let search = |query: String, ttl_secs: u32| Activity {
+        view: Some(ActivityView::Search {
+            account: Some(ghost.clone()),
+            query,
+        }),
+        ttl_secs,
+    };
+    for bad in [
+        search(CANARY.into(), 0),
+        search(CANARY.into(), MAX_ACTIVITY_TTL_SECS + 1),
+        search(format!("{CANARY}\nline"), 30),
+        search("w".repeat(MAX_QUERY_CHARS + 1), 30),
+        search(" ".into(), 30),
+        Activity {
+            view: None,
+            ttl_secs: 30,
+        },
+    ] {
+        assert_kind(
+            api.publish_activity(bad).await,
+            NodeError::InvalidInput,
+            "activity",
+        );
+    }
+    assert!(
+        api.activity_publishing().await.unwrap(),
+        "publishing is on by default"
+    );
+    assert!(
+        api.publish_activity(search(CANARY.into(), 30))
+            .await
+            .is_ok()
+    );
+    assert!(api.publish_activity(Activity::end()).await.is_ok());
+    api.set_activity_publishing(false).await.unwrap();
+    assert!(!api.activity_publishing().await.unwrap());
+    assert_eq!(
+        api.publish_activity(search(CANARY.into(), 30)).await,
+        Ok(0),
+        "publishing off sends nothing"
+    );
+    api.set_activity_publishing(true).await.unwrap();
+    assert!(api.activity_publishing().await.unwrap());
 }
 
 async fn group(api: &dyn NodeApi, info: &NodeInfo) {

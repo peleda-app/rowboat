@@ -226,7 +226,7 @@ async fn all_received(phone: &TestNode, inbox: &Inbox, captures: &[&Arc<Capture>
     opened(phone, payloads).await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn rules_and_registrations_reach_every_node() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -298,8 +298,18 @@ async fn rules_and_registrations_reach_every_node() {
     phone.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn exactly_one_node_pushes_and_a_handover_neither_repeats_nor_drops() {
+    exactly_one_node_pushes_and_a_handover_neither_repeats_nor_drops_run().await;
+}
+
+/// The same on real time and four worker threads, where its tasks interleave freely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exactly_one_node_pushes_and_a_handover_neither_repeats_nor_drops_on_threads() {
+    exactly_one_node_pushes_and_a_handover_neither_repeats_nor_drops_run().await;
+}
+
+async fn exactly_one_node_pushes_and_a_handover_neither_repeats_nor_drops_run() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
     let desktop_spec = spec(NodeClass::Desktop, &fakes, &endpoints);
@@ -401,7 +411,7 @@ async fn exactly_one_node_pushes_and_a_handover_neither_repeats_nor_drops() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_removed_device_gets_nothing() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -451,7 +461,7 @@ async fn a_removed_device_gets_nothing() {
     desktop.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn forged_and_replayed_registrations_are_refused() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -551,7 +561,7 @@ async fn forged_and_replayed_registrations_are_refused() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_gone_token_is_withdrawn_and_a_rate_limit_is_waited_out() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();

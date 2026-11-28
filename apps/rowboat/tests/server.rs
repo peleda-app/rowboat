@@ -43,7 +43,7 @@ fn mentions(dir: &std::path::Path, needle: &str) -> bool {
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_desktop_adopts_a_tenant_that_then_restarts_with_its_binding_and_leases() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -144,7 +144,7 @@ async fn a_desktop_adopts_a_tenant_that_then_restarts_with_its_binding_and_lease
     host.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn tenants_never_share_storage_or_keys() {
     log();
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
@@ -241,7 +241,7 @@ async fn tenants_never_share_storage_or_keys() {
     assert!(status.tenants.iter().all(|t| t.state == "failed"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_bound_tenant_refuses_a_second_adoption() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -315,7 +315,7 @@ async fn a_bound_tenant_refuses_a_second_adoption() {
     host.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_unbound_tenant_does_not_run_and_a_removed_one_is_gone() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -357,7 +357,7 @@ async fn an_unbound_tenant_does_not_run_and_a_removed_one_is_gone() {
     assert_eq!(tenants.layout.ids(), vec![idle.id]);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_tenant_kept_in_a_bucket_is_sealed_there_and_restarts() {
     log();
     use object_store::{ObjectStore, ObjectStoreExt};
@@ -432,7 +432,7 @@ async fn bucket_keys(bucket: &Arc<dyn object_store::ObjectStore>) -> Vec<String>
 /// Regression (security review): a rebind or removal deleted only the tenant's local directories.
 /// With a bucket, the sealed objects stayed, and the rebind then found a node record without its
 /// keys and failed for good.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn rebinding_or_removing_a_tenant_kept_in_a_bucket_deletes_its_objects() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -486,7 +486,7 @@ async fn rebinding_or_removing_a_tenant_kept_in_a_bucket_deletes_its_objects() {
 /// Regression: a tenant whose accounts were not taken over within the hand-back wait sends no
 /// leaving notice (its devices would repeat what it may have started); the desktop takes the
 /// account over by silence instead.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_unfinished_hand_back_sends_no_leaving_notice() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();

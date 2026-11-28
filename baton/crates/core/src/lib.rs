@@ -119,19 +119,36 @@ id!(
 pub struct Timestamp(pub i64);
 
 impl Timestamp {
-    /// The current time from the system clock.
+    /// The current time from the system clock. With the `tokio-clock` feature (tests only), a
+    /// clock a test paused with `tokio::time::pause` moves it as well: it then reads the system
+    /// time at the pause plus every advance since.
     pub fn now() -> Self {
-        let ms = SystemTime::now()
+        let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
+            .map(|d| d.as_nanos() as i128)
             .unwrap_or(0);
-        Self(ms)
+        Self(((ns + paused_offset_ns()) / 1_000_000) as i64)
     }
 
     /// This time plus `ms` milliseconds, saturating.
     pub fn plus_ms(self, ms: i64) -> Self {
         Self(self.0.saturating_add(ms))
     }
+}
+
+#[cfg(feature = "tokio-clock")]
+fn paused_offset_ns() -> i128 {
+    let real = std::time::Instant::now();
+    let tokio = tokio::time::Instant::now().into_std();
+    match tokio.checked_duration_since(real) {
+        Some(ahead) => ahead.as_nanos() as i128,
+        None => -(real.duration_since(tokio).as_nanos() as i128),
+    }
+}
+
+#[cfg(not(feature = "tokio-clock"))]
+fn paused_offset_ns() -> i128 {
+    0
 }
 
 /// A token that grows every time a lease changes holder. Storage that a leaseholder writes to

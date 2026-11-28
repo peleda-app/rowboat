@@ -21,6 +21,7 @@
 //! the keystore (the node's identity and master key) and, sealed under keys derived from the
 //! master key, in the objects directory (account passwords). Logs carry ids, counts and kinds.
 
+mod activity;
 mod api;
 mod boot;
 mod clock;

@@ -244,6 +244,10 @@ impl Node {
             core.clone(),
             self.stop.subscribe(),
         )));
+        tasks.push(tokio::spawn(crate::activity::run(
+            core.clone(),
+            self.stop.subscribe(),
+        )));
         tasks.push(tokio::spawn(watch_revocation(
             core.clone(),
             self.stop.subscribe(),

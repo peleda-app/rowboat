@@ -1,6 +1,7 @@
 //! The pure checks every caller and the node run on requests.
 
 use crate::NodeError;
+pub use crate::activity::check as activity;
 use crate::ids::is_ulid;
 use crate::types::{
     AccountPatch, AccountSetup, Draft, ListQuery, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS,

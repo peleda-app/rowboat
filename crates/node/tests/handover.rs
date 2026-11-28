@@ -131,7 +131,7 @@ async fn add_mail(fakes: &FakeProviders, user: &str, from: usize, n: usize) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_account_moves_to_the_server_and_back() {
     log();
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
@@ -226,7 +226,7 @@ async fn an_account_moves_to_the_server_and_back() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_account_the_server_may_not_lead_stays_on_the_desktop() {
     log();
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
@@ -303,11 +303,10 @@ async fn trio(wiped: Option<rowboat_node::WipeHook>) -> Trio {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_holder_killed_mid_sync_is_replaced_after_its_lease_expires() {
     log();
     let t = trio(None).await;
-    let (_, old, _) = t.first.node.head_for_tests(&t.account).await;
     let fake = t.fakes.server("cai");
     let hold = fake.hold();
     add_mail(&t.fakes, "cai", 3, 2).await;
@@ -317,17 +316,50 @@ async fn a_holder_killed_mid_sync_is_replaced_after_its_lease_expires() {
         fake.waiting() > 0
     })
     .await;
-    t.first.node.kill_for_tests().await;
+    until("one desktop to lead", || async {
+        t.first.node.leads(&t.account) != t.second.node.leads(&t.account)
+    })
+    .await;
+    let (holder, heir) = if t.first.node.leads(&t.account) {
+        (&t.first, &t.second)
+    } else {
+        (&t.second, &t.first)
+    };
+    let (_, old, _) = holder.node.head_for_tests(&t.account).await;
+    holder.node.kill_for_tests().await;
+    let killed = tokio::time::Instant::now();
     drop(hold);
-    leads(&t.second, &t.account).await;
-    shows(&t.second, &t.account, 5).await;
+    let heartbeat = group_timing().heartbeat;
+    let ttl = heartbeat * 8;
+    tokio::time::sleep_until(killed + ttl - heartbeat - std::time::Duration::from_millis(1)).await;
+    assert!(
+        !heir.node.leads(&t.account),
+        "the lease moved before the dead holder's last heartbeat expired"
+    );
+    leads(heir, &t.account).await;
+    let moved = killed.elapsed();
+    assert!(
+        moved <= ttl + heartbeat * 2,
+        "the lease moved {moved:?} after the holder died, over two heartbeats past its expiry"
+    );
+    shows(heir, &t.account, 5).await;
     shows(&t.server, &t.account, 5).await;
-    let (_, fence, _) = t.second.node.head_for_tests(&t.account).await;
+    let (_, fence, _) = heir.node.head_for_tests(&t.account).await;
     assert!(fence > old);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_partitioned_holder_that_still_writes_is_refused_everywhere() {
+    a_partitioned_holder_that_still_writes_is_refused_everywhere_run().await;
+}
+
+/// The same on real time and four worker threads, where its tasks interleave freely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partitioned_holder_that_still_writes_is_refused_everywhere_on_threads() {
+    a_partitioned_holder_that_still_writes_is_refused_everywhere_run().await;
+}
+
+async fn a_partitioned_holder_that_still_writes_is_refused_everywhere_run() {
     log();
     let t = trio(None).await;
     let (_, stale_fence, _) = t.first.node.head_for_tests(&t.account).await;
@@ -399,7 +431,7 @@ fn recorder() -> (Arc<std::sync::Mutex<Vec<WipeMode>>>, rowboat_node::WipeHook) 
     (seen, hook)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_revoked_holder_loses_its_lease_and_wipes() {
     log();
     let (seen, hook) = recorder();
@@ -433,7 +465,7 @@ async fn a_revoked_holder_loses_its_lease_and_wipes() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_wipe_reaches_the_device_through_the_server() {
     log();
     let (seen, hook) = recorder();
@@ -469,7 +501,7 @@ async fn a_wipe_reaches_the_device_through_the_server() {
     hub.heal();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_revocation_without_a_wipe_calls_no_hook() {
     log();
     let (seen, hook) = recorder();
@@ -499,7 +531,7 @@ async fn a_revocation_without_a_wipe_calls_no_hook() {
     assert!(seen.lock().unwrap().is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn many_accounts_move_to_the_server_at_once() {
     log();
     const ACCOUNTS: usize = 12;
@@ -535,7 +567,7 @@ async fn many_accounts_move_to_the_server_at_once() {
 /// Regression: a server adopted before the desktop's first sync of a new account never took it,
 /// and nobody synced it again. The desktop had no attested head to offer, so the server could
 /// not continue, gave each lease back, and the desktop kept deferring to the stronger server.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_server_adopted_before_the_first_sync_still_takes_the_account() {
     log();
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
@@ -584,8 +616,18 @@ async fn never_both<F, Fut>(
 /// and a new arbiter knew nothing of the leases the old one granted. A desktop adopting a server
 /// while its worker was inside a provider session kept acting under its local lease while the
 /// server took the account from its own, empty lease table.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn adopting_a_server_while_the_desktop_is_inside_a_run_never_splits_the_lease() {
+    adopting_a_server_while_the_desktop_is_inside_a_run_never_splits_the_lease_run().await;
+}
+
+/// The same on real time and four worker threads, where its tasks interleave freely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adopting_a_server_while_the_desktop_is_inside_a_run_never_splits_the_lease_on_threads() {
+    adopting_a_server_while_the_desktop_is_inside_a_run_never_splits_the_lease_run().await;
+}
+
+async fn adopting_a_server_while_the_desktop_is_inside_a_run_never_splits_the_lease_run() {
     log();
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -638,8 +680,18 @@ async fn adopting_a_server_while_the_desktop_is_inside_a_run_never_splits_the_le
 
 /// The same with a second server whose key is lower than the first's: every node moves to the
 /// new arbiter, which knew nothing of the first one's leases.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_second_server_becoming_the_arbiter_never_splits_the_lease() {
+    a_second_server_becoming_the_arbiter_never_splits_the_lease_run().await;
+}
+
+/// The same on real time and four worker threads, where its tasks interleave freely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_server_becoming_the_arbiter_never_splits_the_lease_on_threads() {
+    a_second_server_becoming_the_arbiter_never_splits_the_lease_run().await;
+}
+
+async fn a_second_server_becoming_the_arbiter_never_splits_the_lease_run() {
     log();
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let fakes = FakeProviders::new();
@@ -698,7 +750,7 @@ async fn a_second_server_becoming_the_arbiter_never_splits_the_lease() {
 /// Regression (review): a node that held only an offer of an account it had never been told
 /// about (the offering node did not lead it, so described nothing) was not eligible for it, while
 /// the offering node deferred to it: nobody led the account again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_server_holding_only_an_offer_still_takes_the_account() {
     log();
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());

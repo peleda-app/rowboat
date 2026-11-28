@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use baton_core::GroupId;
@@ -14,6 +14,7 @@ use baton_signal::{Signal, SignalError, check_name, check_payload};
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 
 /// Messages a subscriber may fall behind before it loses the oldest.
 pub const CAPACITY: usize = 16;

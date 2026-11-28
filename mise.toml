@@ -1,11 +1,20 @@
 [tools]
 rust = "1.99"
 bun = "1.4.4"
+sccache = "0.19.0"
+"github:nextest-rs/nextest" = { version = "0.9.152", version_prefix = "cargo-nextest-" }
+
+[env]
+RUSTC_WRAPPER = "{% if get_env(name='CI', default='') == '' %}sccache{% endif %}"
+CARGO_INCREMENTAL = "{% if get_env(name='CI', default='') == '' %}0{% endif %}"
+SCCACHE_CACHE_SIZE = "30G"
 
 [tasks.check]
 description = "Everything CI runs on every push: all three layers in one workspace, the three fuzz workspaces, dojo"
 run = [
   "bash scripts/check-unsafe.sh",
+  "bash scripts/tests/check-fast.sh",
+  "bash scripts/tests/testing-gates.sh",
   "cargo fmt --all --check",
   "cargo fmt --check --manifest-path baton/fuzz/Cargo.toml",
   "cargo fmt --check --manifest-path skein/fuzz/Cargo.toml",
@@ -14,10 +23,20 @@ run = [
   "cargo check --manifest-path skein/fuzz/Cargo.toml --bins",
   "cargo check --manifest-path fuzz/Cargo.toml --bins",
   "cargo clippy --workspace --all-targets -- -D warnings",
-  "cargo test --workspace",
+  "cargo nextest run --workspace",
+  "cargo test --workspace --doc",
   "cargo clippy -p skein-telemetry --all-targets --features otel -- -D warnings",
-  "cargo test -p skein-telemetry --features otel",
+  "cargo nextest run -p skein-telemetry --features otel",
   "cargo run -q --manifest-path ../dojo/Cargo.toml -p dojo -- check .",
+]
+
+[tasks.check-fast]
+description = "The quick check while iterating: fmt, clippy over the workspace, nextest for the packages changed against HEAD (CHECK_FAST_BASE) and their dependents, the otel build when skein-telemetry changed; `mise run check` once at the end"
+run = [
+  "cargo fmt --all --check",
+  """bash scripts/check-fast.sh \
+    --also skein-telemetry 'cargo clippy -p skein-telemetry --all-targets --features otel -- -D warnings' \
+    --also skein-telemetry 'cargo nextest run -p skein-telemetry --features otel'""",
 ]
 
 [tasks.dojo]

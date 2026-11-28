@@ -28,6 +28,7 @@ baton-command.workspace = true
 baton-fetch.workspace = true
 baton-group.workspace = true
 baton-identity.workspace = true
+baton-keys.workspace = true
 baton-lease.workspace = true
 baton-link.workspace = true
 baton-seal.workspace = true
@@ -52,7 +53,6 @@ skein-storage-memory.workspace = true
 skein-storage-tiered.workspace = true
 baton-link-memory.workspace = true
 baton-signal-local.workspace = true
-baton-keys.workspace = true
 baton-state-memory.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "time", "rt-multi-thread", "macros", "test-util"] }

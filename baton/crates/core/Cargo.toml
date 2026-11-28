@@ -10,9 +10,13 @@ publish.workspace = true
 [package.metadata.dojo]
 kind = "library"
 
+[features]
+tokio-clock = ["dep:tokio"]
+
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

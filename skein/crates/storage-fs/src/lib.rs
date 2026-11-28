@@ -71,6 +71,7 @@ struct Inner {
     stripes: Box<[Mutex<()>]>,
     owner: std::sync::Mutex<Option<File>>,
     closed: Arc<tokio::sync::RwLock<bool>>,
+    flush: std::sync::atomic::AtomicBool,
 }
 
 impl FsObjects {
@@ -109,8 +110,20 @@ impl FsObjects {
                 stripes,
                 owner: std::sync::Mutex::new(owner),
                 closed: Arc::default(),
+                flush: std::sync::atomic::AtomicBool::new(true),
             }),
         })
+    }
+
+    /// Stops flushing writes and deletes to disk, so a crash of the machine may lose or tear
+    /// them. Exists only with the `testing` feature, for tests that run many nodes on paused
+    /// time and would otherwise spend most of their time flushing.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn without_flush(self) -> Self {
+        self.inner
+            .flush
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self
     }
 
     /// The canonical root directory.
@@ -370,7 +383,13 @@ fn sync_dir(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_atomic(dir: &Path, file: &str, version: &str, value: &[u8]) -> io::Result<()> {
+fn write_atomic(
+    dir: &Path,
+    file: &str,
+    version: &str,
+    value: &[u8],
+    flush: bool,
+) -> io::Result<()> {
     let temp = dir.join(format!("{TEMP_PREFIX}{}", Ulid::generate()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -380,10 +399,12 @@ fn write_atomic(dir: &Path, file: &str, version: &str, value: &[u8]) -> io::Resu
         f.write_all(MAGIC)?;
         f.write_all(version.as_bytes())?;
         f.write_all(value)?;
-        f.sync_all()?;
+        if flush {
+            f.sync_all()?;
+        }
         drop(f);
         fs::rename(&temp, dir.join(file))?;
-        sync_dir(dir)
+        if flush { sync_dir(dir) } else { Ok(()) }
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -392,6 +413,10 @@ fn write_atomic(dir: &Path, file: &str, version: &str, value: &[u8]) -> io::Resu
 }
 
 impl Inner {
+    fn flushes(&self) -> bool {
+        self.flush.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn locked<T>(
         &self,
         key: &ObjectKey,
@@ -432,7 +457,7 @@ impl Inner {
         let dir = loc.dir(&self.root);
         let _tree = self.tree(false)?;
         ensure_dirs(&self.root, &loc.dirs)
-            .and_then(|()| write_atomic(&dir, &loc.file, &version, value))
+            .and_then(|()| write_atomic(&dir, &loc.file, &version, value, self.flushes()))
             .map_err(io)?;
         Ok(version)
     }
@@ -461,7 +486,9 @@ impl Inner {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io(e)),
         }
-        sync_dir(&dir).map_err(io)?;
+        if self.flushes() {
+            sync_dir(&dir).map_err(io)?;
+        }
         drop(shared);
         let _tree = self.tree(true)?;
         self.prune(&dir);
@@ -670,6 +697,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         skein_storage::testing::all_over_objects(Arc::new(FsObjects::open(dir.path()).unwrap()))
             .await;
+    }
+
+    #[tokio::test]
+    async fn an_unflushed_store_keeps_the_contract_and_its_data_across_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        skein_storage::testing::all_over_objects(Arc::new(
+            FsObjects::open(dir.path().join("all"))
+                .unwrap()
+                .without_flush(),
+        ))
+        .await;
+        let k = key("t/kept");
+        let store = FsObjects::open(dir.path().join("one"))
+            .unwrap()
+            .without_flush();
+        let v = store
+            .put(&k, Bytes::from_static(b"kept"), Expect::Absent)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.put(&k, Bytes::new(), Expect::Absent).await,
+            Err(StorageError::Conflict)
+        ));
+        store.close().await;
+        let again = FsObjects::open(dir.path().join("one")).unwrap();
+        let (bytes, version) = again.get(&k).await.unwrap().unwrap();
+        assert_eq!((&bytes[..], version), (&b"kept"[..], v));
+        again.delete(&k, Expect::Any).await.unwrap();
+        assert!(again.get(&k).await.unwrap().is_none());
     }
 
     #[tokio::test]

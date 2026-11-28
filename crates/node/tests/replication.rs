@@ -218,7 +218,7 @@ async fn follow_and_act(endpoints: Arc<dyn Endpoints>) {
     b.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_second_node_reads_and_acts_in_memory() {
     follow_and_act(Arc::new(MemoryEndpoints::new())).await;
 }
@@ -228,7 +228,7 @@ async fn a_second_node_reads_and_acts_over_iroh_on_loopback() {
     follow_and_act(Arc::new(IrohEndpoints::loopback())).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_account_added_after_pairing_is_followed_and_survives_a_restart() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let a = test_node_on(system(), endpoints.clone()).await.unwrap();

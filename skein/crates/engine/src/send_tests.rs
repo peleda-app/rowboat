@@ -845,7 +845,8 @@ impl SenderDirectory for Gate {
 #[tokio::test]
 async fn a_run_whose_heartbeats_lapsed_never_reaches_the_provider_after_they_recover() {
     use crate::test_support::{ManualClock, leases_over, profile};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use tokio::time::Instant;
 
     let storage = Storage::over(Arc::new(MemoryObjects::new()));
     let state = Arc::new(baton_state_memory::MemoryState::new());

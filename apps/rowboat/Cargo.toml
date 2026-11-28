@@ -59,6 +59,7 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+baton-core = { workspace = true, features = ["tokio-clock"] }
 rowboat-node = { workspace = true, features = ["testing"] }
 rowboat-endpoint-memory.workspace = true
 rowboat-keystore-memory.workspace = true

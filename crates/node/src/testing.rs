@@ -357,7 +357,8 @@ pub async fn reopen_as_with_push(
         .providers(spec.fakes.providers())
         .endpoints(spec.endpoints.clone())
         .push_senders(senders)
-        .class(spec.class);
+        .class(spec.class)
+        .without_flush();
     if let Some(h) = &spec.on_wipe {
         builder = builder.on_wipe(h.clone());
     }
@@ -387,7 +388,8 @@ async fn reopen_timed(
         .keystore(keystore)
         .content(content)
         .providers(fakes.providers())
-        .clock(clock);
+        .clock(clock)
+        .without_flush();
     if let Some(e) = endpoints {
         builder = builder.endpoints(e);
     }
@@ -442,6 +444,19 @@ impl Node {
             .await
             .is_ok()
             && r.save_draft(&target, entry, None).await.is_ok()
+    }
+
+    /// Every draft entry this node knows, by id: whether it is a tombstone and the send it waits
+    /// behind.
+    pub async fn draft_states_for_tests(
+        &self,
+    ) -> std::collections::BTreeMap<String, (bool, Option<String>)> {
+        crate::api::known_drafts(&self.core)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, k)| (id, (k.entry.deleted, k.entry.sending)))
+            .collect()
     }
 
     /// How many of this node's draft saves wait for the owner's index.
@@ -568,6 +583,69 @@ impl Node {
         if let Some(r) = self.core.replication.get() {
             r.hear(peer, vec![head]).await;
         }
+    }
+
+    /// An activity frame from this node to the node `to`, stamped `at_ms` and sealed as a hostile
+    /// peer would, without `rowboat_api::activity::check`.
+    pub fn activity_frame_for_tests(
+        &self,
+        to: &str,
+        activity: &rowboat_api::Activity,
+        at_ms: i64,
+    ) -> Vec<u8> {
+        let m = self.core.group.membership().unwrap();
+        let to = crate::group::node_key(to).unwrap();
+        rowboat_sync::activity::seal_unchecked(&m, &to, activity, at_ms).unwrap()
+    }
+
+    /// Sends `frame` to the node `to` on the activity protocol; true when it was acknowledged
+    /// (a receiver acknowledges every frame it read, whatever it then does with it).
+    pub async fn send_activity_frame_for_tests(&self, to: &str, frame: &[u8]) -> bool {
+        let Some(link) = self.core.group.link().await else {
+            return false;
+        };
+        let peer = crate::group::node_key(to).unwrap();
+        let protocol =
+            baton_link::Protocol::new(rowboat_sync::activity::ACTIVITY_PROTOCOL).unwrap();
+        let limit = Duration::from_secs(5);
+        let Ok(mut s) = link.open(&peer, &protocol).await else {
+            return false;
+        };
+        rowboat_group::wire::write_frame(&mut *s, frame, limit)
+            .await
+            .is_ok()
+            && rowboat_group::wire::read_frame(&mut *s, 1, limit)
+                .await
+                .is_ok()
+    }
+
+    /// Runs this node's receipt checks on `frame` as if the node `from` had sent it over the
+    /// link; true when it raised an activity event.
+    pub async fn receive_activity_for_tests(&self, from: &str, frame: &[u8]) -> bool {
+        let peer = crate::group::node_key(from).unwrap();
+        crate::activity::receive(&self.core, &peer, frame).await
+    }
+
+    /// [`rowboat_api::NodeApi::publish_activity`] without its checks, with `between` run after
+    /// the activity went out and before the node notes it live; the devices it reached.
+    pub async fn publish_activity_with_for_tests(
+        &self,
+        activity: rowboat_api::Activity,
+        between: impl std::future::Future<Output = ()>,
+    ) -> u32 {
+        crate::activity::publish_with(&self.core, activity, between).await
+    }
+
+    /// [`Node::receive_activity_for_tests`] with `between` run after the replica lookups and
+    /// before the frame is raised.
+    pub async fn receive_activity_with_for_tests(
+        &self,
+        from: &str,
+        frame: &[u8],
+        between: impl std::future::Future<Output = ()>,
+    ) -> bool {
+        let peer = crate::group::node_key(from).unwrap();
+        crate::activity::receive_with(&self.core, &peer, frame, between).await
     }
 
     /// A leaving notice for this node's group, signed by `signer` (this node's key when `None`)

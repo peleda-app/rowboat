@@ -135,7 +135,7 @@ async fn two_nodes(endpoints: Arc<dyn Endpoints>) {
     b.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn two_nodes_pair_in_memory() {
     two_nodes(Arc::new(MemoryEndpoints::new())).await;
 }
@@ -201,7 +201,7 @@ async fn three_nodes(endpoints: Arc<dyn Endpoints>) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn three_nodes_in_memory() {
     three_nodes(Arc::new(MemoryEndpoints::new())).await;
 }
@@ -211,7 +211,7 @@ async fn three_nodes_over_iroh_on_loopback() {
     three_nodes(Arc::new(IrohEndpoints::loopback())).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_tampered_or_expired_invite_is_refused() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let clock = ManualClock::at(1_800_000_000_000);
@@ -269,7 +269,7 @@ async fn a_tampered_or_expired_invite_is_refused() {
     b.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_rejected_fingerprint_and_a_replayed_invite_add_nobody() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let a = test_node_on(system(), endpoints.clone()).await.unwrap();
@@ -339,7 +339,7 @@ async fn pair_with_answer(
     (Vec::new(), Vec::new())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_node_with_accounts_does_not_join_another_group() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
     let a = test_node_on(system(), endpoints.clone()).await.unwrap();
@@ -360,7 +360,7 @@ async fn a_node_with_accounts_does_not_join_another_group() {
     b.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn without_a_network_pairing_is_unavailable() {
     let t = rowboat_node::testing::test_node(0).await.unwrap();
     assert_eq!(
@@ -371,7 +371,7 @@ async fn without_a_network_pairing_is_unavailable() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_phase_one_directory_is_upgraded_to_the_group_log() {
     let mut t = rowboat_node::testing::test_node(0).await.unwrap();
     seed(&t, "ada", "INBOX", 2).await;
@@ -396,7 +396,7 @@ async fn a_phase_one_directory_is_upgraded_to_the_group_log() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_silent_peer_on_the_pairing_endpoint_does_not_hold_up_the_joiner() {
     use baton_link::{PinnedKeys, Protocol};
     use futures::FutureExt;

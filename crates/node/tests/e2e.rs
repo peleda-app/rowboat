@@ -30,7 +30,7 @@ fn target(account: &AccountId, message: &MessageId) -> Targets {
     }])
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn conformance_on_the_test_profile() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -42,7 +42,7 @@ async fn conformance_on_the_test_profile() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn first_run_sync_threads_search_and_restart() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -158,7 +158,7 @@ async fn first_run_sync_threads_search_and_restart() {
     again.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn mark_read_shows_at_once_and_settles() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -217,7 +217,7 @@ async fn mark_read_shows_at_once_and_settles() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn move_archive_and_delete() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -295,7 +295,7 @@ async fn message_bytes(server: &skein_mail::testing::FakeMail, mailbox: &str) ->
         .unwrap_or(0)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn send_with_an_undo_window() {
     let t = test_node(3_600_000).await.unwrap();
     let api = t.node.api();
@@ -359,7 +359,7 @@ async fn send_with_an_undo_window() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_send_leaves_without_its_bcc_and_files_a_sent_copy() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -429,7 +429,7 @@ async fn a_send_leaves_without_its_bcc_and_files_a_sent_copy() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn removing_an_account_sweeps_its_mail() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -461,7 +461,7 @@ async fn removing_an_account_sweeps_its_mail() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_removal_waits_for_the_engine_to_let_go_of_the_account() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -488,7 +488,7 @@ async fn a_removal_waits_for_the_engine_to_let_go_of_the_account() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_node_stuck_in_a_session_still_frees_its_directory_on_shutdown() {
     let t = rowboat_node::testing::test_node_timed(rowboat_node::TestTiming {
         shutdown: std::time::Duration::from_millis(100),
@@ -554,7 +554,7 @@ fn count_files(dir: &std::path::Path, name: &str) -> usize {
         .sum()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_lagging_subscriber_does_not_hold_up_sync() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -565,7 +565,7 @@ async fn a_lagging_subscriber_does_not_hold_up_sync() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_second_process_over_the_directory_is_locked() {
     let t = test_node(0).await.unwrap();
     let second = reopen(&t.dir, &t.fakes, &t.keystore, 0).await;
@@ -573,7 +573,7 @@ async fn a_second_process_over_the_directory_is_locked() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn lost_or_wrong_keys_are_never_replaced() {
     let t = test_node(0).await.unwrap();
     t.node.shutdown().await;
@@ -625,7 +625,7 @@ async fn lost_or_wrong_keys_are_never_replaced() {
     node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_foreign_directory_is_not_reused() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("node")).unwrap();
@@ -644,7 +644,7 @@ async fn a_foreign_directory_is_not_reused() {
     assert!(matches!(missing, Err(BuildError::Missing(_))));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_refused_sign_in_stores_nothing() {
     let t = test_node(0).await.unwrap();
     t.fakes.require_password(PASSWORD);
@@ -672,7 +672,7 @@ async fn a_refused_sign_in_stores_nothing() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn targets_of_several_accounts_cannot_be_moved_together() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -738,7 +738,7 @@ impl rinse_mail::Content for Lying {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn worker_output_failing_verification_leaves_the_message_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let fakes = rowboat_node::testing::FakeProviders::new();
@@ -774,7 +774,7 @@ async fn worker_output_failing_verification_leaves_the_message_unavailable() {
     node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_calendar_part_is_never_parsed_in_the_node_process() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -813,7 +813,7 @@ async fn no_new_mail_for(events: &mut EventStream, secs: u64) -> bool {
         .is_none()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn new_mail_after_the_first_sync_notifies_and_backfill_does_not() {
     let clock = rowboat_node::ManualClock::at(60_000);
     let t = rowboat_node::testing::test_node_with_clock(0, Arc::new(clock))
@@ -877,7 +877,7 @@ async fn new_mail_after_the_first_sync_notifies_and_backfill_does_not() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn folder_settings_show_in_the_account() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -940,7 +940,7 @@ async fn subjects(api: &dyn NodeApi, account: &AccountId) -> Vec<String> {
         .unwrap_or_default()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn spam_stays_silent_end_to_end() {
     let dir = Arc::new(tempfile::tempdir().unwrap());
     let fakes = rowboat_node::testing::FakeProviders::new();
@@ -1013,7 +1013,7 @@ async fn spam_stays_silent_end_to_end() {
     node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn skipping_a_mailbox_reaches_the_running_sync() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -1088,7 +1088,7 @@ async fn skipping_a_mailbox_reaches_the_running_sync() {
     t.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn key_names_are_every_key_and_deleting_them_shreds_the_data() {
     use rowboat_keystore::{KeyName, Keystore};
     let t = test_node(0).await.unwrap();
@@ -1104,7 +1104,7 @@ async fn key_names_are_every_key_and_deleting_them_shreds_the_data() {
     assert!(matches!(reopened, Err(BuildError::KeysLost)));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_permanent_delete_needs_the_delete_forever_class() {
     let t = test_node(0).await.unwrap();
     let api = t.node.api();
@@ -1268,7 +1268,7 @@ mod drafts {
         t.node.api().list_drafts().await.unwrap_or_default()
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(start_paused = true)]
     async fn a_draft_typed_on_a_reader_reaches_a_third_node() {
         let (t, _) = three(&["ada"]).await;
         let mut d = draft(&t.account, "Tomatoes in the north bed");
@@ -1293,7 +1293,7 @@ mod drafts {
         t.shutdown().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(start_paused = true)]
     async fn rapid_saves_keep_the_newest_revision_and_a_late_older_one_loses() {
         let (t, _) = three(&["ada"]).await;
         let phone = t.phone.node.api();
@@ -1343,7 +1343,7 @@ mod drafts {
         t.shutdown().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(start_paused = true)]
     async fn a_draft_saved_while_the_owner_is_unreachable_reaches_it_on_reconnect() {
         let (t, _) = three(&["ada"]).await;
         let hub = t.memory.hub();
@@ -1372,7 +1372,7 @@ mod drafts {
         t.shutdown().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(start_paused = true)]
     async fn a_send_from_the_desk_settles_a_phone_draft_everywhere() {
         let (t, _) = three(&["ada"]).await;
         until("the sent mailbox to be known on the desk", || async {
@@ -1464,7 +1464,7 @@ mod drafts {
         t.shutdown().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(start_paused = true)]
     async fn a_save_from_a_stale_index_never_revives_a_draft_behind_a_send_or_deleted() {
         let (t, _) = three(&["ada"]).await;
         until("the sent mailbox to be known on the desk", || async {
@@ -1574,7 +1574,7 @@ mod drafts {
         t.shutdown().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(start_paused = true)]
     async fn a_cancel_from_a_reader_settles_only_on_the_owners_answer() {
         let (t, _) = three(&["ada"]).await;
         until("the sent mailbox to be known on the phone", || async {
@@ -1646,7 +1646,7 @@ mod drafts {
         t.shutdown().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(start_paused = true)]
     async fn a_draft_with_header_injection_from_a_peer_is_refused_on_the_owner() {
         let (t, _) = three(&["ada"]).await;
         let mut bad = draft(&t.account, "Hello");
@@ -1690,7 +1690,7 @@ mod drafts {
         t.shutdown().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(start_paused = true)]
     async fn a_draft_for_an_account_the_node_cannot_read_is_refused() {
         let (t, accounts) = three(&["ada", "bea"]).await;
         let stranger = rowboat_node::testing::test_node(0).await.unwrap();
@@ -1717,4 +1717,195 @@ mod drafts {
         stranger.node.shutdown().await;
         t.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_settled_before_send_returns_is_reported_waiting_first_and_settles_its_draft() {
+    let t = test_node(0).await.unwrap();
+    let api = t.node.api();
+    let account = add(&t, "ada").await;
+    until("the mailboxes to be known", || async {
+        api.list_mailboxes(&account)
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.role == Some(MailboxRole::Sent))
+    })
+    .await;
+    let draft = |subject: &str| Draft {
+        id: None,
+        account: account.clone(),
+        to: vec![Recipient {
+            name: None,
+            address: EmailAddress::new("sam@example.org").unwrap(),
+        }],
+        cc: vec![],
+        bcc: vec![],
+        subject: subject.into(),
+        text: "See you at the garden.".into(),
+        reply: None,
+        attachments: vec![],
+        cursor: None,
+        revision: 0,
+    };
+    for (subject, error, want) in [
+        (
+            "Maybe left",
+            skein_send::SendError::Uncertain("connection lost after DATA".into()),
+            SendOutcome::Uncertain,
+        ),
+        (
+            "Refused",
+            skein_send::SendError::Refused {
+                permanent: true,
+                code: 554,
+                text: "no".into(),
+            },
+            SendOutcome::Failed {
+                reason: "rejected".into(),
+            },
+        ),
+    ] {
+        let mut events = api.events();
+        t.fakes.sender().script(Err(error));
+        let queued = api.send(draft(subject)).await.unwrap();
+        let mut seen = Vec::new();
+        within("the send to settle", async {
+            while let Some(e) = events.next().await {
+                if let NodeEvent::SendSettled {
+                    command, outcome, ..
+                } = e
+                    && command == queued.command
+                {
+                    let done = !matches!(outcome, SendOutcome::Waiting { .. });
+                    seen.push(outcome);
+                    if done {
+                        return;
+                    }
+                }
+            }
+            panic!("events ended");
+        })
+        .await;
+        assert_eq!(seen.len(), 2, "{subject}: {seen:?}");
+        assert!(
+            matches!(seen[0], SendOutcome::Waiting { .. }),
+            "{subject}: {seen:?}"
+        );
+        match (&seen[1], &want) {
+            (SendOutcome::Failed { .. }, SendOutcome::Failed { .. }) => {}
+            (got, want) => assert_eq!(got, want, "{subject}"),
+        }
+        let back = matches!(want, SendOutcome::Failed { .. });
+        until("the draft to settle", || async {
+            t.node
+                .draft_states_for_tests()
+                .await
+                .get(queued.draft.as_str())
+                == Some(&(!back, None))
+        })
+        .await;
+        let listed = api.list_drafts().await.is_ok_and(|l| {
+            l.iter()
+                .any(|d| d.id == queued.draft && d.subject == subject)
+        });
+        assert_eq!(listed, back, "{subject}");
+        assert!(api.outbox().await.unwrap().is_empty(), "{subject}");
+    }
+    t.node.shutdown().await;
+}
+
+/// Regression (review): a caller that dropped `send` after the command was queued (a timeout, a
+/// `select!`, a shutdown) left the settlement held: the mail went out, but its draft stayed
+/// behind the send for good and the final outcome was never reported. Every drop point is tried.
+#[tokio::test(start_paused = true)]
+async fn a_send_dropped_by_its_caller_still_keeps_and_settles_its_draft() {
+    use std::task::Poll;
+    let t = test_node(0).await.unwrap();
+    let api = t.node.api();
+    let account = add(&t, "ada").await;
+    until("the mailboxes to be known", || async {
+        api.list_mailboxes(&account)
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.role == Some(MailboxRole::Sent))
+    })
+    .await;
+    let mut events = api.events();
+    let mut queued_commands = Vec::new();
+    for polls in 1..80 {
+        let draft = Draft {
+            id: None,
+            account: account.clone(),
+            to: vec![Recipient {
+                name: None,
+                address: EmailAddress::new("sam@example.org").unwrap(),
+            }],
+            cc: vec![],
+            bcc: vec![],
+            subject: format!("Dropped after {polls}"),
+            text: "See you at the garden.".into(),
+            reply: None,
+            attachments: vec![],
+            cursor: None,
+            revision: 0,
+        };
+        let mut sending = Box::pin(api.send(draft));
+        for _ in 0..polls {
+            if let Poll::Ready(r) = futures::poll!(&mut sending) {
+                queued_commands.push(r.unwrap().command);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(sending);
+    }
+    until("every queued send to go out", || async {
+        api.outbox().await.unwrap().is_empty()
+    })
+    .await;
+    let delivered = t.fakes.sender().deliveries().len();
+    assert!(
+        delivered > queued_commands.len(),
+        "some sends were dropped after queueing"
+    );
+    until("every draft to settle", || async {
+        t.node
+            .draft_states_for_tests()
+            .await
+            .values()
+            .all(|(_, sending)| sending.is_none())
+    })
+    .await;
+    let tombstones = t
+        .node
+        .draft_states_for_tests()
+        .await
+        .values()
+        .filter(|(deleted, _)| *deleted)
+        .count();
+    assert_eq!(
+        tombstones, delivered,
+        "every sent message's draft was kept, then settled"
+    );
+    let mut settled = std::collections::BTreeSet::new();
+    while let Ok(Some(e)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), events.next()).await
+    {
+        if let NodeEvent::SendSettled {
+            command,
+            outcome: SendOutcome::Sent { .. },
+            ..
+        } = e
+        {
+            settled.insert(command);
+        }
+    }
+    assert_eq!(
+        settled.len(),
+        delivered,
+        "every send that went out reported it"
+    );
+    t.node.shutdown().await;
 }

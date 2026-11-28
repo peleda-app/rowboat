@@ -27,7 +27,7 @@ impl Write for Capture {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_canary_password_never_leaks() {
     let capture = Capture::default();
     let writer = capture.clone();

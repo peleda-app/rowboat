@@ -77,7 +77,7 @@ fn walkdir(dir: &Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_server_leads_only_the_accounts_it_was_given_until_more_are_granted() {
     let fakes = FakeProviders::new();
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
@@ -196,7 +196,7 @@ async fn a_server_leads_only_the_accounts_it_was_given_until_more_are_granted() 
     server.node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_device_invite_is_not_a_server_and_names_stay_on_this_node() {
     let fakes = FakeProviders::new();
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());

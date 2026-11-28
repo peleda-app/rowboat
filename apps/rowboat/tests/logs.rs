@@ -27,7 +27,7 @@ impl Write for Captured {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn logs_carry_no_content_or_secrets() {
     let captured = Captured::default();
     let sink = captured.clone();

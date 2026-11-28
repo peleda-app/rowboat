@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
@@ -43,30 +43,77 @@ impl Hub {
     }
 }
 
-/// Send commands the node queued and has not seen settle.
+/// Send commands the node queued and has not seen settle. A send being queued here is
+/// announced first: its settlement (event and chore) waits until `send` kept its draft and
+/// reported it waiting, however fast the engine runs it.
 #[derive(Default)]
-pub(crate) struct Sends(Mutex<BTreeSet<String>>);
+pub(crate) struct Sends(Mutex<BTreeMap<String, Pending>>);
+
+enum Pending {
+    Announcing(Option<Box<(Chore, NodeEvent)>>),
+    Waiting,
+}
 
 impl Sends {
+    fn map(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Pending>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn add(&self, command: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(command.to_owned());
+        self.map()
+            .entry(command.to_owned())
+            .or_insert(Pending::Waiting);
+    }
+
+    /// A send about to be queued by this node: its settlement is held until
+    /// [`Sends::announced`].
+    pub(crate) fn announce(&self, command: &str) {
+        self.map()
+            .insert(command.to_owned(), Pending::Announcing(None));
+    }
+
+    /// The send was kept and reported waiting: the settlement that arrived meanwhile, if any,
+    /// to hand on now.
+    pub(crate) fn announced(&self, command: &str) -> Option<(Chore, NodeEvent)> {
+        let mut map = self.map();
+        match map.get_mut(command) {
+            Some(Pending::Announcing(held)) => match held.take() {
+                Some(settled) => {
+                    map.remove(command);
+                    Some(*settled)
+                }
+                None => {
+                    map.insert(command.to_owned(), Pending::Waiting);
+                    None
+                }
+            },
+            _ => None,
+        }
     }
 
     pub(crate) fn contains(&self, command: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(command)
+        self.map().contains_key(command)
     }
 
     pub(crate) fn remove(&self, command: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(command)
+        self.map().remove(command).is_some()
+    }
+
+    /// A send settled: its chore and event to hand on now, or `None` while it is still being
+    /// announced (they are held for [`Sends::announced`]).
+    pub(crate) fn settle(
+        &self,
+        command: &str,
+        chore: Chore,
+        event: NodeEvent,
+    ) -> Option<(Chore, NodeEvent)> {
+        let mut map = self.map();
+        if let Some(Pending::Announcing(held)) = map.get_mut(command) {
+            *held = Some(Box::new((chore, event)));
+            return None;
+        }
+        map.remove(command);
+        Some((chore, event))
     }
 }
 
@@ -172,16 +219,19 @@ impl ViewObserver for Observer {
                     OutcomeKind::Uncertain => SendOutcome::Uncertain,
                 };
                 let sent = !matches!(outcome, SendOutcome::Failed { .. });
-                self.sends.remove(command.as_str());
-                let _ = self.chores.try_send(Chore::SendDone {
+                let chore = Chore::SendDone {
                     command: command.to_string(),
                     sent,
-                });
-                self.hub.send(NodeEvent::SendSettled {
+                };
+                let event = NodeEvent::SendSettled {
                     account: account.clone(),
-                    command,
+                    command: command.clone(),
                     outcome,
-                });
+                };
+                if let Some((chore, event)) = self.sends.settle(command.as_str(), chore, event) {
+                    let _ = self.chores.try_send(chore);
+                    self.hub.send(event);
+                }
                 continue;
             }
             if !matches!(o.kind, OutcomeKind::Applied) {
@@ -222,6 +272,78 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(slow.next().await.unwrap(), NodeEvent::AccountsChanged);
+    }
+
+    fn settled(command: &str, outcome: SendOutcome) -> (Chore, NodeEvent) {
+        (
+            Chore::SendDone {
+                command: command.into(),
+                sent: !matches!(outcome, SendOutcome::Failed { .. }),
+            },
+            NodeEvent::SendSettled {
+                account: AccountId::new(format!("a{}", "b".repeat(26))).unwrap(),
+                command: CommandId::new(command.to_owned()).unwrap(),
+                outcome,
+            },
+        )
+    }
+
+    #[test]
+    fn a_send_settled_while_announced_waits_for_its_announcement() {
+        let sends = Sends::default();
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+        sends.announce(id);
+        assert!(sends.contains(id));
+        let (chore, event) = settled(id, SendOutcome::Uncertain);
+        assert_eq!(sends.settle(id, chore.clone(), event.clone()), None);
+        assert!(sends.contains(id), "held, not settled yet");
+        assert_eq!(sends.announced(id), Some((chore, event)));
+        assert!(!sends.contains(id));
+        assert_eq!(sends.announced(id), None, "handed on once");
+    }
+
+    #[test]
+    fn a_send_announced_first_settles_at_once() {
+        let sends = Sends::default();
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+        sends.announce(id);
+        assert_eq!(sends.announced(id), None);
+        assert!(sends.contains(id));
+        let failed = settled(
+            id,
+            SendOutcome::Failed {
+                reason: "rejected".into(),
+            },
+        );
+        assert_eq!(
+            sends.settle(id, failed.0.clone(), failed.1.clone()),
+            Some(failed)
+        );
+        assert!(!sends.contains(id));
+    }
+
+    #[test]
+    fn known_and_abandoned_sends_never_hold_a_settlement() {
+        let sends = Sends::default();
+        let loaded = "01ARZ3NDEKTSV4RRFFQ69G5FAY";
+        sends.add(loaded);
+        let sent = settled(loaded, SendOutcome::Sent { refused: 0 });
+        assert_eq!(
+            sends.settle(loaded, sent.0.clone(), sent.1.clone()),
+            Some(sent)
+        );
+        let abandoned = "01ARZ3NDEKTSV4RRFFQ69G5FAZ";
+        sends.announce(abandoned);
+        assert!(sends.remove(abandoned));
+        let late = settled(abandoned, SendOutcome::Uncertain);
+        assert_eq!(
+            sends.settle(abandoned, late.0.clone(), late.1.clone()),
+            Some(late)
+        );
+        assert_eq!(sends.announced(abandoned), None);
+        sends.add(loaded);
+        sends.announce(loaded);
+        assert_eq!(sends.announced(loaded), None);
     }
 
     #[test]

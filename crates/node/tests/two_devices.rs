@@ -235,7 +235,7 @@ async fn two() -> Two {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_desktop_hands_its_accounts_to_the_phone_before_sleeping_and_takes_them_back() {
     log();
     let t = two().await;
@@ -295,7 +295,7 @@ async fn a_desktop_hands_its_accounts_to_the_phone_before_sleeping_and_takes_the
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_vanished_desktop_keeps_its_accounts_until_the_phone_takes_them_over_by_hand() {
     log();
     let t = two().await;
@@ -366,7 +366,7 @@ async fn a_vanished_desktop_keeps_its_accounts_until_the_phone_takes_them_over_b
     shows(&t.phone, &t.account, 5).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_phone_in_the_background_never_takes_the_accounts_or_hosts_the_arbiter() {
     log();
     let t = two().await;
@@ -398,7 +398,7 @@ async fn a_phone_in_the_background_never_takes_the_accounts_or_hosts_the_arbiter
     shows(&t.phone, &t.account, 4).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn grants_from_a_revoked_device_are_refused() {
     log();
     let t = two().await;
@@ -440,7 +440,7 @@ async fn grants_from_a_revoked_device_are_refused() {
     shows(&t.desktop, &t.account, 4).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_desktop_that_wakes_out_of_reach_of_the_phone_never_continues_its_stale_head() {
     log();
     let t = two().await;
@@ -486,7 +486,7 @@ async fn a_desktop_that_wakes_out_of_reach_of_the_phone_never_continues_its_stal
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_phone_restarted_while_the_desktop_sleeps_keeps_its_accounts() {
     log();
     let mut t = two().await;
@@ -511,7 +511,7 @@ async fn a_phone_restarted_while_the_desktop_sleeps_keeps_its_accounts() {
     shows(&t.phone, &t.account, 4).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_desktop_wakes_and_leads_again_when_the_phone_answers_it_led_nothing() {
     log();
     let t = two().await;

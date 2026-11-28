@@ -440,6 +440,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -4797,6 +4798,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "baton-core",
  "baton-identity",
  "baton-lease",
  "baton-link",

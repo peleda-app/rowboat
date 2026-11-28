@@ -21,6 +21,7 @@ testing = [
   "skein-mail/testing",
   "skein-send/testing",
   "rowboat-sync/testing",
+  "skein-storage-fs/testing",
 ]
 
 [dependencies]
@@ -97,6 +98,7 @@ rinse-mail-direct = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+baton-core = { workspace = true, features = ["tokio-clock"] }
 rowboat-api = { workspace = true, features = ["testing"] }
 rowboat-endpoint-memory.workspace = true
 rowboat-discover = { workspace = true, features = ["testing"] }
@@ -144,6 +146,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "two_devices"
+required-features = ["testing"]
+
+[[test]]
+name = "activity"
 required-features = ["testing"]
 
 [lints]

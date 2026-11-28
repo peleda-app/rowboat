@@ -229,7 +229,7 @@ async fn server_takes_back(p: &Pair, fallback_fence: u64) {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_stopped_server_hands_its_accounts_to_the_desktop_and_takes_them_back() {
     log();
     let mut p = pair(NodeClass::Desktop).await;
@@ -260,7 +260,7 @@ async fn a_stopped_server_hands_its_accounts_to_the_desktop_and_takes_them_back(
     assert_eq!(p.device.node.fallback_for_tests(), None);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_device_with_a_shorter_takeover_delay_never_leaves_the_account_unled() {
     log();
     let device_timing = rowboat_node::TestTiming {
@@ -306,7 +306,35 @@ async fn a_device_with_a_shorter_takeover_delay_never_leaves_the_account_unled()
     shows(&p.device, &p.account, 5).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// The takeover delay is a boundary on the device's own clock, counted from its last answer from
+/// the server (at most a heartbeat before the server died): nothing a heartbeat before the delay
+/// runs out, the fallback within a heartbeat after it.
+#[tokio::test(start_paused = true)]
+async fn a_device_falls_back_at_the_takeover_delay_and_not_before() {
+    log();
+    let p = pair(NodeClass::Desktop).await;
+    let heartbeat = group_timing().heartbeat;
+    let takeover = heartbeat * 16;
+    p.server.node.kill_for_tests().await;
+    let killed = tokio::time::Instant::now();
+
+    tokio::time::sleep_until(killed + takeover - heartbeat - Duration::from_millis(1)).await;
+    assert_eq!(p.device.node.fallback_for_tests(), None, "fell back early");
+    assert!(!p.device.node.leads(&p.account));
+    until("the desktop to fall back", || async {
+        p.device.node.fallback_for_tests().is_some()
+    })
+    .await;
+    let after = killed.elapsed();
+    assert!(
+        after <= takeover + heartbeat,
+        "fell back {after:?} after the server died, later than the delay and a heartbeat"
+    );
+    assert_eq!(p.device.node.fallback_for_tests(), Some("silence"));
+    leads(&p.device, &p.account).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_graceful_shutdown_hands_over_at_once() {
     log();
     let mut p = pair(NodeClass::Desktop).await;
@@ -344,8 +372,18 @@ async fn a_graceful_shutdown_hands_over_at_once() {
 /// takes over, sends a message and fetches too. Once the partition heals the desktop's journal
 /// wins, the server drops its own tail and follows it, the message went out once, and what the
 /// server had journaled is in the desktop's journal too, observed again at the provider.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_cut_off_server_that_kept_fetching_loses_its_tail_and_nothing_is_sent_twice() {
+    a_cut_off_server_that_kept_fetching_loses_its_tail_and_nothing_is_sent_twice_run().await;
+}
+
+/// The same on real time and four worker threads, where its tasks interleave freely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_server_that_kept_fetching_loses_its_tail_and_nothing_is_sent_twice_on_threads() {
+    a_cut_off_server_that_kept_fetching_loses_its_tail_and_nothing_is_sent_twice_run().await;
+}
+
+async fn a_cut_off_server_that_kept_fetching_loses_its_tail_and_nothing_is_sent_twice_run() {
     log();
     let p = pair(NodeClass::Desktop).await;
     let hub = p.memory.hub();
@@ -459,7 +497,7 @@ async fn a_cut_off_server_that_kept_fetching_loses_its_tail_and_nothing_is_sent_
     assert_eq!(p.fakes.sender().deliveries().len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_flapping_server_does_not_bounce_leases() {
     log();
     let p = pair(NodeClass::Desktop).await;
@@ -492,7 +530,7 @@ async fn a_flapping_server_does_not_bounce_leases() {
     server_takes_back(&p, held).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_phone_alone_with_a_server_takes_over_and_gives_back() {
     log();
     let mut p = pair(NodeClass::Phone).await;
@@ -512,7 +550,7 @@ async fn a_phone_alone_with_a_server_takes_over_and_gives_back() {
 
 /// Attack: a leaving notice that is forged, or genuine but replayed while the server still
 /// answers, never moves an account.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_forged_or_replayed_leaving_notice_changes_nothing() {
     log();
     let p = pair(NodeClass::Desktop).await;
@@ -548,7 +586,7 @@ async fn a_forged_or_replayed_leaving_notice_changes_nothing() {
 /// still reach it arbitrates for itself and writes under its own fallback grant, but neither the
 /// server nor the other desktop follows it, the server keeps the account, and once the desktop
 /// stops claiming, it drops its journal and follows the server's again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_device_claiming_the_server_is_silent_cannot_take_over() {
     log();
     let p = pair(NodeClass::Desktop).await;
@@ -618,7 +656,7 @@ async fn a_device_claiming_the_server_is_silent_cannot_take_over() {
 
 /// Attack: after the server took the account back, the desktop's fallback head (with its grant)
 /// replayed to the server or followed again is refused: its grant pins it to the old fence.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_replayed_fallback_grant_is_refused() {
     log();
     let mut p = pair(NodeClass::Desktop).await;
@@ -659,7 +697,7 @@ async fn a_replayed_fallback_grant_is_refused() {
 /// A send the server queued (and tried once, refused for now) when it went silent: the desktop
 /// that takes over cannot know whether the server, perhaps only cut off, sent it since, so it is
 /// reported uncertain and never sent by the desktop.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_send_queued_on_a_silent_server_is_uncertain_never_repeated() {
     queued_send_is_never_repeated(false).await;
 }
@@ -667,7 +705,7 @@ async fn a_send_queued_on_a_silent_server_is_uncertain_never_repeated() {
 /// Regression: a server whose hand-back did not finish (a worker still runs a send) asks to
 /// announce its leave anyway; no notice goes out, the devices fall back by silence and the send
 /// stays uncertain instead of being repeated under the leaving reason.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_send_started_before_an_unfinished_hand_back_is_not_repeated() {
     queued_send_is_never_repeated(true).await;
 }
@@ -757,7 +795,7 @@ async fn queued_send_is_never_repeated(announce: bool) {
 
 /// Regression: a server that announced its leave never serves leases again, even when its own
 /// engine asks for them while it shuts down; the devices stay with their fallback arbiter.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_server_that_announced_leaving_never_serves_leases_again() {
     log();
     let p = pair(NodeClass::Desktop).await;
@@ -779,7 +817,7 @@ async fn a_server_that_announced_leaving_never_serves_leases_again() {
 /// Regression, attack: the server was down for less than the takeover delay, so no device fell
 /// back; a device that then claims the server is silent cannot use the gap the outage left in
 /// every device's heartbeats to make the server follow its journal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn after_a_short_server_outage_a_device_claiming_silence_cannot_take_over() {
     log();
     let mut p = pair(NodeClass::Desktop).await;
@@ -822,7 +860,7 @@ async fn after_a_short_server_outage_a_device_claiming_silence_cannot_take_over(
 /// Attack: a device that just joined holds no journal of the account yet, and the server sees
 /// it; a head another device wrote under its own fallback grant while claiming the server is
 /// silent is not followed, and the new device follows the server.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_new_device_never_follows_a_false_fallback_head_while_the_server_answers() {
     log();
     let p = pair(NodeClass::Desktop).await;
@@ -862,7 +900,7 @@ async fn a_new_device_never_follows_a_false_fallback_head_while_the_server_answe
 /// them). The desktop tells the server of its fallback journal as soon as the server answers,
 /// so the server yields instead of leading beside the desktop until the desktop is back, then
 /// takes the account back continuing the desktop's journal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn with_production_timing_a_returning_server_continues_the_fallback_journal() {
     log();
     let takeover = std::time::Duration::from_secs(16);
@@ -1050,12 +1088,12 @@ async fn a_redelivered_send_after_a_silent_takeover(restart: bool) {
     p.server.node.kill_for_tests().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_send_a_cut_off_server_ran_is_uncertain_on_the_desktop_that_took_over() {
     a_redelivered_send_after_a_silent_takeover(false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_send_a_cut_off_server_ran_stays_uncertain_across_a_restart_of_the_taker() {
     a_redelivered_send_after_a_silent_takeover(true).await;
 }
@@ -1063,7 +1101,7 @@ async fn a_send_a_cut_off_server_ran_stays_uncertain_across_a_restart_of_the_tak
 /// Question 84: the takeover delay is the group's, so a desktop set to four seconds and the
 /// server (whose own default is sixteen) both use four, and the account is never without a
 /// leader for longer than a lease time-to-live when the server comes back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_short_group_takeover_delay_is_shared_and_never_leaves_the_account_unled() {
     log();
     let mut p = pair(NodeClass::Desktop).await;
@@ -1126,7 +1164,7 @@ async fn a_short_group_takeover_delay_is_shared_and_never_leaves_the_account_unl
 
 /// Question 84, attacks: a takeover delay signed by a server, or by a device revoked since, is
 /// never taken; a server cannot set one through the API either.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_takeover_delay_from_a_server_or_a_revoked_device_is_refused() {
     log();
     let mut p = pair(NodeClass::Desktop).await;

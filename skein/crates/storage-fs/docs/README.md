@@ -27,6 +27,8 @@
 
 ## Config
 
+Feature `testing`: `FsObjects::without_flush()` stops flushing writes and deletes (still atomic by rename), so a crash of the machine may lose them; for tests that run many nodes, never in a release build. Without the feature the function does not exist (`scripts/tests/testing-gates.sh` checks both).
+
 Only the root directory. **One owner, any number of shared handles**: a second `open` of the same root fails with `OpenError::Locked` until the first owner is dropped; `open_shared` always works. Advisory locks protect against other Skein processes, not against other programs writing into the directory, and need a local file system (advisory locks over NFS are not relied on).
 
 The owner notices what another process wrote the next time it reads: the engine reads tenants and accounts every heartbeat and an account's command queue every round (at most `engine.interval_secs` after a submit), so nothing has to wake it. In-memory caches of the owner (the keyring's key cache, `keyring.cache_ttl_secs`) can lag that long behind a change made by a subcommand.

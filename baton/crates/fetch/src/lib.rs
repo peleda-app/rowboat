@@ -299,7 +299,7 @@ pub struct Fetcher {
     link: Arc<dyn Link>,
     source: Option<Arc<dyn Source>>,
     config: FetchConfig,
-    liars: Mutex<std::collections::HashMap<(PublicKey, ResourceId), std::time::Instant>>,
+    liars: Mutex<std::collections::HashMap<(PublicKey, ResourceId), tokio::time::Instant>>,
 }
 
 impl Fetcher {
@@ -373,7 +373,7 @@ impl Fetcher {
             self.liars
                 .lock()
                 .expect("liars lock")
-                .insert((peer, resource.clone()), std::time::Instant::now());
+                .insert((peer, resource.clone()), tokio::time::Instant::now());
             None
         }
     }

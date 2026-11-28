@@ -14,12 +14,15 @@
 //!   `Log::stage` and `Log::install`); carries commands to the owner through a durable outbox and
 //!   runs the commands it receives for accounts it leads through Skein's command queue, once.
 //!
+//! - [`activity`]: the activity signal for "Continue on another device", sealed to each
+//!   receiving node, with the receiver's clock and replay checks.
 //! - [`handover`]: an account's state (record, credentials, cursors, queue) sealed to the nodes
 //!   that may lead it, offered by its holder and opened only by the next holder.
 //!
 //! A library: storage, the link, signals and the node's own knowledge arrive as contracts
 //! (`Storage`, `Link`, `Signal`, [`Host`]); time arrives as a [`rowboat_group::Now`].
 
+pub mod activity;
 mod attest;
 pub mod commands;
 pub mod drafts;
