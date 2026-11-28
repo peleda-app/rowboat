@@ -1,6 +1,6 @@
 # rowboat-node, phases 0 and 1
 
-The implementation spec of the node layer for [PLAN.md](PLAN.md) phases 0 (foundation) and 1 (node on one device): the first node that reads and sends mail on a desktop, with IMAP and SMTP accounts signed in by password or app password. The app side of the same step is `../app/docs/DESKTOP.md` (the app's phase 2). OAuth for Gmail and Outlook, the group, handover, servers, push and aliases come in later phases and are only kept possible here. The group, pairing, replication, commands, handover and the server (phases 2 and 3) are specified in [GROUP.md](GROUP.md).
+The implementation spec of the node layer for [PLAN.md](PLAN.md) phases 0 (foundation) and 1 (node on one device): the first node that reads and sends mail on a desktop, with IMAP and SMTP accounts signed in by password or app password. The app side of the same step is `../app/docs/DESKTOP.md` (the app's phase 2). OAuth for Gmail and Outlook, the group, handover, servers, push and aliases come in later phases and are only kept possible here; the node's alias calls (phase 5) are summarized in "Aliases" below and specified in [ALIASES.md](ALIASES.md). The group, pairing, replication, commands, handover and the server (phases 2 and 3) are specified in [GROUP.md](GROUP.md).
 
 Status: built on 2026-11-26, including (later the same day) Skein change 9 (the `probe` functions and the node's `ServerProber`), discovery from the domain's autoconfig file and DNS SRV records, typed causes in Skein's `MailError` and `SendError`, and re-parsing in the background on a parser version change. Not built: re-parsing on read (only the background rounds), the live suite (it needs the maintainer's accounts), and the moved `push` crate. The integration suite (`tests/integration`) was built later the same day. Where this document and the code disagree, the crates' `docs/README.md` win; the departures are listed in `docs/DECISIONS.md` (2026-11-26, node phases 0 and 1 built).
 
@@ -34,6 +34,8 @@ New crates of the node layer for phases 0 and 1. The planned crates in PLAN.md "
 | `crates/category` | `rowboat-category` | contract | `Categorizer`: a category for one rendered message |
 | `crates/category-bento` | `rowboat-category-bento` | implementation | bento's analyzer over rinse's document model |
 | `crates/compose` | `rowboat-compose` | library | a draft to RFC 5322 bytes and a send envelope; pure, deterministic |
+| `crates/aliases` | `rowboat-aliases` | contract | alias services (phase 5, [ALIASES.md](ALIASES.md)): connector and service traits, checks of every answer, recognition rules, conformance suite |
+| `crates/aliases-memory` | `rowboat-aliases-memory` | implementation | one alias service in memory, for tests and the test profile |
 | `crates/node` | `rowboat-node` | library (node builder) | the builder and profiles, the runtime around Skein's engine and `skein-view`, `NodeApi` in process, drafts, the pending overlay, the event stream |
 | `tests/load` | `rowboat-load` | test | node load tests (see "Tests") |
 
@@ -205,7 +207,7 @@ Lists are newest first with an opaque cursor (`(sort_date, id)` and, for scopes 
 | `list_threads(query)` | thread rows (count, unread, latest envelope) for a scope: a mailbox, a role across one or all accounts, flagged, a tag | |
 | `get_thread(account, thread)` | the thread's envelopes and reply tree | |
 | `list_messages(query)` | envelopes for a scope | |
-| `get_message(account, message)` | envelope, memberships, attachments list, references, tags | |
+| `get_message(account, message)` | envelope, memberships, attachments list, references, tags, the alias it came through (see "Aliases") | |
 | `message_raw(account, message)` | the original bytes from the blob store (checked against the hash), for the app to render through rinse; `Unavailable` when the blob is missing, after queuing a `refetch` pinned to the hash (on every node, through the owner when this node does not lead; only for a provider that refetches when this node leads; at most once per blob per five minutes); a damaged local copy is replaced by the refetched bytes | |
 | `set_read(targets, read)`, `set_flagged(targets, flagged)` | `set_flags` per mailbox the targets sit in | `mail-flags` |
 | `move_to(targets, mailbox)` | `move` per source mailbox; refuses a mailbox of another account | `mail-move` |
@@ -221,7 +223,7 @@ Lists are newest first with an opaque cursor (`(sort_date, id)` and, for scopes 
 
 Targets are `MessageRef { account, message }`, at most 1,000 per call, all of one account for moves; the node resolves each to its memberships (mailbox and item) and queues one command per mailbox. A target the database does not know is skipped and reported in the result (`skipped`), never an error for the whole call. Every result that queued commands returns their ids, so the app can match `CommandSettled` events.
 
-`NodeError` (serializable, kinds only, no provider text, address, subject or path): `InvalidInput`, `NotFound`, `AccountExists`, `AuthFailed`, `ServerUnreachable`, `TlsFailed`, `InsecureRefused`, `ServerRefused`, `Throttled { retry_after_secs }`, `NoSender`, `NoArchive`, `NoTrash`, `QuotaFull`, `Unavailable`, `AlreadyStarted`, `Storage`, `KeysLost`, `Busy`, `PairingCodeRejected`, `PairingExpired`, `PairingRefused`, `Forbidden`, `PeerUnreachable` (the group calls, GROUP.md), `Internal`. Mapping from Skein, by the typed cause (`MailError::cause()`, `SendError::cause()`), never by text: `Auth` is `AuthFailed`; `Tls` is `TlsFailed`; `Insecure` (plain text to a remote host, no STARTTLS) is `InsecureRefused`; `Network`, `Timeout`, `Unavailable` and `Temporary` are `ServerUnreachable`; `Quota` and `TooLarge` are `QuotaFull`; `Refused`, `Protocol`, `MailboxNotFound`, `RecipientsRefused` and `Uncertain` are `ServerRefused`; `Config` and `Invalid` are `InvalidInput`; `Throttled` keeps its wait.
+`NodeError` (serializable, kinds only, no provider text, address, subject or path): `InvalidInput`, `NotFound`, `AccountExists`, `AuthFailed`, `ServerUnreachable`, `TlsFailed`, `InsecureRefused`, `ServerRefused`, `Throttled { retry_after_secs }`, `NoSender`, `NoArchive`, `NoTrash`, `QuotaFull`, `Unavailable`, `AlreadyStarted`, `Storage`, `KeysLost`, `Busy`, `PairingCodeRejected`, `PairingExpired`, `PairingRefused`, `Forbidden`, `PeerUnreachable` (the group calls, GROUP.md), `MembershipLocked`, `Unsupported` and `AddressTaken` (the alias calls, ALIASES.md), `Internal`. Mapping from Skein, by the typed cause (`MailError::cause()`, `SendError::cause()`), never by text: `Auth` is `AuthFailed`; `Tls` is `TlsFailed`; `Insecure` (plain text to a remote host, no STARTTLS) is `InsecureRefused`; `Network`, `Timeout`, `Unavailable` and `Temporary` are `ServerUnreachable`; `Quota` and `TooLarge` are `QuotaFull`; `Refused`, `Protocol`, `MailboxNotFound`, `RecipientsRefused` and `Uncertain` are `ServerRefused`; `Config` and `Invalid` are `InvalidInput`; `Throttled` keeps its wait.
 
 ### Removing an account
 
@@ -296,6 +298,26 @@ Built 2026-11-27, specified in [PUSH.md](PUSH.md). The calls the app uses:
 | `activity_events()` | a bounded stream (64) of `ActivityEvent::Received { from, view, expires_at }` (`view` none for an end; `expires_at` by this node's clock, never later than the time-to-live from the sender's stamp) and `Lagged`, raised only after the receipt checks; anything else is dropped silently | |
 
 The app shows each `(account, message)` once, whether it arrives as `NewMail`, as a push through the platform or over the link, and keeps the keys it showed (`rowboat_push::notify_key`). The node takes push services from `NodeBuilder::push_senders`; a device usually has none and is reached over the link, by UnifiedPush, or through a server that holds APNs and FCM credentials.
+
+## Aliases
+
+Built 2026-11-28, specified in [ALIASES.md](ALIASES.md): the contract `rowboat-aliases` and `rowboat-aliases-memory` (see "Crates"), `NodeBuilder::alias_services`, and these calls. Each that reaches a service runs on the account's leader only (`Unavailable` elsewhere); the credential is sealed like the mail password and, with the alias list, moves with the account's lease.
+
+| Operation | Does | Class |
+| --- | --- | --- |
+| `alias_services()` | the services the node can reach (`AliasServiceInfo`: kind, name, capabilities, forwarding and reply domains) | |
+| `connect_alias_service(account, service, credential)` | checks the credential with the service, seals it at `credentials/{account}/alias-{kind}`, reads and keeps the aliases; `AuthFailed` stores nothing | `alias-connect` |
+| `disconnect_alias_service(account, service)` | forgets credential and aliases; `false` when not connected | `alias-connect` |
+| `alias_connections(account?)` | `AliasConnection` rows (plan, count, truncated, health) | |
+| `refresh_aliases(account, service)` | reads plan and aliases again | `alias-refresh` |
+| `list_aliases(account, service?)` | `AliasInfo` rows with the reply mode the service and plan allow | |
+| `create_alias(account, service, CreateAlias)` | random or custom; `Unsupported`, `QuotaFull`, `AddressTaken`, `InvalidInput` | `alias-create` |
+| `set_alias_enabled(account, service, alias, enabled)` | at the service | `alias-update` |
+| `delete_alias(account, service, alias)` | at the service | `alias-delete` |
+| `alias_reply_address(account, service, alias, recipient)` | the reverse address to write to | `mail-send` |
+| `send_from_alias(draft, service, alias)` | `send`, only to reverse addresses of the service the node can account for (ALIASES.md), from an enabled alias whose service and plan allow replies | `mail-send` |
+
+`MessageDetail::alias` is the alias a message came through (`AliasMatch { service, alias, address, verified }`): a `To` or `Cc` address that is one of the account's known aliases (preferring a service the parser adapter tagged `alias.via.<kind>` from a DKIM pass of its forwarding domain reported by the account's own receiver), `verified` only when the service's own signed recipient header names it, which the node cannot read yet (question 105). The person's `muted_aliases` apply to `NewMail` and push. New errors: `NodeError::Unsupported`, `NodeError::AddressTaken`.
 
 ## Baton in phase 1
 

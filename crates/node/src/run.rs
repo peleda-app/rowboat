@@ -126,6 +126,7 @@ impl Node {
                 core.storage.control.clone(),
                 core.tenant.clone(),
             )),
+            crate::aliases::forwarders(&core),
             core.profile.content_workers(),
         ));
         let observer = Arc::new(Observer {
@@ -732,6 +733,7 @@ async fn remove_now(core: &Core, account: &AccountId) -> Result<u64, rowboat_api
         .await
         .map_err(crate::errors::storage)?;
     crate::push::forget_account(core, id.as_str()).await;
+    crate::aliases::forget_account(core, account).await?;
     {
         let group = skein_core::coordination::group(&core.tenant);
         let key = skein_core::coordination::lease_key(&id);

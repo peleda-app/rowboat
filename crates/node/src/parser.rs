@@ -91,6 +91,7 @@ pub(crate) struct ContentParser {
     spam: Arc<dyn SpamFilter>,
     category: Arc<dyn Categorizer>,
     receivers: Arc<dyn Receivers>,
+    forwarders: Vec<rowboat_aliases::ServiceInfo>,
     permits: Semaphore,
     version: String,
 }
@@ -101,14 +102,23 @@ impl ContentParser {
         spam: Arc<dyn SpamFilter>,
         category: Arc<dyn Categorizer>,
         receivers: Arc<dyn Receivers>,
+        forwarders: Vec<rowboat_aliases::ServiceInfo>,
         workers: usize,
     ) -> Self {
-        let version = format!("{ADAPTER}+{}+{}", spam.version(), category.version());
+        let mut version = format!("{ADAPTER}+{}+{}", spam.version(), category.version());
+        if !forwarders.is_empty() {
+            let services: Vec<String> = forwarders
+                .iter()
+                .map(|s| format!("{}={}", s.kind, s.forwarding_domains.join(",")))
+                .collect();
+            version.push_str(&format!("+aliases:{}", services.join(";")));
+        }
         Self {
             content,
             spam,
             category,
             receivers,
+            forwarders,
             permits: Semaphore::new(workers.max(1)),
             version,
         }
@@ -231,6 +241,10 @@ impl MessageParser for ContentParser {
             account: &context.account,
         }) {
             tags.push(category.tag());
+        }
+        if !self.forwarders.is_empty() {
+            let auth = crate::aliases::receiver_auth(&rendered, &receivers);
+            tags.extend(crate::aliases::via_tags(&self.forwarders, &auth));
         }
         Ok(map(&rendered, tags))
     }

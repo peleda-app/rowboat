@@ -21,7 +21,22 @@ fn arrival(n: u8) -> Arrival {
         sender_domain: Some("example.org".into()),
         sender_address: Some(format!("sender{n}@example.org")),
         sender_name: Some(format!("Sender {n}")),
+        recipients: vec!["ada@example.com".into()],
+        alias: None,
     }
+}
+
+#[test]
+fn a_muted_alias_is_never_pushed() {
+    let rules = NotifyRules {
+        muted_aliases: vec!["shop@relay.example.net".into()],
+        ..NotifyRules::default()
+    };
+    let mut through = arrival(1);
+    through.alias = Some("shop@relay.example.net".into());
+    let other = arrival(2);
+    let got = run(&[through, other], &rules);
+    assert_eq!(got.iter().filter(|(_, n)| n.is_some()).count(), 1);
 }
 
 fn run(arrivals: &[Arrival], rules: &NotifyRules) -> Vec<([u8; 32], Option<Notification>)> {

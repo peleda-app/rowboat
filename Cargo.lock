@@ -4844,6 +4844,103 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowboat-aliases"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "proptest",
+ "rowboat-keystore",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rowboat-aliases-addy"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "proptest",
+ "reqwest",
+ "rowboat-aliases",
+ "rowboat-aliases-http",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rowboat-aliases-duck"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "proptest",
+ "rowboat-aliases",
+ "rowboat-aliases-http",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "rowboat-aliases-firefox"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "proptest",
+ "rowboat-aliases",
+ "rowboat-aliases-http",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "rowboat-aliases-http"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "futures",
+ "reqwest",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rowboat-aliases-memory"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "rowboat-aliases",
+ "rowboat-keystore",
+ "tokio",
+]
+
+[[package]]
+name = "rowboat-aliases-simplelogin"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "proptest",
+ "reqwest",
+ "rowboat-aliases",
+ "rowboat-aliases-http",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "rowboat-api"
 version = "0.0.0"
 dependencies = [
@@ -4852,6 +4949,7 @@ dependencies = [
  "data-encoding",
  "futures",
  "proptest",
+ "rowboat-aliases",
  "rowboat-discover",
  "rowboat-keystore",
  "rowboat-rules",
@@ -5126,6 +5224,8 @@ dependencies = [
  "proptest",
  "rinse-mail",
  "rinse-mail-direct",
+ "rowboat-aliases",
+ "rowboat-aliases-memory",
  "rowboat-api",
  "rowboat-category",
  "rowboat-category-bento",

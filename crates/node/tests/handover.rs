@@ -770,3 +770,85 @@ async fn a_server_holding_only_an_offer_still_takes_the_account() {
     shows(&server, &account, 3).await;
     shows(&desktop, &account, 3).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn alias_credentials_and_aliases_move_with_the_account() {
+    log();
+    let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
+    let fakes = FakeProviders::new();
+    let desktop_spec = spec(NodeClass::Desktop, &fakes, &endpoints);
+    let server_spec = spec(NodeClass::Server, &fakes, &endpoints);
+    let desktop = test_node_as(&desktop_spec).await.unwrap();
+    seed(&desktop, "ada", "INBOX", 1).await;
+    let account = add(&desktop, "ada").await;
+    shows(&desktop, &account, 1).await;
+    let memory = ServiceKind::new("memory").unwrap();
+    let api = desktop.node.api();
+    api.connect_alias_service(
+        &account,
+        &memory,
+        Secret::from_text(rowboat_node::testing::ALIAS_KEY),
+    )
+    .await
+    .unwrap();
+    let shop = api
+        .create_alias(
+            &account,
+            &memory,
+            CreateAlias {
+                mode: AliasMode::Custom {
+                    local_part: "shop".into(),
+                    domain: rowboat_aliases_memory::RELAY_DOMAIN.into(),
+                },
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut server = test_node_as(&server_spec).await.unwrap();
+    adopt(&desktop, &mut server, &server_spec).await;
+    leads(&server, &account).await;
+    until("the desktop to let go", || async {
+        !desktop.node.leads(&account)
+    })
+    .await;
+    let on_server = server.node.api();
+    assert_eq!(
+        on_server.list_aliases(&account, None).await.unwrap(),
+        vec![shop.clone()],
+        "the aliases moved with the account"
+    );
+    assert!(
+        server
+            .node
+            .opens_alias_credential_for_tests(&account, &memory)
+            .await,
+        "the sealed credential moved and opens on the new leader"
+    );
+    let random = CreateAlias {
+        mode: AliasMode::Random,
+        note: None,
+    };
+    assert_eq!(
+        api.create_alias(&account, &memory, random.clone()).await,
+        Err(NodeError::Unavailable),
+        "only the leader calls the service"
+    );
+
+    desktop.node.drop_alias_records_for_tests(&account).await;
+    assert!(!desktop.node.holds_alias_records_for_tests(&account).await);
+    api.withdraw_from_server(server.node.node_id(), std::slice::from_ref(&account))
+        .await
+        .unwrap();
+    assert!(desktop.node.leads(&account));
+    assert_eq!(
+        api.list_aliases(&account, None).await.unwrap(),
+        vec![shop],
+        "the aliases came back with the account"
+    );
+    api.create_alias(&account, &memory, random)
+        .await
+        .expect("the credential came back with the account");
+    assert_eq!(fakes.aliases().aliases().len(), 2);
+}

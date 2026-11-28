@@ -83,6 +83,12 @@ pub enum NodeError {
     /// reads and commands are refused until it reaches another node of the group or the server.
     #[error("membership not confirmed")]
     MembershipLocked,
+    /// The service cannot do this (an alias service without the capability or the plan).
+    #[error("unsupported")]
+    Unsupported,
+    /// The address asked for is taken at the service.
+    #[error("address taken")]
+    AddressTaken,
     /// Anything else.
     #[error("internal error")]
     Internal,

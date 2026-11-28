@@ -45,7 +45,7 @@ pub(crate) const SYNC_EVERY: Duration = Duration::from_secs(5 * 60);
 const RENEW_WINDOW_MS: i64 = 30 * DAY_MS;
 
 /// Every command class of a mail account, granted to the account's creator.
-pub(crate) const ACCOUNT_CLASSES: [CommandClass; 12] = [
+pub(crate) const ACCOUNT_CLASSES: [CommandClass; 17] = [
     CommandClass::AccountAdd,
     CommandClass::AccountPassword,
     CommandClass::AccountUpdate,
@@ -58,6 +58,11 @@ pub(crate) const ACCOUNT_CLASSES: [CommandClass; 12] = [
     CommandClass::Draft,
     CommandClass::Send,
     CommandClass::SendCancel,
+    CommandClass::AliasConnect,
+    CommandClass::AliasRefresh,
+    CommandClass::AliasCreate,
+    CommandClass::AliasUpdate,
+    CommandClass::AliasDelete,
 ];
 
 pub(crate) fn class_names() -> Vec<&'static str> {

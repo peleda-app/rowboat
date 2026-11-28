@@ -458,6 +458,9 @@ pub struct MessageDetail {
     pub memberships: Vec<Membership>,
     /// Its attachments.
     pub attachments: Vec<AttachmentInfo>,
+    /// The alias it came through, when the node recognizes one (docs/ALIASES.md).
+    #[serde(default)]
+    pub alias: Option<crate::aliases::AliasMatch>,
 }
 
 /// One message of one account.

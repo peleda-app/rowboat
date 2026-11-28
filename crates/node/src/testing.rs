@@ -18,20 +18,46 @@ use skein_send::{SendError, Sender};
 
 use crate::{BuildError, Node, Profile, Providers, TestTiming};
 
+/// The credential the fake alias service ([`FakeProviders::aliases`]) takes.
+pub const ALIAS_KEY: &str = "alias-test-key-1";
+
 /// One [`FakeMail`] per account (created on first use, with an `INBOX`, `Sent`, `Trash` and
-/// `Archive`) and one shared [`FakeSender`]. Sign-in succeeds only with the password set by
-/// [`FakeProviders::require_password`] (any password when none is set).
-#[derive(Clone, Default)]
+/// `Archive`), one shared [`FakeSender`] and one alias service in memory (kind `memory`, taking
+/// [`ALIAS_KEY`]) that every test node built from these fakes can connect accounts to. Sign-in
+/// succeeds only with the password set by [`FakeProviders::require_password`] (any password when
+/// none is set).
+#[derive(Clone)]
 pub struct FakeProviders {
     by_user: Arc<Mutex<BTreeMap<String, FakeMail>>>,
     password: Arc<Mutex<Option<String>>>,
     sender: FakeSender,
+    aliases: rowboat_aliases_memory::MemoryAliases,
+}
+
+impl Default for FakeProviders {
+    fn default() -> Self {
+        Self {
+            by_user: Arc::default(),
+            password: Arc::default(),
+            sender: FakeSender::default(),
+            aliases: rowboat_aliases_memory::MemoryAliases::new(ALIAS_KEY),
+        }
+    }
 }
 
 impl FakeProviders {
     /// No servers yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The alias service the test nodes reach, to inspect and script it.
+    pub fn aliases(&self) -> rowboat_aliases_memory::MemoryAliases {
+        self.aliases.clone()
+    }
+
+    fn alias_services(&self) -> Vec<Arc<dyn rowboat_aliases::AliasConnector>> {
+        vec![Arc::new(self.aliases.clone())]
     }
 
     /// Only `password` signs in from now on.
@@ -382,6 +408,7 @@ async fn reopen_as_built(
         .keystore(ks)
         .content(content)
         .providers(spec.fakes.providers())
+        .alias_services(spec.fakes.alias_services())
         .endpoints(spec.endpoints.clone())
         .push_senders(senders)
         .class(spec.class)
@@ -466,6 +493,7 @@ async fn reopen_timed(
         .keystore(keystore)
         .content(content)
         .providers(fakes.providers())
+        .alias_services(fakes.alias_services())
         .clock(clock)
         .without_flush();
     if let Some(e) = endpoints {
@@ -493,7 +521,112 @@ pub async fn test_node_on(
     })
 }
 
+/// A started test node with these alias services instead of the fakes' memory service.
+pub async fn test_node_with_aliases(
+    connectors: Vec<Arc<dyn rowboat_aliases::AliasConnector>>,
+) -> Result<TestNode, BuildError> {
+    let dir = Arc::new(tempfile::tempdir().map_err(|_| BuildError::DataDir)?);
+    let fakes = FakeProviders::new();
+    let keystore = MemoryKeystore::new();
+    let content: Arc<dyn Content> = Arc::new(rinse_mail_direct::DirectContent::new());
+    let ks: Arc<dyn Keystore> = Arc::new(keystore.clone());
+    let node = Node::builder()
+        .profile(Profile::Test(fast(0)))
+        .data_dir(dir.path().join("node"))
+        .keystore(ks)
+        .content(content)
+        .providers(fakes.providers())
+        .alias_services(connectors)
+        .without_flush()
+        .build()
+        .await?;
+    node.start().await;
+    Ok(TestNode {
+        node,
+        fakes,
+        keystore,
+        dir,
+    })
+}
+
 impl Node {
+    /// Whether this node still keeps an alias record or an alias credential of `account`.
+    pub async fn holds_alias_records_for_tests(&self, account: &rowboat_api::AccountId) -> bool {
+        let control = &self.core.local.control;
+        let tenant = &self.core.tenant;
+        let records = control
+            .list(
+                tenant,
+                &format!("{}/{account}", crate::aliases::RECORDS),
+                None,
+                10,
+            )
+            .await
+            .unwrap_or_default();
+        let credentials = control
+            .list(tenant, &format!("credentials/{account}"), None, 100)
+            .await
+            .unwrap_or_default();
+        !records.is_empty() || credentials.iter().any(|p| p.contains("/alias-"))
+    }
+
+    /// Whether this node holds a sealed alias credential of `account` for `service` that opens
+    /// under its keyring.
+    pub async fn opens_alias_credential_for_tests(
+        &self,
+        account: &rowboat_api::AccountId,
+        service: &rowboat_api::ServiceKind,
+    ) -> bool {
+        let path = format!("credentials/{account}/alias-{service}");
+        let Ok(Some((sealed, _))) = self.core.local.control.get(&self.core.tenant, &path).await
+        else {
+            return false;
+        };
+        let Ok(id) = skein_core::AccountId::new(account.as_str()) else {
+            return false;
+        };
+        skein_keyring::open_account(&*self.core.keyring, &self.core.tenant, &id, &path, &sealed)
+            .await
+            .is_ok()
+    }
+
+    /// Deletes this node's alias records and alias credentials of `account`, as if it never
+    /// had them.
+    pub async fn drop_alias_records_for_tests(&self, account: &rowboat_api::AccountId) {
+        let control = &self.core.local.control;
+        let tenant = &self.core.tenant;
+        let mut paths = control
+            .list(
+                tenant,
+                &format!("{}/{account}", crate::aliases::RECORDS),
+                None,
+                100,
+            )
+            .await
+            .unwrap_or_default();
+        paths.extend(
+            control
+                .list(tenant, &format!("credentials/{account}"), None, 100)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.contains("/alias-")),
+        );
+        for p in paths {
+            let _ = control.delete(tenant, &p, skein_storage::Expect::Any).await;
+        }
+    }
+
+    /// Whether the removal of `account` finished (its node record is gone).
+    pub async fn removed_for_tests(&self, account: &rowboat_api::AccountId) -> bool {
+        self.core
+            .local
+            .control
+            .get(&self.core.tenant, &format!("rowboat/accounts/{account}"))
+            .await
+            .is_ok_and(|r| r.is_none())
+    }
+
     /// Saves `draft` as a hostile peer would: sealed for its own account without
     /// `rowboat_api::check::draft`, at `revision`, and carried to the owner of `under` (its own
     /// account unless given). `false` when it could not be issued here.

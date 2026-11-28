@@ -81,6 +81,12 @@ pub fn receivers_for(imap_host: &str, address: &str) -> Vec<String> {
     out
 }
 
+/// Whether an `Authentication-Results` field with `authserv_id` was added by one of
+/// `receivers` (the domain itself or a host under it).
+pub fn is_receiver(authserv_id: &str, receivers: &[String]) -> bool {
+    from_receiver(authserv_id, receivers)
+}
+
 fn from_receiver(authserv_id: &str, receivers: &[String]) -> bool {
     receivers.iter().any(|r| {
         authserv_id == r

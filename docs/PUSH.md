@@ -48,7 +48,7 @@ The rules model ([`rowboat-rules`](../crates/rules/docs/README.md)) is what the 
 - senders (an address) and domains (with their subdomains);
 - categories (a class id of bento's taxonomy, or a prefix such as `promo`);
 - accounts and single mailboxes;
-- aliases (reserved; matched once alias recognition exists, phase 5);
+- aliases (an alias address; matched against the alias the node recognizes a message came through, ALIASES.md, since 2026-11-28);
 - quiet hours (windows on weekdays) in a fixed UTC offset the app writes again when daylight saving changes.
 
 The node checks the person's mutes first, then asks bento's policy (`bento_notify::decide_in_place`, target phone for push, desktop for local notifications) with the quiet hours and local time from the rules, the account's own notify switch and skipped mailboxes, the folder role, freshness (unread, server receive time within 24 hours and never in the future), spam tags, the category's kind, and trust `unknown` (nothing escalates until authentication facts are stored, question 44). A mute or a rule can only lower attention: a forged `From` gains nothing. Only alerts push; silent updates and digests stay on the devices that see the mail anyway. bento's token buckets (per account, per sender, burst mode) bound how many alerts one node decides; their state lives in memory per node and does not move at a handover.

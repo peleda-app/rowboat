@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 484f26c54649dc25817bc1f11ae49f797bd3e79805519feba5b6c83e1cc89719 # shrinks to recipients = ["bb@relay.example.net"], forwarded = true

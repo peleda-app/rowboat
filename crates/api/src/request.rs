@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::NodeError;
+use crate::aliases::{AliasId, CreateAlias, ServiceKind};
 use crate::check;
 use crate::ids::{AccountId, CommandId, DraftId, MailboxId};
 use crate::push::{NotifyRules, PushRegistrationRequest};
@@ -46,6 +47,16 @@ pub enum CommandClass {
     PushRegister,
     /// `set_takeover_delay`.
     TakeoverDelay,
+    /// `connect_alias_service`, `disconnect_alias_service`.
+    AliasConnect,
+    /// `refresh_aliases`.
+    AliasRefresh,
+    /// `create_alias`.
+    AliasCreate,
+    /// `set_alias_enabled`.
+    AliasUpdate,
+    /// `delete_alias`.
+    AliasDelete,
 }
 
 impl CommandClass {
@@ -67,6 +78,11 @@ impl CommandClass {
             Self::NotifyRules => "notify-rules",
             Self::PushRegister => "push-register",
             Self::TakeoverDelay => "group-takeover-delay",
+            Self::AliasConnect => "alias-connect",
+            Self::AliasRefresh => "alias-refresh",
+            Self::AliasCreate => "alias-create",
+            Self::AliasUpdate => "alias-update",
+            Self::AliasDelete => "alias-delete",
         }
     }
 }
@@ -171,6 +187,65 @@ pub enum Request {
         /// [`crate::MAX_TAKEOVER_DELAY_MS`].
         delay_ms: u64,
     },
+    /// Connect an alias service to an account (the credential follows separately).
+    ConnectAliasService {
+        /// The account.
+        account: AccountId,
+        /// The service.
+        service: ServiceKind,
+    },
+    /// Disconnect an alias service from an account.
+    DisconnectAliasService {
+        /// The account.
+        account: AccountId,
+        /// The service.
+        service: ServiceKind,
+    },
+    /// Read an account's aliases from a service again.
+    RefreshAliases {
+        /// The account.
+        account: AccountId,
+        /// The service.
+        service: ServiceKind,
+    },
+    /// Create an alias.
+    CreateAlias {
+        /// The account.
+        account: AccountId,
+        /// The service.
+        service: ServiceKind,
+        /// The request.
+        request: CreateAlias,
+    },
+    /// Turn an alias on or off.
+    SetAliasEnabled {
+        /// The account.
+        account: AccountId,
+        /// The service.
+        service: ServiceKind,
+        /// The alias.
+        alias: AliasId,
+        /// On or off.
+        enabled: bool,
+    },
+    /// Delete an alias.
+    DeleteAlias {
+        /// The account.
+        account: AccountId,
+        /// The service.
+        service: ServiceKind,
+        /// The alias.
+        alias: AliasId,
+    },
+    /// Send from an alias.
+    SendFromAlias {
+        /// The draft.
+        draft: Draft,
+        /// The service.
+        service: ServiceKind,
+        /// The alias.
+        alias: AliasId,
+    },
 }
 
 impl Request {
@@ -195,6 +270,14 @@ impl Request {
             Self::SetNotifyRules { .. } => CommandClass::NotifyRules,
             Self::RegisterPush { .. } | Self::UnregisterPush => CommandClass::PushRegister,
             Self::SetTakeoverDelay { .. } => CommandClass::TakeoverDelay,
+            Self::ConnectAliasService { .. } | Self::DisconnectAliasService { .. } => {
+                CommandClass::AliasConnect
+            }
+            Self::RefreshAliases { .. } => CommandClass::AliasRefresh,
+            Self::CreateAlias { .. } => CommandClass::AliasCreate,
+            Self::SetAliasEnabled { .. } => CommandClass::AliasUpdate,
+            Self::DeleteAlias { .. } => CommandClass::AliasDelete,
+            Self::SendFromAlias { .. } => CommandClass::Send,
         }
     }
 
@@ -215,6 +298,13 @@ impl Request {
             Self::SetNotifyRules { rules } => rules.check().map_err(|_| NodeError::InvalidInput),
             Self::RegisterPush { registration } => registration.check(),
             Self::UnregisterPush => Ok(()),
+            Self::ConnectAliasService { .. }
+            | Self::DisconnectAliasService { .. }
+            | Self::RefreshAliases { .. }
+            | Self::SetAliasEnabled { .. }
+            | Self::DeleteAlias { .. } => Ok(()),
+            Self::CreateAlias { request, .. } => check::alias_request(request),
+            Self::SendFromAlias { draft, .. } => check::sendable(draft),
             Self::SetTakeoverDelay { delay_ms } => {
                 if (crate::MIN_TAKEOVER_DELAY_MS..=crate::MAX_TAKEOVER_DELAY_MS).contains(delay_ms)
                 {

@@ -1,0 +1,29 @@
+[package]
+name = "rowboat-aliases"
+description = "Contract of email alias services: create, list, enable, disable and delete aliases, replies from them, and recognizing the alias a message came through"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "contract"
+
+[features]
+testing = []
+
+[dependencies]
+rowboat-keystore.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

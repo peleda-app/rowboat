@@ -231,6 +231,7 @@ pub struct NodeBuilder {
     signal: Option<Arc<dyn baton_signal::Signal>>,
     push: Option<Push>,
     push_senders: crate::push::PushSenders,
+    aliases: Vec<Arc<dyn rowboat_aliases::AliasConnector>>,
     view_dir: Option<PathBuf>,
     store: Option<Arc<dyn Objects>>,
     blob_cache: Option<crate::BlobCache>,
@@ -310,6 +311,8 @@ pub(crate) struct Core {
     pub blobs: Option<Arc<crate::blobs::Blobs>>,
     /// Refetches this node asked for lately.
     pub refetches: crate::blobs::Refetches,
+    /// The alias services and the lock their records are written under.
+    pub aliases: crate::aliases::Aliases,
 }
 
 impl Core {
@@ -404,6 +407,7 @@ impl Node {
             signal: None,
             push: None,
             push_senders: crate::push::PushSenders::default(),
+            aliases: Vec::new(),
             view_dir: None,
             store: None,
             blob_cache: None,
@@ -674,6 +678,17 @@ impl NodeBuilder {
     /// to online devices, which is always on. None by default.
     pub fn push_senders(mut self, senders: crate::push::PushSenders) -> Self {
         self.push_senders = senders;
+        self
+    }
+
+    /// The alias services the node can connect accounts to (docs/ALIASES.md); none by default.
+    /// A connector whose description fails `rowboat_aliases::check::info`, or a second one of the
+    /// same kind, is left out.
+    pub fn alias_services(
+        mut self,
+        connectors: Vec<Arc<dyn rowboat_aliases::AliasConnector>>,
+    ) -> Self {
+        self.aliases = connectors;
         self
     }
 
@@ -1082,6 +1097,7 @@ impl NodeBuilder {
             activity: crate::activity::Activities::default(),
             blobs,
             refetches: crate::blobs::Refetches::default(),
+            aliases: crate::aliases::Aliases::new(self.aliases),
         });
         crate::activity::load(&core).await;
         let _ = core

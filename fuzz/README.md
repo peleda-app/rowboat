@@ -19,6 +19,7 @@ The crate is its own workspace outside the root one, on the nightly pinned in `r
 | `wipe_payload` | a wipe command's sealed payload and the wipe group record's body (`rowboat_group::wipe::fuzz_decoders`), and the stored membership confirmation (`rowboat_group::confirm::fuzz_decoders`); each accepted one encodes back to the same bytes |
 | `wipe_notice` | a revocation notice extended with a wipe, as a peer sends it to a revoked device (`rowboat_group::notice::fuzz_receive` against a fixed group whose device was revoked and wiped): frames taken from the input, with the genuine wipe command flipped at a position the input picks; nothing applies unless it chains and verifies |
 | `push_answers` | answers of APNs and FCM (status and error body, FCM's token answer) as the senders classify them (`fuzz_answers`) |
+| `alias_answers` | answers of SimpleLogin, addy.io, Firefox Relay and DuckDuckGo as their connectors decode them (aliases, masks, pages, lists, plans, profiles, options, contacts, created addresses, dashboards, validation errors and error codes; `fuzz_answers`), and notes cleaned for the contract (`rowboat_aliases::check::clean_note`) |
 | `discover_dns` | DNS answers to an SRV question (`rowboat_discover_net::dns::parse_answer`); the id and question are taken from the input so the reader gets past the header; at most 32 records |
 
 Seeds are hand-written files in `corpus/<target>/`. Runs write to `work/<target>/` and crashes to `artifacts/<target>/`; both are ignored by git.
