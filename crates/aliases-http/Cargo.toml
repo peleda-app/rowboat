@@ -1,0 +1,25 @@
+[package]
+name = "rowboat-aliases-http"
+description = "The HTTP plumbing the alias providers share: a client without redirects, bounded answers, endpoint and Retry-After rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "library"
+
+[dependencies]
+reqwest.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

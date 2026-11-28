@@ -13,13 +13,14 @@ use crate::{
 /// Most recipients [`recognize`] looks at.
 pub const MAX_RECIPIENTS: usize = 100;
 
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
 fn one_line(text: &str, max: usize) -> bool {
     !text.trim().is_empty()
         && text.chars().count() <= max
-        && !text.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        })
+        && !text.chars().any(|c| c.is_control() || invisible(c))
 }
 
 /// A note: one line of 1 to [`MAX_NOTE_CHARS`] characters without control, bidi or invisible
@@ -30,6 +31,37 @@ pub fn note(text: &str) -> Result<(), AliasError> {
     } else {
         Err(AliasError::InvalidInput)
     }
+}
+
+/// A note as a service keeps it, made into one that passes [`note`]: runs of whitespace and
+/// control characters become one space, bidi and invisible characters go, the text is cut to
+/// [`MAX_NOTE_CHARS`] characters; `None` when nothing is left. Implementations use it for notes
+/// the person wrote on the service's website, which may span lines.
+pub fn clean_note(raw: &str) -> Option<String> {
+    let mut out: Vec<char> = Vec::new();
+    let mut gap = false;
+    for c in raw.chars() {
+        if c.is_whitespace() || c.is_control() {
+            gap = true;
+            continue;
+        }
+        if invisible(c) {
+            continue;
+        }
+        if out.len() >= MAX_NOTE_CHARS {
+            break;
+        }
+        if gap && !out.is_empty() {
+            if out.len() + 1 >= MAX_NOTE_CHARS {
+                break;
+            }
+            out.push(' ');
+        }
+        gap = false;
+        out.push(c);
+    }
+    let text: String = out.into_iter().collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// A credential: 1 to [`MAX_CREDENTIAL`] bytes of printable ASCII.

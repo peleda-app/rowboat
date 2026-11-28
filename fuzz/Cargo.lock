@@ -4090,6 +4090,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowboat-aliases-addy"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "rowboat-aliases",
+ "rowboat-aliases-http",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
+name = "rowboat-aliases-http"
+version = "0.0.0"
+dependencies = [
+ "reqwest",
+ "url",
+]
+
+[[package]]
+name = "rowboat-aliases-simplelogin"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "rowboat-aliases",
+ "rowboat-aliases-http",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "rowboat-api"
 version = "0.0.0"
 dependencies = [
@@ -4209,6 +4245,9 @@ dependencies = [
  "baton-state-memory",
  "libfuzzer-sys",
  "rowboat",
+ "rowboat-aliases",
+ "rowboat-aliases-addy",
+ "rowboat-aliases-simplelogin",
  "rowboat-api",
  "rowboat-discover",
  "rowboat-discover-autoconfig",

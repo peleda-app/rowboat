@@ -463,7 +463,34 @@ fn credentials_are_bounded_printable_ascii() {
     assert!(credential(&Secret::new(vec![b'a'; 4097])).is_err());
 }
 
+#[test]
+fn notes_from_a_website_become_one_line() {
+    assert_eq!(clean_note("a\nb\r\n c").as_deref(), Some("a b c"));
+    assert_eq!(clean_note("\u{202e}evil\u{200b}").as_deref(), Some("evil"));
+    assert_eq!(clean_note(" \n\t\u{0}").as_deref(), None);
+    assert_eq!(clean_note("").as_deref(), None);
+    let long = clean_note(&"x ".repeat(1000)).unwrap();
+    assert!(long.chars().count() <= MAX_NOTE_CHARS);
+    assert!(note(&long).is_ok());
+    assert_eq!(
+        clean_note(&"y".repeat(1000)).map(|n| n.chars().count()),
+        Some(MAX_NOTE_CHARS)
+    );
+}
+
 proptest! {
+    #[test]
+    fn cleaned_notes_always_pass(raw in any::<String>()) {
+        if let Some(n) = clean_note(&raw) {
+            prop_assert!(note(&n).is_ok());
+        }
+    }
+
+    #[test]
+    fn valid_notes_survive_cleaning(raw in "[a-z]{1,10}( [a-z]{1,10}){0,5}") {
+        prop_assert_eq!(clean_note(&raw), Some(raw.clone()));
+    }
+
     #[test]
     fn address_checks_never_panic_and_are_idempotent(s in ".{0,300}") {
         if let Ok(a) = AliasAddress::new(&s) {
