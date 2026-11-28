@@ -192,7 +192,7 @@ Blobs (bodies, attachments) are content-addressed by BLAKE3 already. A node that
 1. its local storage;
 2. peers with `read`, in Baton's order, over `baton-fetch` (the peer opens its sealed copy and serves the blob over the link, the receiver checks the hash and seals it under its own key);
 3. S3 through `skein-storage-tiered` (nodes with the `storage` secret key directly, others through a presigned URL from a node that has it);
-4. a `refetch` command to the leaseholder (through the outbox when this node does not lead), which asks the provider again (Skein's `Refetch`, carrying the journal's hash; bytes that do not hash to it are refused and nothing is stored), stores the blob and answers; then the node fetches it from the leaseholder as in step 2. Built 2026-11-28: `message_raw` queues it on a miss and answers `Unavailable`.
+4. a `refetch` command to the leaseholder (through the outbox when this node does not lead), which asks the provider again (Skein's `Refetch`, carrying the journal's hash; bytes that do not hash to it are refused and nothing is stored), stores the blob and answers; then the node fetches it from the leaseholder as in step 2. Built 2026-11-28: `message_raw` queues it on a miss on every node and answers `Unavailable`; a reader's refetch travels as a `Submit` under the `mail-sync` class, only pinned to a hash.
 
 A peer that served wrong bytes is skipped for that resource (Baton's liar list) and the event is counted.
 

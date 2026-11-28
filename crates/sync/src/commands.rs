@@ -40,7 +40,7 @@ const QUEUE_CONTEXT: &str = "rowboat-command-id-v1";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RemoteRequest {
-    /// Queue a Skein command (flags, move, delete, send).
+    /// Queue a Skein command (flags, move, delete, send, a refetch pinned to its hash).
     Submit {
         /// The command; its id must be [`derive_queue_id`] of the issuer, the resource and the
         /// idempotency key.
@@ -76,6 +76,7 @@ impl RemoteRequest {
                         to_trash: false, ..
                     } => C::DeleteForever,
                     CommandBody::Send { .. } => C::Send,
+                    CommandBody::Refetch { blob: Some(_), .. } => C::Sync,
                     _ => return None,
                 },
                 Self::Cancel { .. } => C::SendCancel,
@@ -240,6 +241,34 @@ mod tests {
             }),
         };
         assert_eq!(create.class(), None, "not a remote call");
+        let refetch = |blob| RemoteRequest::Submit {
+            command: Box::new(Command {
+                id: CommandId::generate(),
+                account: skein_core::AccountId::new("a").unwrap(),
+                created_at: skein_core::Timestamp(0),
+                trace: None,
+                body: CommandBody::Refetch {
+                    mailbox: "INBOX".into(),
+                    item: skein_core::ItemRef {
+                        id: "1:1".into(),
+                        uid: Some(1),
+                    },
+                    blob,
+                },
+            }),
+        };
+        let pinned = refetch(Some(skein_core::BlobHash::of(b"m")));
+        assert_eq!(
+            pinned.class(),
+            Some("mail-sync"),
+            "a refetch asks the owner to sync one message"
+        );
+        assert_eq!(decode_request(&pinned.encode()).unwrap(), pinned);
+        assert_eq!(
+            refetch(None).class(),
+            None,
+            "a refetch not pinned to a hash never travels"
+        );
     }
 
     #[test]

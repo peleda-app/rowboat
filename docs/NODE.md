@@ -206,7 +206,7 @@ Lists are newest first with an opaque cursor (`(sort_date, id)` and, for scopes 
 | `get_thread(account, thread)` | the thread's envelopes and reply tree | |
 | `list_messages(query)` | envelopes for a scope | |
 | `get_message(account, message)` | envelope, memberships, attachments list, references, tags | |
-| `message_raw(account, message)` | the original bytes from the blob store (checked against the hash), for the app to render through rinse; `Unavailable` when the blob is missing, after queuing a `refetch` pinned to the hash when the node has a blob cache (at most once per blob per five minutes) | |
+| `message_raw(account, message)` | the original bytes from the blob store (checked against the hash), for the app to render through rinse; `Unavailable` when the blob is missing, after queuing a `refetch` pinned to the hash (on every node, through the owner when this node does not lead; only for a provider that refetches when this node leads; at most once per blob per five minutes); a damaged local copy is replaced by the refetched bytes | |
 | `set_read(targets, read)`, `set_flagged(targets, flagged)` | `set_flags` per mailbox the targets sit in | `mail-flags` |
 | `move_to(targets, mailbox)` | `move` per source mailbox; refuses a mailbox of another account | `mail-move` |
 | `archive(targets)` | a move to the account's archive mailbox (the `archive` role, else the one set with `update_account`; `NoArchive` otherwise); on Gmail, a move out of the inbox to All Mail | `mail-move` |

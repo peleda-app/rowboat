@@ -308,6 +308,8 @@ pub(crate) struct Core {
     pub activity: crate::activity::Activities,
     /// The blob cache and backup tier, when either is configured.
     pub blobs: Option<Arc<crate::blobs::Blobs>>,
+    /// Refetches this node asked for lately.
+    pub refetches: crate::blobs::Refetches,
 }
 
 impl Core {
@@ -1079,6 +1081,7 @@ impl NodeBuilder {
             withdrawals: Mutex::default(),
             activity: crate::activity::Activities::default(),
             blobs,
+            refetches: crate::blobs::Refetches::default(),
         });
         crate::activity::load(&core).await;
         let _ = core

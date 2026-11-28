@@ -557,9 +557,6 @@ impl Api {
     /// it locally or through the peers.
     async fn refetch_missing(&self, account: &AccountId, hash: &BlobHash) {
         let core = self.core();
-        let Some(blobs) = core.blobs.clone() else {
-            return;
-        };
         let hex = hash.to_hex();
         let Ok(sources) = db(&core.store, move |s| s.refetch_sources(&hex)).await else {
             return;
@@ -567,7 +564,22 @@ impl Api {
         let Some(source) = sources.into_iter().find(|s| s.account == account.as_str()) else {
             return;
         };
-        if !blobs.should_refetch(hash, core.clock.now_ms()) {
+        if core.leads(account.as_str()) {
+            let capable = match skein_id(account) {
+                Ok(id) => {
+                    skein_engine::mail_capabilities(&*core.storage.control, &core.tenant, &id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| c.refetch)
+                }
+                Err(_) => false,
+            };
+            if !capable {
+                return;
+            }
+        }
+        if !core.refetches.should_refetch(hash, core.clock.now_ms()) {
             return;
         }
         let body = CommandBody::Refetch {
@@ -1205,6 +1217,7 @@ impl NodeApi for Api {
         {
             Ok(Some(bytes)) if hash.matches(&bytes) => Ok(bytes),
             Ok(_) | Err(StorageError::Corrupt(_)) => {
+                crate::blobs::drop_damaged(self.core(), &hash).await;
                 self.refetch_missing(account, &hash).await;
                 Err(NodeError::Unavailable)
             }

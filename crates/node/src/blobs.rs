@@ -145,9 +145,29 @@ pub(crate) struct Blobs {
     pub limits: Option<BlobCache>,
     /// The backup tier, sealed with the node's objects key.
     pub backup: Option<Storage>,
+    backup_objects: Option<Arc<dyn Objects>>,
     tracker: Arc<Tracker>,
     pass: tokio::sync::Mutex<()>,
-    refetching: Mutex<HashMap<String, i64>>,
+}
+
+/// Refetches issued lately, so a blob is asked for once per five minutes at most.
+#[derive(Default)]
+pub(crate) struct Refetches {
+    issued: Mutex<HashMap<String, i64>>,
+}
+
+impl Refetches {
+    /// Whether a refetch of `hash` should be issued now: once per five minutes at most, and at
+    /// most 10,000 blobs in those five minutes.
+    pub fn should_refetch(&self, hash: &BlobHash, now: i64) -> bool {
+        let mut map = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, at| now - *at < REFETCH_AGAIN_MS);
+        if map.contains_key(&hash.to_hex()) || map.len() >= MAX_REFETCHING {
+            return false;
+        }
+        map.insert(hash.to_hex(), now);
+        true
+    }
 }
 
 impl Blobs {
@@ -158,13 +178,13 @@ impl Blobs {
     ) -> Self {
         Self {
             limits,
-            backup: backup.map(Storage::over),
+            backup: backup.clone().map(Storage::over),
+            backup_objects: backup,
             tracker: Arc::new(Tracker {
                 clock,
                 index: Mutex::default(),
             }),
             pass: tokio::sync::Mutex::new(()),
-            refetching: Mutex::default(),
         }
     }
 
@@ -182,18 +202,51 @@ impl Blobs {
             .map_or(BlobCache::default().every, |l| l.every)
             .max(Duration::from_secs(1))
     }
+}
 
-    /// Whether a refetch of `hash` should be issued now: once per five minutes at most, and at
-    /// most 10,000 blobs in those five minutes.
-    pub fn should_refetch(&self, hash: &BlobHash, now: i64) -> bool {
-        let mut map = self.refetching.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, at| now - *at < REFETCH_AGAIN_MS);
-        if map.contains_key(&hash.to_hex()) || map.len() >= MAX_REFETCHING {
-            return false;
+/// Deletes the local copy of `hash` when it does not open or does not match, so a refetch or a
+/// tier can store it again.
+pub(crate) async fn drop_damaged(core: &Core, hash: &BlobHash) {
+    let Some(key) = blob_key(&core.tenant, &hash.to_hex()) else {
+        return;
+    };
+    let damaged = match core.objects.get(&key).await {
+        Ok(Some((bytes, _))) => !hash.matches(&bytes),
+        Ok(None) => false,
+        Err(StorageError::Corrupt(_)) => true,
+        Err(_) => false,
+    };
+    if damaged {
+        tracing::warn!(blob = %hash, "a damaged local blob was deleted");
+        if let Err(e) = core.objects.delete(&key, Expect::Any).await {
+            tracing::warn!(blob = %hash, error = %e, "a damaged local blob could not be deleted");
         }
-        map.insert(hash.to_hex(), now);
-        true
     }
+}
+
+/// Stores `bytes` in `objects` as a blob, replacing whatever is under its hash when that does
+/// not open or does not match.
+async fn put_repairing(
+    objects: &dyn Objects,
+    tenant: &TenantId,
+    bytes: Bytes,
+) -> Result<(), StorageError> {
+    let hash = BlobHash::of(&bytes);
+    let key =
+        blob_key(tenant, &hash.to_hex()).ok_or_else(|| StorageError::Backend("blob key".into()))?;
+    match objects.put(&key, bytes.clone(), Expect::Absent).await {
+        Ok(_) => return Ok(()),
+        Err(StorageError::Conflict) => {}
+        Err(e) => return Err(e),
+    }
+    let expect = match objects.get(&key).await {
+        Ok(Some((held, _))) if hash.matches(&held) => return Ok(()),
+        Ok(Some((_, version))) => Expect::Version(version),
+        Ok(None) => Expect::Absent,
+        Err(StorageError::Corrupt(_)) => Expect::Any,
+        Err(e) => return Err(e),
+    };
+    objects.put(&key, bytes, expect).await.map(|_| ())
 }
 
 fn blob_key(tenant: &TenantId, hex: &str) -> Option<ObjectKey> {
@@ -241,7 +294,11 @@ async fn load(core: &Core, blobs: &Blobs) -> Result<(), StorageError> {
         .index
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    for (hex, entry) in stored {
+    for (hex, mut entry) in stored {
+        if blobs.backup.is_none() && entry.backed {
+            entry.backed = false;
+            index.dirty.insert(hex.clone());
+        }
         match index.entries.get_mut(&hex) {
             Some(seen) => {
                 seen.used_ms = seen.used_ms.max(entry.used_ms);
@@ -377,6 +434,21 @@ impl Refetchable<'_> {
     }
 }
 
+/// Whether the backup tier holds `hash` intact right now.
+async fn backed_up(core: &Core, blobs: &Blobs, hash: &BlobHash) -> bool {
+    let Some(backup) = &blobs.backup else {
+        return false;
+    };
+    match backup.blobs.get(&core.tenant, hash).await {
+        Ok(Some(bytes)) => hash.matches(&bytes),
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(blob = %hash, error = %e, "the backup tier's copy could not be checked");
+            false
+        }
+    }
+}
+
 /// One maintenance pass: index what is stored, back it up, evict what is past the limits and
 /// comes back.
 pub(crate) async fn maintain(core: &Core, blobs: &Blobs) -> Result<BlobCacheReport, StorageError> {
@@ -403,8 +475,14 @@ pub(crate) async fn maintain(core: &Core, blobs: &Blobs) -> Result<BlobCacheRepo
                 .entries
                 .contains_key(hex);
             if !known {
-                let Some((bytes, _)) = core.objects.get(key).await? else {
-                    continue;
+                let bytes = match core.objects.get(key).await {
+                    Ok(Some((bytes, _))) => bytes,
+                    Ok(None) => continue,
+                    Err(StorageError::Corrupt(e)) => {
+                        tracing::warn!(blob = hex, error = %e, "a stored blob does not open");
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 };
                 let mut index = blobs
                     .tracker
@@ -445,7 +523,7 @@ pub(crate) async fn maintain(core: &Core, blobs: &Blobs) -> Result<BlobCacheRepo
     };
     let mut report = BlobCacheReport::default();
 
-    if let Some(backup) = &blobs.backup {
+    if let Some(backup) = &blobs.backup_objects {
         let unbacked: Vec<String> = {
             let index = blobs
                 .tracker
@@ -463,8 +541,14 @@ pub(crate) async fn maintain(core: &Core, blobs: &Blobs) -> Result<BlobCacheRepo
             let Some(key) = blob_key(&core.tenant, &hex) else {
                 continue;
             };
-            let Some((bytes, _)) = core.objects.get(&key).await? else {
-                continue;
+            let bytes = match core.objects.get(&key).await {
+                Ok(Some((bytes, _))) => bytes,
+                Ok(None) => continue,
+                Err(StorageError::Corrupt(e)) => {
+                    tracing::warn!(blob = hex, error = %e, "a stored blob does not open");
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             let Ok(hash) = BlobHash::parse(&hex) else {
                 continue;
@@ -472,7 +556,10 @@ pub(crate) async fn maintain(core: &Core, blobs: &Blobs) -> Result<BlobCacheRepo
             if !hash.matches(&bytes) {
                 continue;
             }
-            backup.blobs.put(&core.tenant, bytes).await?;
+            if let Err(e) = put_repairing(&**backup, &core.tenant, bytes).await {
+                tracing::warn!(blob = hex, error = %e, "copying a blob to the backup tier failed");
+                continue;
+            }
             let mut index = blobs
                 .tracker
                 .index
@@ -515,8 +602,23 @@ pub(crate) async fn maintain(core: &Core, blobs: &Blobs) -> Result<BlobCacheRepo
                 .replication
                 .get()
                 .is_some_and(|r| accounts.iter().any(|a| r.outbox_holds(a, &hash)));
-            let returns = entry.backed || refetchable.check(&hex).await;
-            if pinned.contains(&hex) || in_outbox || !returns {
+            if pinned.contains(&hex) || in_outbox {
+                report.kept += 1;
+                continue;
+            }
+            let backed = entry.backed && backed_up(core, blobs, &hash).await;
+            if entry.backed && !backed {
+                let mut index = blobs
+                    .tracker
+                    .index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = index.entries.get_mut(&hex) {
+                    e.backed = false;
+                    index.dirty.insert(hex.clone());
+                }
+            }
+            if !backed && !refetchable.check(&hex).await {
                 report.kept += 1;
                 continue;
             }
@@ -560,8 +662,7 @@ mod tests {
 
     #[test]
     fn refetches_are_spaced_and_bounded() {
-        let clock = ManualClock::at(1_000);
-        let blobs = Blobs::new(Some(BlobCache::default()), None, Arc::new(clock));
+        let blobs = Refetches::default();
         let a = BlobHash::of(b"a");
         assert!(blobs.should_refetch(&a, 0));
         assert!(!blobs.should_refetch(&a, REFETCH_AGAIN_MS - 1));
