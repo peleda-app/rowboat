@@ -303,7 +303,11 @@ async fn the_alias_is_recognized_and_verified_only_by_the_services_signature_at_
     }
     let shop = AliasAddress::new("shop@relay.example.net").unwrap();
     let m = got[0].as_ref().expect("recognized");
-    assert_eq!((&m.address, m.verified), (&shop, true));
+    assert_eq!(
+        (&m.address, m.verified),
+        (&shop, false),
+        "a forward signed by the service verifies no alias without its signed recipient header"
+    );
     for (i, what) in [
         (1, "an authserv-id outside the receivers"),
         (2, "a forged field below the receiver's"),
@@ -435,6 +439,192 @@ async fn replies_from_an_alias_can_only_leave_through_the_service() {
         "an alias forwarding to another mailbox never sends from this account"
     );
     assert_eq!(t.fakes.sender().deliveries().len(), 1);
+
+    let unseen = EmailAddress::new("shop_at_example.org_9@reply.relay.example.net").unwrap();
+    assert_eq!(
+        api.alias_reply_address(&account, &memory(), &shop.id, &unseen)
+            .await,
+        Err(NodeError::InvalidInput),
+        "a reverse address no forward named"
+    );
+    assert_eq!(
+        api.send_from_alias(draft(&unseen), &memory(), &shop.id)
+            .await,
+        Err(NodeError::InvalidInput)
+    );
+    t.fakes
+        .server("ada")
+        .add(
+            "INBOX",
+            &forwarded(
+                7,
+                "shop@relay.example.net",
+                &["mx.example.com; dkim=pass header.d=relay.example.net"],
+            ),
+            Flags::default(),
+        )
+        .await;
+    message_with_subject(&*api, &account, "Forward 7").await;
+    let named = EmailAddress::new("shop_at_example.org_7@reply.relay.example.net").unwrap();
+    assert_eq!(
+        api.alias_reply_address(&account, &memory(), &shop.id, &named)
+            .await
+            .unwrap(),
+        named,
+        "the reverse address a forward through this alias named"
+    );
+    api.send_from_alias(draft(&named), &memory(), &shop.id)
+        .await
+        .unwrap();
+    until("the second reply to leave", || async {
+        t.fakes.sender().deliveries().len() == 2
+    })
+    .await;
+    let elsewhere = AliasId::new("elsewhere").unwrap();
+    assert_eq!(
+        api.alias_reply_address(&account, &memory(), &elsewhere, &named)
+            .await,
+        Err(NodeError::InvalidInput),
+        "a forward through another alias accounts for nothing here"
+    );
+}
+
+fn draft_to(account: &AccountId, to: &[&EmailAddress]) -> Draft {
+    Draft {
+        id: None,
+        account: account.clone(),
+        to: to
+            .iter()
+            .map(|a| Recipient {
+                name: None,
+                address: (*a).clone(),
+            })
+            .collect(),
+        cc: vec![],
+        bcc: vec![],
+        subject: "About my order".into(),
+        text: "Thanks".into(),
+        reply: None,
+        attachments: vec![],
+        cursor: None,
+        revision: 0,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_to_another_persons_alias_at_the_service_domain_never_leaves_with_the_real_address()
+{
+    let mut info = default_info();
+    info.reply_domains = info.forwarding_domains.clone();
+    let shared = MemoryAliases::with_info(info, ALIAS_KEY);
+    let t = rowboat_node::testing::test_node_with_aliases(vec![Arc::new(shared.clone())])
+        .await
+        .unwrap();
+    let api = t.node.api();
+    let account = connected(&t).await;
+    let shop = api
+        .create_alias(&account, &memory(), custom("shop"))
+        .await
+        .unwrap();
+    let bob = EmailAddress::new("bob@relay.example.net").unwrap();
+    assert_eq!(
+        api.send_from_alias(draft_to(&account, &[&bob]), &memory(), &shop.id)
+            .await,
+        Err(NodeError::InvalidInput),
+        "another person's alias at the service's domain is a direct recipient"
+    );
+    let forged = EmailAddress::new("bob_at_example.org_1@relay.example.net").unwrap();
+    assert_eq!(
+        api.send_from_alias(draft_to(&account, &[&forged]), &memory(), &shop.id)
+            .await,
+        Err(NodeError::InvalidInput),
+        "a reverse-looking address the node never saw from the service"
+    );
+    let own = EmailAddress::new(shop.address.as_str()).unwrap();
+    assert_eq!(
+        api.alias_reply_address(&account, &memory(), &shop.id, &own)
+            .await,
+        Err(NodeError::InvalidInput)
+    );
+    assert_eq!(
+        api.send_from_alias(draft_to(&account, &[&own]), &memory(), &shop.id)
+            .await,
+        Err(NodeError::InvalidInput)
+    );
+    let through = api
+        .alias_reply_address(&account, &memory(), &shop.id, &bob)
+        .await
+        .unwrap();
+    assert_ne!(
+        through, bob,
+        "the service's reverse address, never the alias itself"
+    );
+    assert_eq!(
+        api.alias_reply_address(&account, &memory(), &shop.id, &through)
+            .await
+            .unwrap(),
+        through
+    );
+    assert!(t.fakes.sender().deliveries().is_empty());
+    api.send_from_alias(draft_to(&account, &[&through]), &memory(), &shop.id)
+        .await
+        .unwrap();
+    until("the reply to leave", || async {
+        !t.fakes.sender().deliveries().is_empty()
+    })
+    .await;
+    assert_eq!(
+        t.fakes.sender().deliveries()[0].recipients,
+        vec![through.as_str().to_owned()]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_never_overwrites_a_concurrent_toggle_with_a_stale_list() {
+    let t = test_node(0).await.unwrap();
+    let api = t.node.api();
+    let account = connected(&t).await;
+    let shop = api
+        .create_alias(&account, &memory(), custom("shop"))
+        .await
+        .unwrap();
+    let hold = t.fakes.aliases().hold_lists();
+    let refresh = tokio::spawn({
+        let api = t.node.api();
+        let account = account.clone();
+        async move { api.refresh_aliases(&account, &memory()).await }
+    });
+    hold.entered().await;
+    let toggle = tokio::spawn({
+        let api = t.node.api();
+        let account = account.clone();
+        let id = shop.id.clone();
+        async move { api.set_alias_enabled(&account, &memory(), &id, false).await }
+    });
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    hold.release();
+    refresh.await.unwrap().unwrap();
+    toggle.await.unwrap().unwrap();
+    let kept = api.list_aliases(&account, None).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(
+        !kept[0].enabled,
+        "a stale listing turned a disabled alias back on"
+    );
+    assert_eq!(
+        api.send_from_alias(
+            draft_to(
+                &account,
+                &[&EmailAddress::new("r1.x@reply.relay.example.net").unwrap()]
+            ),
+            &memory(),
+            &shop.id
+        )
+        .await,
+        Err(NodeError::InvalidInput)
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -62,6 +62,10 @@ async fn create_one(f: &Fixture, service: &dyn AliasService, n: u32) -> crate::A
     };
     let got = service.create(&request).await.expect("creates");
     check::created(&request, &got).expect("the created alias passes the checks");
+    assert!(
+        !check::is_reverse(&*f.connector, &got.address),
+        "an alias has the form of a reverse address"
+    );
     got
 }
 
@@ -175,6 +179,7 @@ pub async fn custom_addresses(f: &Fixture) {
     };
     let got = s.create(&request).await.expect("creates a custom alias");
     check::created(&request, &got).expect("exactly the address asked for");
+    assert!(!check::is_reverse(&*f.connector, &got.address));
     assert_eq!(s.create(&request).await.err(), Some(AliasError::Taken));
 }
 
@@ -248,6 +253,21 @@ pub async fn reverse_addresses(f: &Fixture) {
         .await
         .expect("a reverse address");
     check::reverse(info, &who, &first).expect("the reverse address passes the checks");
+    assert!(
+        check::is_reverse(&*f.connector, &first),
+        "a reverse address does not have the connector's reverse form"
+    );
+    for plain in info
+        .reply_domains
+        .iter()
+        .chain(info.forwarding_domains.iter())
+        .filter_map(|d| crate::AliasAddress::from_parts("bob", d).ok())
+    {
+        assert!(
+            !check::is_reverse(&*f.connector, &plain),
+            "an ordinary address at the service's domain counts as a reverse address"
+        );
+    }
     let second = s.reverse_address(&a.id, &who).await.expect("again");
     assert_eq!(first, second, "reverse addresses must be stable");
     let unknown = AliasId::new("no-such-alias-0").expect("a valid id");

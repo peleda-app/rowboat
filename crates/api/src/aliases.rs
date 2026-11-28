@@ -84,10 +84,11 @@ pub struct AliasMatch {
     pub alias: AliasId,
     /// Its address.
     pub address: AliasAddress,
-    /// The service is shown to have forwarded it (its DKIM signature, passed by the account's
-    /// own receiving server). Without it the match rests on a recipient address the sender
-    /// wrote: the app shows it as unconfirmed and the node never replies from the alias on its
-    /// strength alone.
+    /// The service named this alias in its own recipient header under its DKIM signature,
+    /// passed by the account's own receiving server. A signed forward alone does not verify,
+    /// since it can be replayed with another alias in `To`. Without it the match rests on a
+    /// recipient address the sender wrote: the app shows it as unconfirmed and the node never
+    /// replies from the alias on its strength alone.
     pub verified: bool,
 }
 

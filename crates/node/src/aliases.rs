@@ -48,11 +48,22 @@ const FORMAT: u8 = 1;
 /// Most bytes of one alias record: a longer list is cut when stored and marked truncated, so a
 /// stored record always reads back and fits an account's handover state.
 pub(crate) const MAX_RECORD: usize = 4 * 1024 * 1024;
+/// Most reverse addresses one connection remembers; the oldest go first.
+pub(crate) const MAX_REVERSES: usize = 1024;
+/// Forwarded messages read per page, and most pages, when looking for the forward that named a
+/// reverse address.
+const SCAN_PAGE: usize = 500;
+const MAX_SCAN_PAGES: usize = 10;
 
-/// The alias services the node was built with, and the lock alias records are written under.
+type OpKey = (AccountId, ServiceKind);
+
+/// The alias services the node was built with, the lock alias records are written under, and one
+/// lock per account and service held across each whole call that reads the service and stores
+/// what it said, so a stale listing never overwrites a newer change.
 pub(crate) struct Aliases {
     connectors: BTreeMap<ServiceKind, Arc<dyn AliasConnector>>,
     lock: tokio::sync::Mutex<()>,
+    ops: std::sync::Mutex<BTreeMap<OpKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Aliases {
@@ -69,7 +80,23 @@ impl Aliases {
         Self {
             connectors,
             lock: tokio::sync::Mutex::new(()),
+            ops: std::sync::Mutex::new(BTreeMap::new()),
         }
+    }
+
+    async fn op(
+        &self,
+        account: &AccountId,
+        kind: &ServiceKind,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut ops = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+            ops.retain(|_, l| Arc::strong_count(l) > 1);
+            ops.entry((account.clone(), kind.clone()))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
     }
 
     /// Every service's description, by kind.
@@ -93,6 +120,16 @@ pub(crate) struct Connection {
     aliases: Vec<Alias>,
     truncated: bool,
     health: AliasHealth,
+    #[serde(default)]
+    reverses: Vec<Reverse>,
+}
+
+/// A reverse address the node can account for: one the service handed out for the alias, or one
+/// a forward through the alias named, tagged as forwarded by the service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Reverse {
+    alias: AliasId,
+    address: AliasAddress,
 }
 
 impl Connection {
@@ -104,6 +141,7 @@ impl Connection {
         let ok = c.v == FORMAT
             && &c.service == kind
             && c.aliases.len() <= MAX_KEPT_ALIASES
+            && c.reverses.len() <= MAX_REVERSES
             && c.aliases.iter().all(|a| check::alias(a).is_ok());
         ok.then_some(c)
     }
@@ -153,6 +191,84 @@ impl Connection {
         }
         self.aliases.sort_by(|a, b| a.address.cmp(&b.address));
     }
+
+    fn remembers(&self, alias: &AliasId, address: &AliasAddress) -> bool {
+        self.reverses
+            .iter()
+            .any(|r| &r.alias == alias && &r.address == address)
+    }
+
+    fn remember(&mut self, alias: &AliasId, address: &AliasAddress) {
+        if self.remembers(alias, address) {
+            return;
+        }
+        if self.reverses.len() >= MAX_REVERSES {
+            self.reverses.remove(0);
+        }
+        self.reverses.push(Reverse {
+            alias: alias.clone(),
+            address: address.clone(),
+        });
+    }
+
+    fn forget_reverses_of_gone_aliases(&mut self) {
+        let ids: std::collections::BTreeSet<&AliasId> =
+            self.aliases.iter().map(|a| &a.id).collect();
+        self.reverses.retain(|r| ids.contains(&r.alias));
+    }
+}
+
+fn is_known_alias(connections: &[Connection], address: &AliasAddress) -> bool {
+    connections
+        .iter()
+        .any(|c| c.aliases.iter().any(|a| &a.address == address))
+}
+
+/// Whether a message of `account` tagged as forwarded by `kind`, addressed to `alias` in `To` or
+/// `Cc`, came `From` `address`. Reads at most [`MAX_SCAN_PAGES`] pages of such messages, newest
+/// first.
+async fn forward_named(
+    core: &Core,
+    account: &AccountId,
+    kind: &ServiceKind,
+    alias: &AliasAddress,
+    address: &AliasAddress,
+) -> Result<bool, NodeError> {
+    let filter = skein_view::Filter {
+        tag: Some(format!("{VIA}{kind}")),
+        ..Default::default()
+    };
+    let same = |a: &Option<String>, want: &AliasAddress| {
+        a.as_deref()
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case(want.as_str()))
+    };
+    let mut before: Option<(i64, String)> = None;
+    for _ in 0..MAX_SCAN_PAGES {
+        let name = account.to_string();
+        let f = filter.clone();
+        let b = before.clone();
+        let page = crate::api::db(&core.store, move |s| {
+            s.messages_where(&name, &f, b, SCAN_PAGE)
+        })
+        .await?;
+        let found = page.iter().any(|e| {
+            e.from.iter().any(|x| same(&x.address, address))
+                && e.to
+                    .iter()
+                    .chain(e.cc.iter())
+                    .any(|x| same(&x.address, alias))
+        });
+        if found {
+            return Ok(true);
+        }
+        match page.last() {
+            Some(last) if page.len() >= SCAN_PAGE => {
+                before = Some((last.sort_date, last.id.clone()));
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
 }
 
 fn record_path(account: &AccountId, kind: &ServiceKind) -> String {
@@ -222,6 +338,8 @@ fn encode_bounded(c: &Connection) -> Result<Vec<u8>, NodeError> {
         cut.aliases.truncate(keep.min(cut.aliases.len() - 1));
         bytes = serde_json::to_vec(&cut).map_err(|_| NodeError::Internal)?;
     }
+    cut.forget_reverses_of_gone_aliases();
+    bytes = serde_json::to_vec(&cut).map_err(|_| NodeError::Internal)?;
     Ok(bytes)
 }
 
@@ -494,6 +612,7 @@ impl Api {
         check::credential(&secret).map_err(|_| NodeError::InvalidInput)?;
         let core = &*self.0;
         let connector = core.aliases.connector(kind)?;
+        let _op = core.aliases.op(account, kind).await;
         let service = connector.connect(&secret).map_err(api_aliases::error)?;
         let limits = service.limits().await.map_err(api_aliases::error)?;
         let (aliases, truncated) = if connector.info().capabilities.list {
@@ -520,6 +639,7 @@ impl Api {
             aliases: kept,
             truncated,
             health: AliasHealth::Ok,
+            reverses: Vec::new(),
         };
         put_credential(core, account, kind, &secret).await?;
         store(core, account, &connection).await?;
@@ -535,6 +655,7 @@ impl Api {
     ) -> Result<bool, NodeError> {
         self.led(account, CommandClass::AliasConnect).await?;
         let core = &*self.0;
+        let _op = core.aliases.op(account, kind).await;
         let _guard = core.aliases.lock.lock().await;
         let had = core
             .local
@@ -587,6 +708,7 @@ impl Api {
         kind: &ServiceKind,
     ) -> Result<AliasConnection, NodeError> {
         self.led(account, CommandClass::AliasRefresh).await?;
+        let _op = self.0.aliases.op(account, kind).await;
         let (service, info, _) = self.client(account, kind).await?;
         let limits = match service.limits().await {
             Ok(l) => l,
@@ -608,6 +730,7 @@ impl Api {
         if let Some((aliases, truncated)) = listed {
             c.aliases = aliases;
             c.truncated = truncated;
+            c.forget_reverses_of_gone_aliases();
         }
         c.limits = Some(limits);
         c.refreshed_at = Some(core.clock.now_ms());
@@ -644,6 +767,7 @@ impl Api {
     ) -> Result<AliasInfo, NodeError> {
         rowboat_api::check::alias_request(&request)?;
         self.led(account, CommandClass::AliasCreate).await?;
+        let _op = self.0.aliases.op(account, kind).await;
         let (service, info, _) = self.client(account, kind).await?;
         api_aliases::create(&info, &request)?;
         let alias = match service.create(&request).await {
@@ -682,6 +806,7 @@ impl Api {
         enabled: bool,
     ) -> Result<AliasInfo, NodeError> {
         self.led(account, CommandClass::AliasUpdate).await?;
+        let _op = self.0.aliases.op(account, kind).await;
         let (service, info, _) = self.client(account, kind).await?;
         if !info.capabilities.enable {
             return Err(NodeError::Unsupported);
@@ -703,6 +828,7 @@ impl Api {
         id: &AliasId,
     ) -> Result<bool, NodeError> {
         self.led(account, CommandClass::AliasDelete).await?;
+        let _op = self.0.aliases.op(account, kind).await;
         let (service, info, _) = self.client(account, kind).await?;
         if !info.capabilities.delete {
             return Err(NodeError::Unsupported);
@@ -719,9 +845,50 @@ impl Api {
             .ok_or(NodeError::NotFound)?;
         let before = c.aliases.len();
         c.aliases.retain(|a| &a.id != id);
+        c.reverses.retain(|r| &r.alias != id);
         let here = c.aliases.len() != before;
         store(core, account, &c).await?;
         Ok(at_service || here)
+    }
+
+    /// Whether the node can account for `address` as a reverse address of `alias`: remembered
+    /// from the service or from an earlier forward, or named in `From` by a forward through the
+    /// alias that the service is shown to have forwarded (then remembered).
+    async fn accounted(
+        &self,
+        account: &AccountId,
+        kind: &ServiceKind,
+        connection: &Connection,
+        alias: &Alias,
+        address: &AliasAddress,
+    ) -> Result<bool, NodeError> {
+        if connection.remembers(&alias.id, address) {
+            return Ok(true);
+        }
+        if !forward_named(&self.0, account, kind, &alias.address, address).await? {
+            return Ok(false);
+        }
+        self.remember(account, kind, &alias.id, address).await?;
+        Ok(true)
+    }
+
+    async fn remember(
+        &self,
+        account: &AccountId,
+        kind: &ServiceKind,
+        alias: &AliasId,
+        address: &AliasAddress,
+    ) -> Result<(), NodeError> {
+        let core = &*self.0;
+        let _guard = core.aliases.lock.lock().await;
+        let Some(mut c) = load(core, account, kind).await? else {
+            return Ok(());
+        };
+        if !c.aliases.iter().any(|a| &a.id == alias) || c.remembers(alias, address) {
+            return Ok(());
+        }
+        c.remember(alias, address);
+        store(core, account, &c).await
     }
 
     pub(crate) async fn alias_reply_address_impl(
@@ -747,8 +914,21 @@ impl Api {
         if mode == ReplyMode::None {
             return Err(NodeError::Unsupported);
         }
-        if check::is_reverse_address(&info, &recipient) {
-            return EmailAddress::new(recipient.as_str());
+        let core = &*self.0;
+        let connector = core.aliases.connector(kind)?.clone();
+        let all = connections(core, account).await?;
+        if is_known_alias(&all, &recipient) {
+            return Err(NodeError::InvalidInput);
+        }
+        if check::is_reverse(&*connector, &recipient) {
+            return if self
+                .accounted(account, kind, &connection, alias, &recipient)
+                .await?
+            {
+                EmailAddress::new(recipient.as_str())
+            } else {
+                Err(NodeError::InvalidInput)
+            };
         }
         if mode != ReplyMode::ReverseLookup {
             return Err(NodeError::Unsupported);
@@ -757,9 +937,17 @@ impl Api {
             Ok(a) => a,
             Err(e) => return Err(self.failed(account, kind, e).await),
         };
-        if let Err(e) = check::reverse(&info, &recipient, &got) {
+        let checked = check::reverse(&info, &recipient, &got).and_then(|()| {
+            if check::is_reverse(&*connector, &got) && !is_known_alias(&all, &got) {
+                Ok(())
+            } else {
+                Err(AliasError::Malformed)
+            }
+        });
+        if let Err(e) = checked {
             return Err(self.failed(account, kind, e).await);
         }
+        self.remember(account, kind, id, &got).await?;
         EmailAddress::new(got.as_str())
     }
 
@@ -773,7 +961,8 @@ impl Api {
         let account = draft.account.clone();
         self.led(&account, CommandClass::Send).await?;
         let core = &*self.0;
-        let info = core.aliases.connector(kind)?.info().clone();
+        let connector = core.aliases.connector(kind)?.clone();
+        let info = connector.info().clone();
         let connection = load(core, &account, kind)
             .await?
             .ok_or(NodeError::NotFound)?;
@@ -793,17 +982,22 @@ impl Api {
         if !alias.mailboxes.is_empty() && !alias.mailboxes.contains(&own) {
             return Err(NodeError::InvalidInput);
         }
-        let through_service = draft
+        let all = connections(core, &account).await?;
+        for r in draft
             .to
             .iter()
             .chain(draft.cc.iter())
             .chain(draft.bcc.iter())
-            .all(|r| {
-                AliasAddress::new(r.address.as_str())
-                    .is_ok_and(|a| check::is_reverse_address(&info, &a))
-            });
-        if !through_service {
-            return Err(NodeError::InvalidInput);
+        {
+            let a = AliasAddress::new(r.address.as_str()).map_err(|_| NodeError::InvalidInput)?;
+            let through_service = !is_known_alias(&all, &a)
+                && check::is_reverse(&*connector, &a)
+                && self
+                    .accounted(&account, kind, &connection, alias, &a)
+                    .await?;
+            if !through_service {
+                return Err(NodeError::InvalidInput);
+            }
         }
         rowboat_api::NodeApi::send(self, draft).await
     }
@@ -838,6 +1032,7 @@ mod tests {
             aliases,
             truncated: false,
             health: AliasHealth::Ok,
+            reverses: Vec::new(),
         }
     }
 
@@ -868,6 +1063,36 @@ mod tests {
         dup.v = 9;
         assert!(Connection::decode(&serde_json::to_vec(&dup).unwrap(), &dup.service).is_none());
         assert!(Connection::decode(b"\xff{", &dup.service).is_none());
+    }
+
+    #[test]
+    fn remembered_reverse_addresses_are_bounded_and_follow_their_alias() {
+        let mut c = connection(vec![alias(1, 0)]);
+        let id = c.aliases[0].id.clone();
+        for n in 0..MAX_REVERSES + 5 {
+            c.remember(
+                &id,
+                &AliasAddress::new(format!("r{n}.x@reply.relay.example.net")).unwrap(),
+            );
+        }
+        assert_eq!(c.reverses.len(), MAX_REVERSES);
+        let first = AliasAddress::new("r0.x@reply.relay.example.net").unwrap();
+        let last =
+            AliasAddress::new(format!("r{}.x@reply.relay.example.net", MAX_REVERSES + 4)).unwrap();
+        assert!(!c.remembers(&id, &first), "the oldest went first");
+        assert!(c.remembers(&id, &last));
+        assert!(!c.remembers(&AliasId::new("other").unwrap(), &last));
+        let back = Connection::decode(&encode_bounded(&c).unwrap(), &c.service).unwrap();
+        assert_eq!(back.reverses, c.reverses);
+        let mut over = c.clone();
+        over.reverses.push(over.reverses[0].clone());
+        assert!(
+            Connection::decode(&serde_json::to_vec(&over).unwrap(), &c.service).is_none(),
+            "a record with too many reverse addresses reads as absent"
+        );
+        c.aliases.clear();
+        c.forget_reverses_of_gone_aliases();
+        assert!(c.reverses.is_empty());
     }
 
     #[test]

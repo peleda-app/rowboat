@@ -17,6 +17,7 @@ implements = "rowboat-aliases"
 rowboat-aliases.workspace = true
 rowboat-keystore.workspace = true
 async-trait.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 rowboat-aliases = { workspace = true, features = ["testing"] }

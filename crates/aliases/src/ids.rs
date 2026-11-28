@@ -176,6 +176,11 @@ impl AliasAddress {
         &self.0
     }
 
+    /// The local part before the last `@`.
+    pub fn local_part(&self) -> &str {
+        self.0.rsplit_once('@').map(|(l, _)| l).unwrap_or_default()
+    }
+
     /// The domain after the `@`.
     pub fn domain(&self) -> &str {
         self.0.rsplit_once('@').map(|(_, d)| d).unwrap_or_default()

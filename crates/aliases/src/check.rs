@@ -162,8 +162,9 @@ pub fn toggled(id: &AliasId, enabled: bool, got: &Alias) -> Result<(), AliasErro
     }
 }
 
-/// Whether `address` is one of the service's reverse addresses: its domain under one of
-/// [`ServiceInfo::reply_domains`]. Always false for a service without replies.
+/// Whether `address` lies under one of [`ServiceInfo::reply_domains`]. Always false for a
+/// service without replies. Necessary, never sufficient: services keep ordinary aliases on the
+/// same domains, so callers use [`is_reverse`].
 pub fn is_reverse_address(info: &ServiceInfo, address: &AliasAddress) -> bool {
     info.capabilities.reply != ReplyMode::None
         && info
@@ -172,9 +173,18 @@ pub fn is_reverse_address(info: &ServiceInfo, address: &AliasAddress) -> bool {
             .any(|d| under(address.domain(), d))
 }
 
+/// Whether `address` has the form of one of the connector's reverse addresses: under its reply
+/// domains ([`is_reverse_address`]) and in its reverse format
+/// ([`crate::AliasConnector::is_reverse`]). The form alone never proves the service handed the
+/// address out for this person; the node also requires that it can account for it.
+pub fn is_reverse(connector: &dyn crate::AliasConnector, address: &AliasAddress) -> bool {
+    is_reverse_address(connector.info(), address) && connector.is_reverse(address)
+}
+
 /// A reverse address from the service: under one of its reply domains, and never the recipient
 /// it stands for, so a reply can never leave straight for the correspondent with the person's
-/// own address. [`AliasError::Malformed`] otherwise.
+/// own address. [`AliasError::Malformed`] otherwise. Callers holding the connector also require
+/// [`is_reverse`].
 pub fn reverse(
     info: &ServiceInfo,
     recipient: &AliasAddress,
@@ -278,17 +288,19 @@ pub struct Recognized {
     pub alias: AliasId,
     /// Its address.
     pub address: AliasAddress,
-    /// Whether the service is shown to have forwarded the message (its signature, checked by
-    /// the account's receiver). A recipient address alone is written by the sender and never
-    /// verifies.
+    /// Whether the service named this alias in its own signed recipient header
+    /// ([`header_recipient`]). A recipient address is written by the sender and never verifies,
+    /// even in a forward the service signed.
     pub verified: bool,
 }
 
 /// The alias a message came through, or `None`. Only aliases the caller already knows count: a
 /// header or a recipient never creates one. In order: an address the service vouched for in its
 /// signed header (verified); a recipient that is an alias of a service that forwarded the
-/// message (verified); a recipient that is any known alias (unverified). Ties go to the first
-/// recipient, then the smallest service kind. Disabled aliases count (mail may predate the
+/// message (unverified); a recipient that is any known alias (unverified). A forward signed by
+/// the service proves nothing about `To`: anybody with an account at the service can have it
+/// sign a message addressed in `To` to another person's alias and replay it. Ties go to the
+/// first recipient, then the smallest service kind. Disabled aliases count (mail may predate the
 /// switch).
 pub fn recognize(evidence: &Evidence<'_>, known: &[Known<'_>]) -> Option<Recognized> {
     let mut sorted: Vec<&Known<'_>> = known.iter().collect();
@@ -326,7 +338,7 @@ pub fn recognize(evidence: &Evidence<'_>, known: &[Known<'_>]) -> Option<Recogni
         .filter_map(|r| index.get(r.trim()).copied())
         .collect();
     if let Some((s, a)) = found.iter().find(|(s, _)| evidence.forwarded.contains(s)) {
-        return Some(hit(s, a, true));
+        return Some(hit(s, a, false));
     }
     found.first().map(|(s, a)| hit(s, a, false))
 }

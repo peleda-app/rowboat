@@ -379,7 +379,7 @@ fn recognition_prefers_verified_matches_and_never_invents_an_alias() {
     )
     .unwrap();
     assert_eq!(verified.service, relay);
-    assert!(verified.verified);
+    assert!(!verified.verified);
     let stranger = vec!["stranger@relay.example.net".to_string()];
     assert!(
         recognize(
@@ -418,6 +418,43 @@ fn recognition_prefers_verified_matches_and_never_invents_an_alias() {
 }
 
 #[test]
+fn a_replayed_forward_never_verifies_the_alias_in_to() {
+    let relay = kind("relay");
+    let aliases = vec![alias("r1", "victim@relay.example.net")];
+    let known = [Known {
+        service: &relay,
+        aliases: &aliases,
+    }];
+    let recipients = vec!["victim@relay.example.net".to_string()];
+    let forwarded = [relay.clone()];
+    let got = recognize(
+        &Evidence {
+            recipients: &recipients,
+            forwarded: &forwarded,
+            vouched: &[],
+        },
+        &known,
+    )
+    .expect("recognized by recipient");
+    assert_eq!(got.address, addr("victim@relay.example.net"));
+    assert!(
+        !got.verified,
+        "a signature of the service over another alias's forward verified this alias"
+    );
+    let vouched = [(relay.clone(), addr("victim@relay.example.net"))];
+    let got = recognize(
+        &Evidence {
+            recipients: &recipients,
+            forwarded: &forwarded,
+            vouched: &vouched,
+        },
+        &known,
+    )
+    .unwrap();
+    assert!(got.verified, "the service's own signed header verifies");
+}
+
+#[test]
 fn credentials_are_bounded_printable_ascii() {
     assert!(credential(&Secret::from_text("key-123")).is_ok());
     assert!(credential(&Secret::from_text("")).is_err());
@@ -448,7 +485,7 @@ proptest! {
         if let Some(r) = got {
             prop_assert!(aliases.iter().any(|a| a.id == r.alias && a.address == r.address));
             prop_assert!(recipients.iter().any(|x| x == r.address.as_str()));
-            prop_assert_eq!(r.verified, forwarded);
+            prop_assert!(!r.verified);
         } else {
             prop_assert!(!recipients.iter().any(|x| x == "a@relay.example.net" || x == "bb@relay.example.net"));
         }

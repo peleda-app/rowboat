@@ -315,9 +315,9 @@ Built 2026-11-28, specified in [ALIASES.md](ALIASES.md): the contract `rowboat-a
 | `set_alias_enabled(account, service, alias, enabled)` | at the service | `alias-update` |
 | `delete_alias(account, service, alias)` | at the service | `alias-delete` |
 | `alias_reply_address(account, service, alias, recipient)` | the reverse address to write to | `mail-send` |
-| `send_from_alias(draft, service, alias)` | `send`, only to the service's reverse addresses, from an enabled alias whose service and plan allow replies | `mail-send` |
+| `send_from_alias(draft, service, alias)` | `send`, only to reverse addresses of the service the node can account for (ALIASES.md), from an enabled alias whose service and plan allow replies | `mail-send` |
 
-`MessageDetail::alias` is the alias a message came through (`AliasMatch { service, alias, address, verified }`): a `To` or `Cc` address that is one of the account's known aliases, `verified` only when the parser adapter tagged the message `alias.via.<kind>` from a DKIM pass of the service's forwarding domain reported by the account's own receiver. The person's `muted_aliases` apply to `NewMail` and push. New errors: `NodeError::Unsupported`, `NodeError::AddressTaken`.
+`MessageDetail::alias` is the alias a message came through (`AliasMatch { service, alias, address, verified }`): a `To` or `Cc` address that is one of the account's known aliases (preferring a service the parser adapter tagged `alias.via.<kind>` from a DKIM pass of its forwarding domain reported by the account's own receiver), `verified` only when the service's own signed recipient header names it, which the node cannot read yet (question 105). The person's `muted_aliases` apply to `NewMail` and push. New errors: `NodeError::Unsupported`, `NodeError::AddressTaken`.
 
 ## Baton in phase 1
 

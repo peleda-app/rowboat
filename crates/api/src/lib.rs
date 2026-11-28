@@ -474,8 +474,10 @@ pub trait NodeApi: Send + Sync {
     ) -> Result<bool, NodeError>;
 
     /// The address to write to so that mail to `recipient` goes out from `alias`: `recipient`
-    /// itself when it already is one of the service's reverse addresses, else the service's
-    /// reverse address for it ([`ReplyMode::ReverseLookup`] services only;
+    /// itself when it is a reverse address of the service the node can account for (handed out
+    /// for this alias, or the `From` of a forward through it), [`NodeError::InvalidInput`] for
+    /// any other address in the service's reverse form or for a known alias of the account, else
+    /// the service's reverse address for it ([`ReplyMode::ReverseLookup`] services only;
     /// [`NodeError::Unsupported`] otherwise or without the plan's replies). Never logged.
     async fn alias_reply_address(
         &self,
@@ -489,8 +491,9 @@ pub trait NodeApi: Send + Sync {
     /// leave through the service: the alias is enabled and of the draft's account, the service
     /// and plan allow replies ([`NodeError::Unsupported`]), the account's address is one of the
     /// alias's mailboxes when the service names them, and every recipient (`to`, `cc`, `bcc`) is
-    /// one of the service's reverse addresses ([`NodeError::InvalidInput`] otherwise, so the
-    /// person's own address never reaches a correspondent directly). Only on the account's
+    /// a reverse address of the service the node can account for, never a known alias
+    /// ([`NodeError::InvalidInput`] otherwise, so the person's own address never reaches a
+    /// correspondent directly). Only on the account's
     /// leader ([`NodeError::Unavailable`] elsewhere).
     async fn send_from_alias(
         &self,

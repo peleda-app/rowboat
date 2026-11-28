@@ -47,6 +47,27 @@ struct State {
     hostile: Option<Hostile>,
     calls: u64,
     reverse: BTreeMap<(AliasId, AliasAddress), AliasAddress>,
+    hold: Option<Arc<ListHold>>,
+}
+
+/// Holds every listing after it read the service's state and before it answers, so a test can
+/// change the service while a stale page is in flight ([`MemoryAliases::hold_lists`]).
+pub struct ListHold {
+    entered: tokio::sync::Notify,
+    open: tokio::sync::Semaphore,
+}
+
+impl ListHold {
+    /// Waits until a listing is held.
+    pub async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    /// Lets every held and later listing answer.
+    pub fn release(&self) {
+        self.open
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+    }
 }
 
 /// The connector of one memory service.
@@ -99,6 +120,7 @@ impl MemoryAliases {
                 hostile: None,
                 calls: 0,
                 reverse: BTreeMap::new(),
+                hold: None,
             })),
         }
     }
@@ -147,6 +169,16 @@ impl MemoryAliases {
         self.state().aliases.values().cloned().collect()
     }
 
+    /// Holds every listing from now on until the returned hold is released.
+    pub fn hold_lists(&self) -> Arc<ListHold> {
+        let hold = Arc::new(ListHold {
+            entered: tokio::sync::Notify::new(),
+            open: tokio::sync::Semaphore::new(0),
+        });
+        self.state().hold = Some(hold.clone());
+        hold
+    }
+
     /// Puts `alias` into the service as if created elsewhere (the service's website).
     pub fn insert(&self, alias: Alias) {
         self.state().aliases.insert(alias.id.clone(), alias);
@@ -165,6 +197,22 @@ impl AliasConnector for MemoryAliases {
             credential: credential.clone(),
         }))
     }
+
+    fn is_reverse(&self, address: &AliasAddress) -> bool {
+        check::is_reverse_address(&self.info, address) && reverse_form(address.local_part())
+    }
+}
+
+fn reverse_form(local: &str) -> bool {
+    if local.contains("_at_") {
+        return true;
+    }
+    local
+        .strip_prefix('r')
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(n, id)| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !id.is_empty()
+        })
 }
 
 struct Client {
@@ -189,29 +237,10 @@ impl Client {
         self.service.info.capabilities
     }
 
-    fn shown(s: &State, mut a: Alias) -> Alias {
-        if s.hostile == Some(Hostile::BadNote) {
-            a.note = Some("line\nbreak".into());
-        }
-        a
-    }
-}
-
-#[async_trait]
-impl AliasService for Client {
-    async fn limits(&self) -> Result<Limits, AliasError> {
-        let s = self.enter()?;
-        Ok(Limits {
-            max_aliases: s.limit,
-            used: Some(u32::try_from(s.aliases.len()).unwrap_or(u32::MAX)),
-            replies: s.replies && self.caps().reply != ReplyMode::None,
-        })
-    }
-
-    async fn list(&self, after: Option<&PageToken>) -> Result<AliasPage, AliasError> {
-        if !self.caps().list {
-            return Err(AliasError::Unsupported);
-        }
+    fn page(
+        &self,
+        after: Option<&PageToken>,
+    ) -> Result<(AliasPage, Option<Arc<ListHold>>), AliasError> {
         let s = self.enter()?;
         let start = match after {
             None => None,
@@ -243,7 +272,38 @@ impl AliasService for Client {
             Some(Hostile::LoopingPages) => next = after.cloned().or(next),
             _ => {}
         }
-        Ok(AliasPage { aliases, next })
+        Ok((AliasPage { aliases, next }, s.hold.clone()))
+    }
+
+    fn shown(s: &State, mut a: Alias) -> Alias {
+        if s.hostile == Some(Hostile::BadNote) {
+            a.note = Some("line\nbreak".into());
+        }
+        a
+    }
+}
+
+#[async_trait]
+impl AliasService for Client {
+    async fn limits(&self) -> Result<Limits, AliasError> {
+        let s = self.enter()?;
+        Ok(Limits {
+            max_aliases: s.limit,
+            used: Some(u32::try_from(s.aliases.len()).unwrap_or(u32::MAX)),
+            replies: s.replies && self.caps().reply != ReplyMode::None,
+        })
+    }
+
+    async fn list(&self, after: Option<&PageToken>) -> Result<AliasPage, AliasError> {
+        if !self.caps().list {
+            return Err(AliasError::Unsupported);
+        }
+        let (page, hold) = self.page(after)?;
+        if let Some(hold) = hold {
+            hold.entered.notify_one();
+            let _ = hold.open.acquire().await;
+        }
+        Ok(page)
     }
 
     async fn create(&self, request: &CreateAlias) -> Result<Alias, AliasError> {
@@ -257,6 +317,9 @@ impl AliasService for Client {
         let n = s.next;
         let address = match &request.mode {
             AliasMode::Random => AliasAddress::from_parts(&format!("alias{n}"), RELAY_DOMAIN)?,
+            AliasMode::Custom { local_part, .. } if reverse_form(local_part) => {
+                return Err(AliasError::Refused);
+            }
             AliasMode::Custom { local_part, domain } => {
                 AliasAddress::from_parts(local_part, domain)?
             }
@@ -331,7 +394,13 @@ impl AliasService for Client {
             return Ok(r.clone());
         }
         let n = s.reverse.len() + 1;
-        let r = AliasAddress::from_parts(&format!("r{n}.{}", alias.as_str()), REPLY_DOMAIN)?;
+        let domain = self
+            .service
+            .info
+            .reply_domains
+            .first()
+            .map_or(REPLY_DOMAIN, String::as_str);
+        let r = AliasAddress::from_parts(&format!("r{n}.{}", alias.as_str()), domain)?;
         s.reverse.insert(key, r.clone());
         Ok(r)
     }
@@ -360,6 +429,39 @@ mod tests {
     async fn the_default_service_passes_the_conformance_suite() {
         service(|| fixture(default_info(), None)).await;
         service(|| fixture(default_info(), Some(5))).await;
+    }
+
+    #[tokio::test]
+    async fn reverse_addresses_on_the_alias_domain_are_told_apart_by_form() {
+        let mut shared = default_info();
+        shared.reply_domains = shared.forwarding_domains.clone();
+        service(|| fixture(shared.clone(), None)).await;
+        let m = MemoryAliases::with_info(shared, "k");
+        let s = m.connect(&Secret::from_text("k")).unwrap();
+        for local in ["bob_at_example.org_1", "r1.m00000001"] {
+            let r = CreateAlias {
+                mode: AliasMode::Custom {
+                    local_part: local.into(),
+                    domain: RELAY_DOMAIN.into(),
+                },
+                note: None,
+            };
+            assert_eq!(s.create(&r).await.err(), Some(AliasError::Refused));
+        }
+        for (address, reverse) in [
+            ("bob@relay.example.net", false),
+            ("r.x@relay.example.net", false),
+            ("r1.@relay.example.net", false),
+            ("r12.m00000001@relay.example.net", true),
+            ("bob_at_example.org_1@relay.example.net", true),
+            ("bob_at_example.org_1@attacker.example", false),
+        ] {
+            let Ok(a) = AliasAddress::new(address) else {
+                assert!(!reverse);
+                continue;
+            };
+            assert_eq!(check::is_reverse(&m, &a), reverse, "{address}");
+        }
     }
 
     #[tokio::test]

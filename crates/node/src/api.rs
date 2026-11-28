@@ -29,7 +29,7 @@ fn skein_id(account: &AccountId) -> Result<skein_core::AccountId, NodeError> {
     skein_core::AccountId::new(account.as_str()).map_err(|_| NodeError::Internal)
 }
 
-async fn db<T: Send + 'static>(
+pub(crate) async fn db<T: Send + 'static>(
     store: &Arc<Store>,
     f: impl FnOnce(&Store) -> Result<T, skein_view::StoreError> + Send + 'static,
 ) -> Result<T, NodeError> {

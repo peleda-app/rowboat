@@ -253,7 +253,8 @@ pub struct CreateAlias {
 ///   [`AliasError::Unsupported`] without reaching it.
 /// - Input breaking [`check::create`] answers [`AliasError::InvalidInput`] without reaching it.
 /// - Output passes [`check::page`], [`check::created`], [`check::alias`] and
-///   [`check::reverse`] for the connector's [`ServiceInfo`].
+///   [`check::reverse`] for the connector's [`ServiceInfo`]; reverse addresses pass
+///   [`check::is_reverse`] and aliases never do.
 /// - An unknown alias id is [`AliasError::NotFound`]; deleting twice is `NotFound` the second
 ///   time; creating past the plan is [`AliasError::LimitReached`]; a custom address in use is
 ///   [`AliasError::Taken`].
@@ -296,4 +297,12 @@ pub trait AliasConnector: Send + Sync {
     /// wrong credential shows on the first call. [`AliasError::InvalidInput`] for an empty
     /// credential, one over [`MAX_CREDENTIAL`] bytes, or one the service's form refuses.
     fn connect(&self, credential: &Secret) -> Result<Arc<dyn AliasService>, AliasError>;
+
+    /// Whether `address` is in the service's reverse-address format (for example
+    /// `x_at_y_..@` or `alias+rcpt=dom@`), as opposed to an ordinary alias, which may live on the
+    /// same domain. Pure and deterministic. Must hold for every address
+    /// [`AliasService::reverse_address`] returns, and never for an address the service gives an
+    /// alias ([`AliasService::create`] refuses such custom local parts). Always false for a
+    /// service without replies.
+    fn is_reverse(&self, address: &AliasAddress) -> bool;
 }
