@@ -61,11 +61,14 @@ struct WireProfile {
     has_premium: bool,
     #[serde(default)]
     total_masks: Option<u32>,
+    #[serde(default)]
+    subdomain: Option<String>,
 }
 
 pub struct Profile {
     pub premium: bool,
     pub total_masks: Option<u32>,
+    pub subdomain: Option<String>,
 }
 
 pub fn profile(body: &[u8]) -> Result<Profile, AliasError> {
@@ -77,6 +80,7 @@ pub fn profile(body: &[u8]) -> Result<Profile, AliasError> {
     Ok(Profile {
         premium: p.has_premium,
         total_masks: p.total_masks,
+        subdomain: p.subdomain,
     })
 }
 

@@ -6,7 +6,9 @@
 //! from the reply's threading headers: `ReplyMode::ReverseAddress`, without a lookup for new
 //! correspondents.
 //!
-//! Relay answers whole lists without paging; the connector cuts them into pages itself. Ids are
+//! Relay answers whole lists without paging; the connector cuts them into pages by mask number
+//! (tokens `r<n>`, `d<n>`: the masks numbered `n` and up), so masks deleted or added between
+//! pages are neither skipped nor repeated. Ids are
 //! `r<n>` for random masks and `d<n>` for custom ones, since Relay numbers the two separately;
 //! anything else is `NotFound` without a request. Every answer is checked against the contract
 //! before it is returned.
@@ -40,8 +42,8 @@ pub const DEFAULT_SUBDOMAIN_PARENT: &str = "mozmail.com";
 pub const FREE_MASKS: u32 = 5;
 /// Most characters of a mask's description at Relay.
 pub const MAX_DESCRIPTION: usize = 64;
-/// The highest offset a page token may name.
-pub const MAX_OFFSET: usize = 1_000_000;
+/// Most masks one of Relay's lists may hold.
+pub const MAX_MASKS: usize = 1_000_000;
 
 /// Where the connector reaches Relay and what it trusts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,26 +252,12 @@ fn mask_path(kind: MaskKind, n: u64) -> String {
     format!("/api/v1/{}/{n}/", kind.collection())
 }
 
-fn token(kind: MaskKind, offset: usize) -> Result<PageToken, AliasError> {
-    PageToken::new(format!("{}{offset}", kind.prefix()))
+fn token(kind: MaskKind, from: u64) -> Result<PageToken, AliasError> {
+    PageToken::new(kind.id(from))
 }
 
-fn parse_token(t: &PageToken) -> Result<(MaskKind, usize), AliasError> {
-    let s = t.as_str();
-    let kind = match s.as_bytes().first() {
-        Some(b'r') => MaskKind::Random,
-        Some(b'd') => MaskKind::Custom,
-        _ => return Err(AliasError::InvalidInput),
-    };
-    let digits = &s[1..];
-    if digits.is_empty() || digits.len() > 7 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(AliasError::InvalidInput);
-    }
-    let offset: usize = digits.parse().map_err(|_| AliasError::InvalidInput)?;
-    if offset > MAX_OFFSET {
-        return Err(AliasError::InvalidInput);
-    }
-    Ok((kind, offset))
+fn parse_token(t: &PageToken) -> Result<(MaskKind, u64), AliasError> {
+    parse_id(t.as_str()).ok_or(AliasError::InvalidInput)
 }
 
 fn custom_local_ok(local: &str) -> bool {
@@ -320,7 +308,7 @@ impl Client {
             .is_some_and(|sub| !sub.is_empty() && !sub.contains('.'))
     }
 
-    async fn whole_list(&self, kind: MaskKind) -> Result<Vec<Alias>, AliasError> {
+    async fn whole_list(&self, kind: MaskKind) -> Result<Vec<(u64, Alias)>, AliasError> {
         let a = self
             .call(
                 Method::Get,
@@ -333,12 +321,45 @@ impl Client {
             403 if kind == MaskKind::Custom => return Ok(Vec::new()),
             _ => return Err(AliasError::Refused),
         }
-        let mut list = wire::list(kind, &a.body, MAX_OFFSET)?
+        let mut list = wire::list(kind, &a.body, MAX_MASKS)?
             .into_iter()
-            .map(|alias| self.accept(alias))
-            .collect::<Result<Vec<_>, _>>()?;
-        list.sort_by_key(|alias| parse_id(alias.id.as_str()).map(|(_, n)| n));
+            .map(|alias| {
+                let (_, n) = parse_id(alias.id.as_str()).ok_or(AliasError::Malformed)?;
+                Ok((n, self.accept(alias)?))
+            })
+            .collect::<Result<Vec<_>, AliasError>>()?;
+        list.sort_by_key(|(n, _)| *n);
+        if list.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(AliasError::Malformed);
+        }
         Ok(list)
+    }
+
+    async fn profile(&self) -> Result<wire::Profile, AliasError> {
+        let a = self.call(Method::Get, "/api/v1/profiles/", None).await?;
+        if a.status != 200 {
+            return Err(AliasError::Refused);
+        }
+        wire::profile(&a.body)
+    }
+
+    async fn own_subdomain(&self, domain: &str) -> Result<(), AliasError> {
+        let p = self.profile().await?;
+        let Some(sub) = p.subdomain else {
+            return Err(if p.premium {
+                AliasError::Unsupported
+            } else {
+                AliasError::LimitReached
+            });
+        };
+        let own = format!("{sub}.{}", self.config.subdomain_parent);
+        if !domain_ok(&own) || !self.custom_domain_ok(&own) {
+            return Err(AliasError::Malformed);
+        }
+        if own != domain {
+            return Err(AliasError::InvalidInput);
+        }
+        Ok(())
     }
 
     async fn clean_up(&self, kind: MaskKind, body: &[u8], refusal: AliasError) -> AliasError {
@@ -370,11 +391,7 @@ fn create_refusal(status: u16, body: &[u8]) -> AliasError {
 #[async_trait]
 impl AliasService for Client {
     async fn limits(&self) -> Result<Limits, AliasError> {
-        let a = self.call(Method::Get, "/api/v1/profiles/", None).await?;
-        if a.status != 200 {
-            return Err(AliasError::Refused);
-        }
-        let p = wire::profile(&a.body)?;
+        let p = self.profile().await?;
         let max = if p.premium {
             None
         } else {
@@ -388,16 +405,18 @@ impl AliasService for Client {
     }
 
     async fn list(&self, after: Option<&PageToken>) -> Result<AliasPage, AliasError> {
-        let (kind, offset) = match after {
+        let (kind, from) = match after {
             None => (MaskKind::Random, 0),
             Some(t) => parse_token(t)?,
         };
         let list = self.whole_list(kind).await?;
-        let size = self.config.page_size;
-        let aliases: Vec<Alias> = list.iter().skip(offset).take(size).cloned().collect();
-        let end = offset.saturating_add(size);
-        let next = if end < list.len() && end <= MAX_OFFSET {
-            Some(token(kind, end)?)
+        let mut rest = list.into_iter().filter(|(n, _)| *n >= from);
+        let page: Vec<(u64, Alias)> = rest.by_ref().take(self.config.page_size).collect();
+        let more = rest.next().is_some();
+        let resume = page.last().and_then(|(n, _)| n.checked_add(1));
+        let aliases: Vec<Alias> = page.into_iter().map(|(_, a)| a).collect();
+        let next = if let Some(resume) = resume.filter(|_| more) {
+            Some(token(kind, resume)?)
         } else if kind == MaskKind::Random {
             Some(token(MaskKind::Custom, 0)?)
         } else {
@@ -433,6 +452,7 @@ impl AliasService for Client {
                 if !custom_local_ok(local_part) || !self.custom_domain_ok(domain) {
                     return Err(AliasError::InvalidInput);
                 }
+                self.own_subdomain(domain).await?;
                 body.insert("address".into(), local_part.clone().into());
                 MaskKind::Custom
             }
@@ -499,7 +519,7 @@ impl AliasService for Client {
 #[doc(hidden)]
 pub fn fuzz_answers(body: &[u8]) {
     let _ = wire::one(MaskKind::Random, body);
-    let _ = wire::list(MaskKind::Custom, body, MAX_OFFSET);
+    let _ = wire::list(MaskKind::Custom, body, MAX_MASKS);
     let _ = wire::profile(body);
     let _ = wire::created_id(body);
     let _ = wire::error_code(body);

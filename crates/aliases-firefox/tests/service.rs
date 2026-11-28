@@ -171,10 +171,10 @@ async fn rate_limits_refusals_and_outages_are_kinds() {
     assert_eq!(s.limits().await, Err(AliasError::Unreachable));
     mock.push(Canned::new(401, r#"{"detail": "Invalid token."}"#));
     assert_eq!(s.limits().await, Err(AliasError::AuthFailed));
-    mock.push(Canned::new(
-        400,
-        r#"{"detail": "x", "error_code": "need_subdomain"}"#,
-    ));
+    mock.push(
+        Canned::new(400, r#"{"detail": "x", "error_code": "need_subdomain"}"#)
+            .on("/api/v1/domainaddresses/"),
+    );
     assert_eq!(
         s.create(&custom("shop", CUSTOM_DOMAIN)).await.err(),
         Some(AliasError::Unsupported)
@@ -206,11 +206,6 @@ async fn custom_masks_go_only_to_the_persons_subdomain() {
     assert_eq!(s.create(&long).await.err(), Some(AliasError::InvalidInput));
     assert!(mock.seen().is_empty());
 
-    assert_eq!(
-        s.create(&custom("moved", "other.mozmail.com")).await.err(),
-        Some(AliasError::Refused)
-    );
-    assert!(mock.addresses().is_empty(), "the moved mask was left");
     let a = s.create(&custom("shop", CUSTOM_DOMAIN)).await.unwrap();
     assert_eq!(a.address.as_str(), "shop@gardener.mozmail.com");
     assert!(a.id.as_str().starts_with('d'));
@@ -249,7 +244,15 @@ async fn ids_and_tokens_that_are_not_relays_never_leave() {
             Some(AliasError::NotFound)
         );
     }
-    for t in ["0", "x1", "r", "r1000001", "d-1"] {
+    for t in [
+        "0",
+        "x1",
+        "r",
+        "r01",
+        "d-1",
+        "r99999999999999999999",
+        "r123456789012345678901",
+    ] {
         let t = PageToken::new(t).unwrap();
         assert_eq!(s.list(Some(&t)).await.err(), Some(AliasError::InvalidInput));
     }
@@ -434,9 +437,123 @@ async fn pages_follow_both_lists_while_they_move() {
     let gone = first.aliases[0].id.clone();
     s.delete(&gone).await.unwrap();
     let second = s.list(first.next.as_ref()).await.unwrap();
-    assert_eq!(second.aliases.len(), 2);
+    assert_eq!(second.aliases.len(), 3);
     assert_eq!(second.next.as_ref().map(PageToken::as_str), Some("d0"));
     let last = s.list(second.next.as_ref()).await.unwrap();
     assert!(last.aliases.is_empty());
     assert!(last.next.is_none());
+}
+
+fn custom_posts(mock: &Mock) -> usize {
+    mock.seen()
+        .iter()
+        .filter(|r| r.uri.starts_with("/api/v1/domainaddresses/?"))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mask_for_another_subdomain_never_burns_the_persons_address() {
+    let mock = Mock::start();
+    let s = signed_in(&mock);
+    for local in ["shop", "moved"] {
+        assert_eq!(
+            s.create(&custom(local, "other.mozmail.com")).await.err(),
+            Some(AliasError::InvalidInput)
+        );
+    }
+    assert_eq!(custom_posts(&mock), 0);
+    assert!(mock.addresses().is_empty());
+    for local in ["shop", "moved"] {
+        let a = s.create(&custom(local, CUSTOM_DOMAIN)).await.unwrap();
+        assert_eq!(a.address.as_str(), format!("{local}@{CUSTOM_DOMAIN}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_subdomain_custom_masks_are_never_asked_for() {
+    let mock = Mock::start();
+    mock.set_subdomain(None);
+    let s = signed_in(&mock);
+    assert_eq!(
+        s.create(&custom("shop", CUSTOM_DOMAIN)).await.err(),
+        Some(AliasError::Unsupported)
+    );
+    mock.set_premium(false);
+    mock.set_subdomain(Some("gardener"));
+    assert_eq!(
+        s.create(&custom("shop", CUSTOM_DOMAIN)).await.err(),
+        Some(AliasError::LimitReached)
+    );
+    assert_eq!(custom_posts(&mock), 0);
+
+    mock.set_premium(true);
+    mock.push(Canned::new(503, "{}").on("/api/v1/profiles/"));
+    assert_eq!(
+        s.create(&custom("shop", CUSTOM_DOMAIN)).await.err(),
+        Some(AliasError::Unreachable)
+    );
+    mock.push(
+        Canned::new(
+            200,
+            r#"[{"has_premium": true, "subdomain": "gardener.evil\r\nx"}]"#,
+        )
+        .on("/api/v1/profiles/"),
+    );
+    assert_eq!(
+        s.create(&custom("shop", CUSTOM_DOMAIN)).await.err(),
+        Some(AliasError::Malformed)
+    );
+    assert_eq!(custom_posts(&mock), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_mask_relay_put_elsewhere_is_still_deleted() {
+    let mock = Mock::start();
+    let s = signed_in(&mock);
+    mock.create_next_as("moved@other.mozmail.com");
+    assert_eq!(
+        s.create(&custom("shop", CUSTOM_DOMAIN)).await.err(),
+        Some(AliasError::Refused)
+    );
+    assert!(mock.addresses().is_empty(), "the moved mask was left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_between_pages_never_skips_a_mask() {
+    let mock = Mock::start();
+    let s = Firefox::new(FirefoxConfig {
+        page_size: 2,
+        ..config(&mock)
+    })
+    .unwrap()
+    .connect(&Secret::from_text(KEY))
+    .unwrap();
+    let mut made = Vec::new();
+    for _ in 0..5 {
+        made.push(s.create(&random()).await.unwrap().id);
+    }
+    let first = s.list(None).await.unwrap();
+    assert_eq!(first.aliases.len(), 2);
+    s.delete(&first.aliases[0].id).await.unwrap();
+    let mut got: Vec<AliasId> = first.aliases.iter().map(|a| a.id.clone()).collect();
+    let mut after = first.next;
+    while let Some(t) = after {
+        let p = s.list(Some(&t)).await.unwrap();
+        got.extend(p.aliases.into_iter().map(|a| a.id));
+        after = p.next;
+    }
+    got.sort();
+    made.sort();
+    assert_eq!(got, made);
+
+    let first = s.list(None).await.unwrap();
+    s.create(&random()).await.unwrap();
+    let rest = s.list(first.next.as_ref()).await.unwrap();
+    assert!(
+        first
+            .aliases
+            .iter()
+            .all(|a| rest.aliases.iter().all(|b| b.id != a.id)),
+        "a mask was listed twice"
+    );
 }

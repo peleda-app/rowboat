@@ -61,6 +61,7 @@ struct State {
     deleted: Vec<String>,
     next: u64,
     premium: bool,
+    subdomain: Option<String>,
     free_limit: u32,
     paused: bool,
     next_full: Option<String>,
@@ -135,7 +136,7 @@ impl State {
                 200,
                 json!([{
                     "id": 11, "server_storage": true, "store_phone_log": true,
-                    "subdomain": if self.premium { Value::from(SUBDOMAIN) } else { Value::Null },
+                    "subdomain": self.subdomain.as_deref().filter(|_| self.premium),
                     "has_premium": self.premium, "has_phone": false, "has_vpn": false,
                     "onboarding_state": 3, "date_subscribed": null, "avatar": null,
                     "next_email_try": "2023-06-01T12:30:00Z", "bounce_status": [false, ""],
@@ -241,6 +242,7 @@ impl Mock {
     pub fn start() -> Self {
         let state = Arc::new(Mutex::new(State {
             premium: true,
+            subdomain: Some(SUBDOMAIN.into()),
             free_limit: 5,
             ..State::default()
         }));
@@ -263,6 +265,10 @@ impl Mock {
 
     pub fn set_premium(&self, premium: bool) {
         self.state().premium = premium;
+    }
+
+    pub fn set_subdomain(&self, subdomain: Option<&str>) {
+        self.state().subdomain = subdomain.map(str::to_owned);
     }
 
     pub fn set_paused(&self, paused: bool) {

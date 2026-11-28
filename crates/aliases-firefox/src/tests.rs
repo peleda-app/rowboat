@@ -99,7 +99,19 @@ fn page_tokens_are_checked() {
     let t = |s: &str| PageToken::new(s).unwrap();
     assert_eq!(parse_token(&t("r500")), Ok((MaskKind::Random, 500)));
     assert_eq!(parse_token(&t("d0")), Ok((MaskKind::Custom, 0)));
-    for bad in ["x1", "r", "r12345678", "r1000001", "r-1", "d1/"] {
+    assert_eq!(
+        parse_token(&t("r18446744073709551615")),
+        Ok((MaskKind::Random, u64::MAX))
+    );
+    for bad in [
+        "x1",
+        "r",
+        "r01",
+        "r-1",
+        "d1/",
+        "r18446744073709551616",
+        "r123456789012345678901",
+    ] {
         assert_eq!(parse_token(&t(bad)), Err(AliasError::InvalidInput));
     }
 }
