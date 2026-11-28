@@ -30,6 +30,20 @@ impl TokenEndpoint for NoTokens {
 }
 
 impl Node {
+    /// Runs one blob cache pass now (it also runs on its own at the cache's interval): indexes
+    /// what is stored, copies new blobs to the backup tier and evicts what is past the limits
+    /// and comes back. `None` when neither a cache nor a backup tier is configured.
+    pub async fn maintain_blobs(
+        &self,
+    ) -> Option<Result<crate::BlobCacheReport, rowboat_api::NodeError>> {
+        let blobs = self.core.blobs.clone()?;
+        Some(
+            crate::blobs::maintain(&self.core, &blobs)
+                .await
+                .map_err(crate::errors::storage),
+        )
+    }
+
     /// Starts the engine, the follower and the node's housekeeping. Calling it again does
     /// nothing.
     pub async fn start(&self) {
@@ -226,6 +240,37 @@ impl Node {
             rounds,
             self.stop.subscribe(),
         )));
+        if let Some(blobs) = core.blobs.clone() {
+            let weak = Arc::downgrade(&core);
+            let mut stop = self.stop.subscribe();
+            tasks.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(blobs.every());
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        r = stop.wait_for(|s| *s) => {
+                            drop(r);
+                            break;
+                        }
+                    }
+                    let Some(core) = weak.upgrade() else { break };
+                    match crate::blobs::maintain(&core, &blobs).await {
+                        Ok(r) if r.evicted > 0 || r.backed_up > 0 => info!(
+                            evicted = r.evicted,
+                            evicted_bytes = r.evicted_bytes,
+                            backed_up = r.backed_up,
+                            kept = r.kept,
+                            blobs = r.blobs,
+                            "blob cache"
+                        ),
+                        Ok(_) => {}
+                        Err(e) => warn!(error = %e, "blob cache pass failed"),
+                    }
+                }
+            }));
+        }
         for meta in crate::api::all_metas(&core).await.unwrap_or_default() {
             if meta.removing {
                 spawn_removal(core.clone(), meta.account.clone());

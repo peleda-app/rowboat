@@ -254,6 +254,20 @@ impl FakeGmail {
         st.modify(key, &add, &remove);
     }
 
+    pub(crate) fn set_raw(&self, id: &str, raw: &[u8]) {
+        let mut st = self.state.lock().unwrap();
+        let key = st.find(id).expect("message exists");
+        if let Some(m) = st.msgs.get_mut(&key) {
+            m.raw = raw.to_vec();
+        }
+    }
+
+    pub(crate) fn remove(&self, id: &str) {
+        let mut st = self.state.lock().unwrap();
+        let key = st.find(id).expect("message exists");
+        st.delete(key);
+    }
+
     pub(crate) fn requests(&self) -> Vec<String> {
         self.state.lock().unwrap().requests.clone()
     }

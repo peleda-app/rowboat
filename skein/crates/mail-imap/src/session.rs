@@ -8,10 +8,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use skein_core::{
-    CommandBody, Flags, ItemRef, MailCapabilities, MailboxInfo, MailboxRole, Timestamp,
+    BlobHash, CommandBody, Flags, ItemRef, MailCapabilities, MailboxInfo, MailboxRole, Timestamp,
 };
 use skein_mail::{
-    Cursor, MailChange, MailError, MailSession, MailboxChanges, RawMessage, WriteOutcome,
+    Cursor, MailChange, MailError, MailSession, MailboxChanges, RawMessage, Refetched, WriteOutcome,
 };
 
 use crate::cursor::{CursorState, Snapshot};
@@ -431,7 +431,7 @@ impl ImapSession {
         })
     }
 
-    async fn fetch_inner(
+    pub(crate) async fn fetch_inner(
         &mut self,
         mailbox: &str,
         items: &[ItemRef],
@@ -554,6 +554,17 @@ impl MailSession for ImapSession {
         if matches!(result, Ok(WriteOutcome::Uncertain)) {
             self.broken = true;
         }
+        self.settle(result)
+    }
+
+    async fn refetch(
+        &mut self,
+        mailbox: &str,
+        item: &ItemRef,
+        expected: &BlobHash,
+    ) -> Result<Refetched, MailError> {
+        self.check()?;
+        let result = self.refetch_inner(mailbox, item, expected).await;
         self.settle(result)
     }
 

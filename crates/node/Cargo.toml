@@ -113,6 +113,7 @@ proptest.workspace = true
 rowboat-push-send = { workspace = true, features = ["testing"] }
 rowboat-push-send-null.workspace = true
 tempfile.workspace = true
+skein-storage-memory.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "net", "io-util"] }
 tracing-subscriber.workspace = true
 
@@ -150,6 +151,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "activity"
+required-features = ["testing"]
+
+[[test]]
+name = "blobs"
 required-features = ["testing"]
 
 [lints]

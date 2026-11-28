@@ -163,6 +163,19 @@ const FLAGGED_JSON: &str = r#""\\Flagged""#;
 /// Most address suggestions any call returns.
 pub const MAX_SUGGESTIONS: usize = 50;
 
+/// Where a message sits on its provider, by the ids a refetch names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefetchSource {
+    /// The account.
+    pub account: String,
+    /// The mailbox id.
+    pub mailbox: String,
+    /// The provider's item id.
+    pub item_id: String,
+    /// The IMAP UID, where the provider has one.
+    pub uid: Option<u32>,
+}
+
 /// Narrows message, thread and search reads. Every field left `None` matches everything.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
@@ -1418,6 +1431,28 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Every place a message whose original is `blob` sits, in any account, in account, mailbox
+    /// and item order: where a refetch can download it again.
+    pub fn refetch_sources(&self, blob: &str) -> Result<Vec<RefetchSource>, StoreError> {
+        let conn = self.reader();
+        let mut q = conn.prepare_cached(
+            "SELECT b.account, b.mailbox, b.item_id, b.uid FROM memberships b
+             JOIN messages m ON m.id = b.message
+             WHERE m.blob = ?1 ORDER BY b.account, b.mailbox, b.item_id LIMIT 64",
+        )?;
+        let rows = q.query_map(params![blob], |r| {
+            Ok(RefetchSource {
+                account: r.get(0)?,
+                mailbox: r.get(1)?,
+                item_id: r.get(2)?,
+                uid: r
+                    .get::<_, Option<i64>>(3)?
+                    .and_then(|u| u32::try_from(u).ok()),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Whether any account stores the message or object whose original is `blob`.
     pub fn knows_blob(&self, blob: &str) -> Result<bool, StoreError> {
         let conn = self.reader();
@@ -1881,6 +1916,35 @@ pub(crate) mod tests {
         assert!(store.messages("box", None, None, 10).unwrap().is_empty());
         let fts = crate::search::fts_query("tomatoes").unwrap();
         assert!(store.search("box", &fts, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refetch_sources_name_every_place_of_a_blob() {
+        let (_d, store) = temp_store();
+        let plain = fixture("plain.eml");
+        apply(
+            &store,
+            &[
+                (&added(1, "INBOX", "1", &plain), Some(&plain)),
+                (&added(2, "Archive", "7", &plain), Some(&plain)),
+            ],
+        );
+        let blob = BlobHash::of(&plain).to_string();
+        let sources = store.refetch_sources(&blob).unwrap();
+        let places: Vec<(&str, &str, &str)> = sources
+            .iter()
+            .map(|s| (s.account.as_str(), s.mailbox.as_str(), s.item_id.as_str()))
+            .collect();
+        assert_eq!(places, [("box", "Archive", "7"), ("box", "INBOX", "1")]);
+        assert!(
+            store
+                .refetch_sources(&BlobHash::of(b"other").to_string())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.refetch_sources("' OR 1=1 --").unwrap().is_empty());
+        store.forget_account("box").unwrap();
+        assert!(store.refetch_sources(&blob).unwrap().is_empty());
     }
 
     fn mailbox(seq: u64, id: &str, role: skein_core::MailboxRole) -> Event {

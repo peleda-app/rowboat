@@ -3,8 +3,8 @@
 use async_imap::imap_proto::{RequestId, Response, ResponseCode, Status};
 use bytes::Bytes;
 use futures::TryStreamExt;
-use skein_core::{CommandBody, Flags, ItemRef, MailCapabilities, MailboxRole, Timestamp};
-use skein_mail::{MailError, WriteOutcome, basic_capabilities};
+use skein_core::{BlobHash, CommandBody, Flags, ItemRef, MailCapabilities, MailboxRole, Timestamp};
+use skein_mail::{MailError, Refetched, WriteOutcome, basic_capabilities, verify_refetch};
 use tokio::io::AsyncWriteExt;
 
 use crate::session::ImapSession;
@@ -132,8 +132,16 @@ impl ImapSession {
                 received_at,
                 ..
             } => self.append(mailbox, flags, *received_at, content).await,
-            CommandBody::Refetch { .. }
-            | CommandBody::Send { .. }
+            CommandBody::Refetch {
+                mailbox,
+                item,
+                blob: Some(blob),
+            } => self
+                .refetch_inner(mailbox, item, blob)
+                .await
+                .map(|r| r.outcome()),
+            CommandBody::Refetch { blob: None, .. } => failed("missing_hash"),
+            CommandBody::Send { .. }
             | CommandBody::PutObject { .. }
             | CommandBody::DeleteObject { .. }
             | CommandBody::RespondObject { .. }
@@ -146,6 +154,21 @@ impl ImapSession {
             "imap write"
         );
         outcome
+    }
+
+    /// Downloads one message again by its UID, under the UIDVALIDITY its id names, and keeps
+    /// it only when it hashes to `expected`.
+    pub(crate) async fn refetch_inner(
+        &mut self,
+        mailbox: &str,
+        item: &ItemRef,
+        expected: &BlobHash,
+    ) -> Result<Refetched, MailError> {
+        match self.fetch_inner(mailbox, std::slice::from_ref(item)).await {
+            Ok(raw) => Ok(verify_refetch(raw, item, expected)),
+            Err(MailError::MailboxNotFound) => Ok(Refetched::Gone),
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) async fn capabilities_inner(&mut self) -> Result<MailCapabilities, MailError> {
@@ -179,6 +202,7 @@ impl ImapSession {
         caps.trash = self.trash.is_some() && (self.caps.moves || self.caps.uidplus);
         caps.append_received_at = true;
         caps.mailboxes = true;
+        caps.refetch = true;
         caps.labels = self.caps.gmail;
         Ok(caps)
     }

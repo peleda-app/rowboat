@@ -18,7 +18,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::{
     Changed, Cursor, MailChange, MailError, MailProvider, MailSession, MailWatch, MailboxChanges,
-    RawMessage, WriteOutcome,
+    RawMessage, Refetched, WriteOutcome,
 };
 
 /// Changes a server behind the provider's back.
@@ -54,6 +54,7 @@ struct State {
     waiting: u64,
     fetched: u64,
     next_validity: u32,
+    no_refetch: bool,
 }
 
 /// An in-memory mail server and its provider.
@@ -166,6 +167,22 @@ impl FakeMail {
         }
         drop(st);
         self.notify.notify_waiters();
+    }
+
+    /// Whether sessions claim and carry out `refetch` (on by default).
+    pub fn set_refetch(&self, on: bool) {
+        self.state.lock().unwrap().no_refetch = !on;
+    }
+
+    /// Replaces the bytes the server holds under the message whose bytes are `bytes`, keeping its
+    /// id, as a provider that changed a message behind the journal's back would.
+    pub fn swap_bytes(&self, mailbox: &str, bytes: &[u8], with: &[u8]) {
+        let mut st = self.state.lock().unwrap();
+        let mbox = st.boxes.get_mut(mailbox).expect("mailbox exists");
+        let uid = Self::find(mbox, bytes).expect("message exists");
+        if let Some(m) = mbox.msgs.get_mut(&uid) {
+            m.0 = Bytes::copy_from_slice(with);
+        }
     }
 
     fn take_failure(&self) -> Result<(), MailError> {
@@ -637,6 +654,18 @@ impl MailSession for FakeSession {
         Ok(outcome)
     }
 
+    async fn refetch(
+        &mut self,
+        mailbox: &str,
+        item: &ItemRef,
+        expected: &skein_core::BlobHash,
+    ) -> Result<Refetched, MailError> {
+        if self.fake.state.lock().unwrap().no_refetch {
+            return Ok(Refetched::Unsupported);
+        }
+        crate::refetch_by_fetch(self, mailbox, item, expected).await
+    }
+
     async fn capabilities(&mut self) -> Result<MailCapabilities, MailError> {
         let mut caps = crate::basic_capabilities();
         caps.system_flags.push("\\Deleted".into());
@@ -646,6 +675,7 @@ impl MailSession for FakeSession {
         caps.copy = true;
         caps.append_received_at = true;
         caps.mailboxes = true;
+        caps.refetch = !self.fake.state.lock().unwrap().no_refetch;
         Ok(caps)
     }
 
@@ -891,8 +921,9 @@ async fn applied(session: &mut Box<dyn MailSession>, command: CommandBody, what:
 /// The write half of the [`MailSession`] contract, as far as the provider's
 /// [`MailSession::capabilities`] claim, against a server that `control` can change. `mailbox` and
 /// `other` must exist (they need not be empty); `label` names an existing label to add and remove
-/// where the provider has labels. Messages it adds carry a unique subject and are removed again,
-/// so it can run against a shared test account.
+/// where the provider has labels; a provider claiming `refetch` downloads a message again by its id
+/// and refuses an expected hash its bytes do not have. Messages it adds carry a unique subject and
+/// are removed again, so it can run against a shared test account.
 pub async fn write_conformance(
     provider: Arc<dyn MailProvider>,
     control: Arc<dyn ServerControl>,
@@ -955,6 +986,27 @@ pub async fn write_conformance(
         .await;
         let now = find(&mut session, mailbox, &unique(&run, 1)).await.unwrap();
         assert!(now.flags.contains("$Forwarded"), "{:?}", now.flags);
+    }
+
+    if caps.refetch {
+        let original = unique(&run, 1);
+        let expected = skein_core::BlobHash::of(&original);
+        assert_eq!(
+            session
+                .refetch(mailbox, &one.item, &expected)
+                .await
+                .unwrap(),
+            Refetched::Bytes(Bytes::from(original.clone())),
+            "a message is downloaded again by its id"
+        );
+        assert_eq!(
+            session
+                .refetch(mailbox, &one.item, &skein_core::BlobHash::of(b"other"))
+                .await
+                .unwrap(),
+            Refetched::Mismatch,
+            "bytes that do not hash to the expected value are refused"
+        );
     }
 
     let two = find(&mut session, mailbox, &unique(&run, 2)).await.unwrap();

@@ -162,7 +162,9 @@ fn fields_ok(body: &CommandBody) -> Result<(), SubmitError> {
             ids.push(mailbox);
             flags.push(f);
         }
-        CommandBody::Refetch { mailbox, item: i } => {
+        CommandBody::Refetch {
+            mailbox, item: i, ..
+        } => {
             ids.push(mailbox);
             item = Some(i);
         }

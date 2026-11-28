@@ -32,10 +32,10 @@ use base64::Engine;
 use bytes::Bytes;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use skein_core::{CommandBody, Credentials, ItemRef, MailCapabilities, MailboxInfo};
+use skein_core::{BlobHash, CommandBody, Credentials, ItemRef, MailCapabilities, MailboxInfo};
 use skein_mail::{
     Cursor, MailError, MailProvider, MailSession, MailWatch, MailboxChanges, PushTarget,
-    RawMessage, Subscription, WriteOutcome,
+    RawMessage, Refetched, Subscription, WriteOutcome,
 };
 use url::Url;
 
@@ -461,6 +461,15 @@ impl MailSession for GmailSession {
         write::apply(self, command, content).await
     }
 
+    async fn refetch(
+        &mut self,
+        mailbox: &str,
+        item: &ItemRef,
+        expected: &BlobHash,
+    ) -> Result<Refetched, MailError> {
+        write::refetch(self, mailbox, item, expected).await
+    }
+
     /// `\Flagged` and `\Seen` (Gmail refuses to add or remove `DRAFT` on a message and has no
     /// answered label), labels, trash, copy (adding the target's label) and user label
     /// management. `Append` cannot set an arbitrary received time and there are no keywords.
@@ -473,6 +482,7 @@ impl MailSession for GmailSession {
             copy: true,
             append_received_at: false,
             mailboxes: true,
+            refetch: true,
         })
     }
 

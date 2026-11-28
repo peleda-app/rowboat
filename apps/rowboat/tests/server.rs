@@ -420,6 +420,74 @@ async fn a_tenant_kept_in_a_bucket_is_sealed_there_and_restarts() {
     host.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_blob_bucket_holds_sealed_copies_and_goes_with_its_tenant() {
+    log();
+    use object_store::{ObjectStore, ObjectStoreExt};
+    let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
+    let fakes = FakeProviders::new();
+    seed(&fakes, "ada", 0, 2, "Tiered note").await;
+    let ada = desktop(&fakes, &endpoints).await;
+    let account = add(&ada, "ada").await;
+    let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut test_host = TestHost::new(&endpoints, &fakes);
+    let store = bucket.clone();
+    test_host.tenants.deps.backup = Some(Arc::new(move |id: &TenantId| {
+        let objects = skein_storage_s3::S3Objects::with_store(
+            store.clone(),
+            Some(&format!("blobs/tenants/{id}")),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Arc::new(objects) as Arc<dyn skein_storage::Objects>)
+    }));
+    test_host.tenants.deps.blob_cache = Some(rowboat_node::BlobCache::default());
+    let host = test_host.open();
+    let tenant = first_run(&host, &ada).await;
+    leads(&host, &tenant, &account).await;
+    let server = host.node(&tenant).await.unwrap();
+    shows(&*server.api(), &account, 2).await;
+    let report = server.maintain_blobs().await.unwrap().unwrap();
+    assert!(report.backed_up >= 2, "{report:?}");
+    assert_eq!(report.evicted, 0, "fresh blobs within the limits stay");
+
+    let keys = bucket_keys(&bucket).await;
+    assert!(
+        keys.len() as u64 >= 2
+            && keys.iter().all(
+                |k| k.starts_with(&format!("blobs/tenants/{tenant}/tenants/"))
+                    && k.contains("/blobs/")
+            ),
+        "only blobs go to the bucket: {keys:?}"
+    );
+    for k in &keys {
+        let path = object_store::path::Path::from(k.as_str());
+        let bytes = bucket.get(&path).await.unwrap().bytes().await.unwrap();
+        for needle in [b"Tiered note".as_slice(), b"ada@example.com", b"gardens"] {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "sealed in the bucket"
+            );
+        }
+    }
+    assert!(
+        files_under(&test_host.tenants.layout.node(&tenant)).len() > 1,
+        "the data directory keeps the store"
+    );
+    drop(server);
+    host.shutdown().await;
+    drop(host);
+
+    test_host
+        .tenants
+        .remove(&tenant, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        bucket_keys(&bucket).await.is_empty(),
+        "a removed tenant leaves no blob in the bucket"
+    );
+}
+
 async fn bucket_keys(bucket: &Arc<dyn object_store::ObjectStore>) -> Vec<String> {
     let mut keys = Vec::new();
     let mut listing = bucket.list(None);

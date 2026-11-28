@@ -555,6 +555,7 @@ async fn refetch_downloads_a_message_again() {
         CommandBody::Refetch {
             mailbox: "INBOX".into(),
             item: item.clone(),
+            blob: Some(skein_core::BlobHash::of(bytes)),
         },
     );
     storage.commands.submit(&tenant(), &cmd).await.unwrap();
@@ -580,6 +581,7 @@ async fn refetch_downloads_a_message_again() {
                 id: "9:9".into(),
                 uid: Some(9),
             },
+            blob: Some(skein_core::BlobHash::of(bytes)),
         },
     );
     storage.commands.submit(&tenant(), &gone).await.unwrap();
@@ -587,6 +589,68 @@ async fn refetch_downloads_a_message_again() {
         engine2.run_commands(&config, &fake).await.unwrap().failed,
         1
     );
+}
+
+#[tokio::test]
+async fn refetch_stores_only_the_bytes_the_journal_recorded() {
+    let (engine, storage) = single();
+    let fake = FakeMail::new();
+    let bytes = b"From: a@example.com\r\n\r\nthe original\r\n";
+    fake.add("INBOX", bytes, Flags::default()).await;
+    let acc = account("a");
+    let config = AccountConfig::new(tenant(), acc.clone());
+    engine.sync_account(&config, &fake).await.unwrap();
+    let item = all_events(&storage, &acc)
+        .await
+        .into_iter()
+        .find_map(|e| match e.body {
+            EventBody::MessageAdded { item, .. } => Some(item),
+            _ => None,
+        })
+        .unwrap();
+    let fresh = Storage::over(Arc::new(MemoryObjects::new()) as Arc<dyn Objects>);
+    let mut emptied = storage.clone();
+    emptied.blobs = fresh.blobs.clone();
+    let engine2 = engine_over(emptied, single_leases(), "n2");
+    let forged = b"From: a@example.com\r\n\r\nforged by the provider\r\n";
+    fake.swap_bytes("INBOX", bytes, forged);
+
+    let refetch = |blob| {
+        command(
+            &acc,
+            CommandBody::Refetch {
+                mailbox: "INBOX".into(),
+                item: item.clone(),
+                blob,
+            },
+        )
+    };
+    let mismatch = refetch(Some(skein_core::BlobHash::of(bytes)));
+    storage.commands.submit(&tenant(), &mismatch).await.unwrap();
+    let report = engine2.run_commands(&config, &fake).await.unwrap();
+    assert_eq!((report.applied, report.failed), (0, 1));
+    let missing = refetch(None);
+    storage.commands.submit(&tenant(), &missing).await.unwrap();
+    let report = engine2.run_commands(&config, &fake).await.unwrap();
+    assert_eq!((report.applied, report.failed), (0, 1));
+    for hash in [
+        skein_core::BlobHash::of(bytes),
+        skein_core::BlobHash::of(forged),
+    ] {
+        assert!(
+            fresh.blobs.get(&tenant(), &hash).await.unwrap().is_none(),
+            "nothing a refused refetch fetched is stored"
+        );
+    }
+    let reasons: Vec<String> = all_events(&storage, &acc)
+        .await
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::WriteFailed { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, ["hash_mismatch", "missing_hash"]);
 }
 
 #[tokio::test]

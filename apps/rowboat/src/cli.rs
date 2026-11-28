@@ -115,7 +115,7 @@ pub fn deps(config: &Config) -> anyhow::Result<Deps> {
         advertise: link.advertised()?,
         relays: link.relay_urls()?,
     });
-    let store: Option<crate::host::StoreFactory> = match &config.s3 {
+    let bucket: Option<crate::host::StoreFactory> = match &config.s3 {
         None => None,
         Some(s3) => {
             let access_key_id = std::env::var(&s3.access_key_id_env)
@@ -151,12 +151,21 @@ pub fn deps(config: &Config) -> anyhow::Result<Deps> {
             .map_err(|_| anyhow::anyhow!("tls.test_ca holds no certificate"))?,
         ),
     };
+    let plan = config.blob_plan();
+    let (store, backup) = match (plan.store, plan.backup) {
+        (true, _) => (bucket, None),
+        (_, true) => (None, bucket),
+        _ => (None, None),
+    };
+    let blob_cache = plan.cache;
     Ok(Deps {
         profile: rowboat_node::Profile::Server,
         providers: None,
         content: Arc::new(rinse_mail_direct::DirectContent::new()),
         net: Net::Iroh(settings),
         store,
+        backup,
+        blob_cache,
         roots,
         push_senders: push_senders(&config.notify)?,
     })

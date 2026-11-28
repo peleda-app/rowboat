@@ -9,7 +9,7 @@ use bytes::Bytes;
 use skein_core::tls::testing::TestCa;
 use skein_core::{BlobHash, CommandBody, Credentials, Flags, ItemRef, MailboxRole, Timestamp};
 use skein_mail::testing::{ServerControl, conformance};
-use skein_mail::{MailChange, MailError, MailProvider, WriteOutcome};
+use skein_mail::{MailChange, MailError, MailProvider, Refetched, WriteOutcome};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -1306,15 +1306,119 @@ async fn applies_flags_moves_deletes_and_appends() {
                 &CommandBody::Refetch {
                     mailbox: "INBOX".into(),
                     item: items[0].clone(),
+                    blob: None,
                 },
                 None
             )
             .await
             .unwrap(),
         WriteOutcome::Failed {
-            reason: "unsupported".into()
+            reason: "missing_hash".into()
         }
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refetches_by_uid_and_refuses_other_bytes() {
+    for caps in [BARE, FULL, GMAIL] {
+        let fake = Fake::start(caps).await;
+        let first = b"Subject: one\r\n\r\nfirst\r\n";
+        let second = b"Subject: two\r\n\r\nsecond\r\n";
+        fake.add("INBOX", first, Flags::default()).await;
+        fake.add("INBOX", second, Flags::default()).await;
+        let items = listed(&fake, "INBOX").await;
+        let mut session = fake.provider().connect().await.unwrap();
+        assert!(session.capabilities().await.unwrap().refetch);
+
+        assert_eq!(
+            session
+                .refetch("INBOX", &items[0], &BlobHash::of(first))
+                .await
+                .unwrap(),
+            Refetched::Bytes(Bytes::from_static(first))
+        );
+        assert_eq!(
+            session
+                .refetch("INBOX", &items[1], &BlobHash::of(first))
+                .await
+                .unwrap(),
+            Refetched::Mismatch,
+            "another message's bytes under the asked id are refused"
+        );
+        assert_eq!(
+            session
+                .apply(
+                    &CommandBody::Refetch {
+                        mailbox: "INBOX".into(),
+                        item: items[1].clone(),
+                        blob: Some(BlobHash::of(second)),
+                    },
+                    None
+                )
+                .await
+                .unwrap(),
+            WriteOutcome::Applied
+        );
+        assert_eq!(
+            session
+                .apply(
+                    &CommandBody::Refetch {
+                        mailbox: "INBOX".into(),
+                        item: items[1].clone(),
+                        blob: Some(BlobHash::of(first)),
+                    },
+                    None
+                )
+                .await
+                .unwrap(),
+            WriteOutcome::Failed {
+                reason: "hash_mismatch".into()
+            }
+        );
+
+        let stale = ItemRef {
+            id: format!("999:{}", items[0].uid.unwrap()),
+            uid: items[0].uid,
+        };
+        assert_eq!(
+            session
+                .refetch("INBOX", &stale, &BlobHash::of(first))
+                .await
+                .unwrap(),
+            Refetched::Gone,
+            "a UID of another UIDVALIDITY is never fetched"
+        );
+        assert_eq!(
+            session
+                .refetch("Nowhere", &items[0], &BlobHash::of(first))
+                .await
+                .unwrap(),
+            Refetched::Gone
+        );
+
+        fake.with_folder("INBOX", |folder, _| folder.messages.retain(|m| m.uid != 1));
+        assert_eq!(
+            session
+                .refetch("INBOX", &items[0], &BlobHash::of(first))
+                .await
+                .unwrap(),
+            Refetched::Gone,
+            "an expunged message is gone"
+        );
+        fake.with_folder("INBOX", |folder, _| {
+            if let Some(m) = folder.messages.iter_mut().find(|m| m.uid == 2) {
+                m.raw = b"Subject: two\r\n\r\nchanged\r\n".to_vec();
+            }
+        });
+        assert_eq!(
+            session
+                .refetch("INBOX", &items[1], &BlobHash::of(second))
+                .await
+                .unwrap(),
+            Refetched::Mismatch,
+            "a server that changed a message's bytes is refused"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

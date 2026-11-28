@@ -24,8 +24,22 @@ enabled = false
 # gmail_topic = "projects/my-project/topics/rowboat-gmail"
 # gmail_token_env = "ROWBOAT_GMAIL_PUSH_TOKEN"
 
-# Keep tenants' objects in a bucket instead of data_dir (sealed exactly as on disk).
+# Message bodies and attachments (blobs) are a cache per tenant: past max_gib the least recently
+# used go first, and blobs unused for max_age_days go too, but only blobs that come back: held by
+# the [s3] bucket with role = "blobs", or downloaded again from the provider by their id (checked
+# against the hash the journal recorded). A message deleted on the provider is gone once its cached
+# copy expires, unless the bucket keeps it. Off when the bucket is the store (role = "store").
+[blobs]
+cache = true
+max_gib = 8
+max_age_days = 90
+every_minutes = 10
+
+# A bucket, sealed exactly as on disk so it sees only ciphertext. role = "store" keeps every
+# object of a tenant there instead of data_dir; role = "blobs" keeps data_dir and copies every
+# blob to the bucket, so blobs survive the cache and devices read them through the server.
 # [s3]
+# role = "blobs"
 # endpoint = "https://s3.example.org"
 # bucket = "rowboat"
 # region = "us-east-1"
