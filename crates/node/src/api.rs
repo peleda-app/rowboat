@@ -16,16 +16,13 @@ use crate::errors;
 use crate::overlay::Expect as Change;
 use crate::providers;
 use crate::random;
-use crate::records::{self, AccountMeta, DraftRecord};
+use crate::records::{self, AccountMeta};
+use rowboat_sync::drafts::DraftEntry;
 
 pub(crate) struct Api(pub Arc<Core>);
 
 fn meta_path(account: &AccountId) -> String {
     format!("rowboat/accounts/{account}")
-}
-
-fn draft_key(id: &str) -> ObjectKey {
-    ObjectKey::parse(&format!("system/drafts/{id}")).expect("ULIDs are valid segments")
 }
 
 fn skein_id(account: &AccountId) -> Result<skein_core::AccountId, NodeError> {
@@ -106,53 +103,147 @@ pub(crate) async fn delete_meta(core: &Core, account: &AccountId) -> Result<(), 
         .map_err(errors::storage)
 }
 
-async fn draft_records(core: &Core) -> Result<Vec<DraftRecord>, NodeError> {
-    let prefix = ObjectKey::parse("system/drafts").expect("constant");
-    let keys = core
-        .objects
-        .list(&prefix, None, MAX_DRAFTS * 2)
-        .await
-        .map_err(errors::storage)?;
-    let mut out = Vec::new();
-    for key in keys {
-        if let Some((bytes, _)) = core.objects.get(&key).await.map_err(errors::storage)?
-            && let Ok(r) = records::decode_draft_record(&bytes)
+const LEGACY_DRAFTS: &str = "system/drafts";
+
+/// A draft this node knows: from the index of an account it reads, or its own newer save.
+pub(crate) struct Known {
+    pub account: AccountId,
+    pub entry: DraftEntry,
+}
+
+fn draft_err(e: rowboat_sync::SyncError) -> NodeError {
+    match e {
+        rowboat_sync::SyncError::Malformed => NodeError::InvalidInput,
+        rowboat_sync::SyncError::Conflict => NodeError::Busy,
+        e => crate::sync::err(e),
+    }
+}
+
+fn next_revision(core: &Core, base: u64) -> u64 {
+    u64::try_from(core.clock.now_ms())
+        .unwrap_or(0)
+        .max(base.saturating_add(1))
+}
+
+/// Every draft this node knows by id: the index of each account it reads, with its own saves
+/// the index does not cover yet.
+pub(crate) async fn known_drafts(core: &Core) -> Result<BTreeMap<String, Known>, NodeError> {
+    migrate_legacy_drafts(core).await?;
+    let r = core.replication()?;
+    let mut out: BTreeMap<String, Known> = BTreeMap::new();
+    for meta in all_metas(core).await? {
+        if meta.removing || core.group.check(&meta.account, None).is_err() {
+            continue;
+        }
+        for entry in r
+            .draft_entries(&skein_id(&meta.account)?)
+            .await
+            .map_err(draft_err)?
         {
-            out.push(r);
+            let newer = out
+                .get(&entry.id)
+                .is_none_or(|k| k.entry.revision < entry.revision);
+            if newer {
+                out.insert(
+                    entry.id.clone(),
+                    Known {
+                        account: meta.account.clone(),
+                        entry,
+                    },
+                );
+            }
+        }
+    }
+    for local in r.local_drafts().await.map_err(draft_err)? {
+        let Ok(account) = AccountId::new(local.account.clone()) else {
+            continue;
+        };
+        if core.group.check(&account, None).is_err() {
+            continue;
+        }
+        let newer = out
+            .get(&local.entry.id)
+            .is_none_or(|k| k.entry.revision < local.entry.revision);
+        if newer {
+            out.insert(
+                local.entry.id.clone(),
+                Known {
+                    account,
+                    entry: local.entry,
+                },
+            );
         }
     }
     Ok(out)
 }
 
-async fn put_draft(core: &Core, record: &DraftRecord) -> Result<(), NodeError> {
-    let id = record.draft.id.as_ref().ok_or(NodeError::Internal)?;
-    core.objects
-        .put(
-            &draft_key(id.as_str()),
-            Bytes::from(records::encode_draft_record(record)),
-            Expect::Any,
-        )
+/// Seals `draft` (id and revision set) and saves it through the account's owner.
+async fn put_sealed(core: &Core, draft: &Draft, sending: Option<String>) -> Result<(), NodeError> {
+    let m = core.group.membership()?;
+    let account = skein_id(&draft.account)?;
+    let (entry, body) =
+        rowboat_sync::drafts::seal(&m, &account, draft, core.clock.now_ms(), sending)
+            .map_err(draft_err)?;
+    core.replication()?
+        .save_draft(&account, entry, Some(Bytes::from(body)))
+        .await
+        .map_err(draft_err)
+}
+
+async fn put_entry(core: &Core, account: &AccountId, entry: DraftEntry) -> Result<(), NodeError> {
+    core.replication()?
+        .save_draft(&skein_id(account)?, entry, None)
+        .await
+        .map_err(draft_err)
+}
+
+/// Drafts a phase 1 build kept in the node's own objects go through the owner once.
+async fn migrate_legacy_drafts(core: &Core) -> Result<(), NodeError> {
+    let prefix = ObjectKey::parse(LEGACY_DRAFTS).expect("constant");
+    let keys = core
+        .objects
+        .list(&prefix, None, MAX_DRAFTS * 2)
         .await
         .map_err(errors::storage)?;
+    for key in keys {
+        if let Some((bytes, _)) = core.objects.get(&key).await.map_err(errors::storage)?
+            && let Ok(mut r) = records::decode_draft_record(&bytes)
+            && r.sending.is_none()
+            && core.group.check(&r.draft.account, None).is_ok()
+        {
+            r.draft.revision = next_revision(core, 0);
+            if let Err(e) = put_sealed(core, &r.draft, None).await {
+                tracing::warn!(error = %e, "a phase 1 draft could not be moved");
+                continue;
+            }
+        }
+        core.objects
+            .delete(&key, Expect::Any)
+            .await
+            .map_err(errors::storage)?;
+    }
     Ok(())
 }
 
-/// A send settled: its draft goes away when sent, comes back when it failed.
+/// A send settled: the draft waiting behind it goes away on every node when sent, and comes back
+/// on every node when it failed.
 pub(crate) async fn settle_draft(core: &Core, command: &str, sent: bool) -> Result<(), NodeError> {
-    for mut r in draft_records(core).await? {
-        if r.sending.as_deref() != Some(command) {
+    for (id, k) in known_drafts(core).await? {
+        if k.entry.deleted || k.entry.sending.as_deref() != Some(command) {
             continue;
         }
-        let id = r.draft.id.clone().ok_or(NodeError::Internal)?;
-        if sent {
-            core.objects
-                .delete(&draft_key(id.as_str()), Expect::Any)
-                .await
-                .map_err(errors::storage)?;
+        let revision = next_revision(core, k.entry.revision);
+        let entry = if sent {
+            DraftEntry::tombstone(&id, revision, core.clock.now_ms())
         } else {
-            r.sending = None;
-            put_draft(core, &r).await?;
-        }
+            DraftEntry {
+                revision,
+                sending: None,
+                updated_at: core.clock.now_ms(),
+                ..k.entry
+            }
+        };
+        put_entry(core, &k.account, entry).await?;
     }
     Ok(())
 }
@@ -496,6 +587,16 @@ impl Api {
     }
 }
 
+impl Api {
+    fn unlocked(&self) -> Result<(), NodeError> {
+        let core = self.core();
+        match core.group.membership() {
+            Ok(m) if core.group.lost.locked(&m) => Err(NodeError::MembershipLocked),
+            _ => Ok(()),
+        }
+    }
+}
+
 type CommandBodyFn = Box<dyn Fn(&str, Vec<ItemRef>) -> CommandBody + Send + Sync>;
 
 fn file_size(path: &std::path::Path) -> u64 {
@@ -532,6 +633,7 @@ impl NodeApi for Api {
         setup: AccountSetup,
         secret: Secret,
     ) -> Result<AccountId, NodeError> {
+        self.unlocked()?;
         check::setup(&setup)?;
         check::password(&secret)?;
         let core = self.core();
@@ -586,6 +688,7 @@ impl NodeApi for Api {
     }
 
     async fn update_password(&self, account: &AccountId, secret: Secret) -> Result<(), NodeError> {
+        self.unlocked()?;
         let meta = self
             .meta_for(account, Some(CommandClass::AccountPassword))
             .await?;
@@ -617,6 +720,7 @@ impl NodeApi for Api {
         account: &AccountId,
         patch: AccountPatch,
     ) -> Result<(), NodeError> {
+        self.unlocked()?;
         let mut meta = self
             .meta_for(account, Some(CommandClass::AccountUpdate))
             .await?;
@@ -657,6 +761,7 @@ impl NodeApi for Api {
     }
 
     async fn remove_account(&self, account: &AccountId) -> Result<(), NodeError> {
+        self.unlocked()?;
         let mut meta = self
             .meta_for(account, Some(CommandClass::AccountRemove))
             .await?;
@@ -689,6 +794,7 @@ impl NodeApi for Api {
     }
 
     async fn list_accounts(&self) -> Result<Vec<AccountInfo>, NodeError> {
+        self.unlocked()?;
         let core = self.core();
         let rows = db(&core.store, |s| s.accounts()).await?;
         let mut out = Vec::new();
@@ -738,6 +844,7 @@ impl NodeApi for Api {
     }
 
     async fn sync_now(&self, account: Option<&AccountId>) -> Result<(), NodeError> {
+        self.unlocked()?;
         for a in self.accounts_of(account).await? {
             if self
                 .core()
@@ -754,6 +861,7 @@ impl NodeApi for Api {
     }
 
     async fn list_mailboxes(&self, account: &AccountId) -> Result<Vec<MailboxInfo>, NodeError> {
+        self.unlocked()?;
         self.meta(account).await?;
         Ok(self
             .mailboxes(account)
@@ -773,6 +881,7 @@ impl NodeApi for Api {
     }
 
     async fn list_threads(&self, query: ListQuery) -> Result<Page<ThreadSummary>, NodeError> {
+        self.unlocked()?;
         check::list(&query)?;
         let position = query.cursor.as_ref().map(cursor::decode).transpose()?;
         let accounts = self.accounts_of(query.scope.account()).await?;
@@ -846,6 +955,7 @@ impl NodeApi for Api {
         account: &AccountId,
         thread: ThreadId,
     ) -> Result<ThreadDetail, NodeError> {
+        self.unlocked()?;
         self.meta(account).await?;
         let name = account.to_string();
         let messages = db(&self.core().store, move |s| {
@@ -886,6 +996,7 @@ impl NodeApi for Api {
     }
 
     async fn list_messages(&self, query: ListQuery) -> Result<Page<Envelope>, NodeError> {
+        self.unlocked()?;
         check::list(&query)?;
         let position = query.cursor.as_ref().map(cursor::decode).transpose()?;
         let accounts = self.accounts_of(query.scope.account()).await?;
@@ -940,6 +1051,7 @@ impl NodeApi for Api {
         account: &AccountId,
         message: &MessageId,
     ) -> Result<MessageDetail, NodeError> {
+        self.unlocked()?;
         self.meta(account).await?;
         let name = account.to_string();
         let id = message.to_string();
@@ -982,6 +1094,7 @@ impl NodeApi for Api {
         account: &AccountId,
         message: &MessageId,
     ) -> Result<Bytes, NodeError> {
+        self.unlocked()?;
         self.meta(account).await?;
         let name = account.to_string();
         let id = message.to_string();
@@ -1003,6 +1116,7 @@ impl NodeApi for Api {
     }
 
     async fn set_read(&self, targets: Targets, read: bool) -> Result<Queued, NodeError> {
+        self.unlocked()?;
         let resolved = self.resolve(&targets, CommandClass::Flags).await?;
         let seen = Flags::new(["\\Seen"]);
         self.queue(resolved, move |_, _| {
@@ -1024,6 +1138,7 @@ impl NodeApi for Api {
     }
 
     async fn set_flagged(&self, targets: Targets, flagged: bool) -> Result<Queued, NodeError> {
+        self.unlocked()?;
         let resolved = self.resolve(&targets, CommandClass::Flags).await?;
         let flag = Flags::new(["\\Flagged"]);
         self.queue(resolved, move |_, _| {
@@ -1053,6 +1168,7 @@ impl NodeApi for Api {
     }
 
     async fn move_to(&self, targets: Targets, mailbox: &MailboxId) -> Result<Queued, NodeError> {
+        self.unlocked()?;
         check::targets_of_one_account(&targets)?;
         let account = targets.0[0].account.clone();
         self.meta_for(&account, Some(CommandClass::Move)).await?;
@@ -1086,6 +1202,7 @@ impl NodeApi for Api {
     }
 
     async fn archive(&self, targets: Targets) -> Result<Queued, NodeError> {
+        self.unlocked()?;
         check::targets(&targets)?;
         let mut archives: BTreeMap<AccountId, MailboxId> = BTreeMap::new();
         for t in &targets.0 {
@@ -1123,6 +1240,7 @@ impl NodeApi for Api {
     }
 
     async fn delete(&self, targets: Targets, permanent: bool) -> Result<Queued, NodeError> {
+        self.unlocked()?;
         check::targets(&targets)?;
         let class = if permanent {
             CommandClass::DeleteForever
@@ -1171,98 +1289,105 @@ impl NodeApi for Api {
     }
 
     async fn save_draft(&self, mut draft: Draft) -> Result<DraftId, NodeError> {
+        self.unlocked()?;
         check::draft(&draft)?;
         self.meta_for(&draft.account, Some(CommandClass::Draft))
             .await?;
         let core = self.core();
-        let existing = draft_records(core).await?;
+        let known = known_drafts(core).await?;
+        let live = known
+            .values()
+            .filter(|k| k.account == draft.account && !k.entry.deleted && k.entry.sending.is_none())
+            .count();
         let id = match &draft.id {
-            Some(id) => {
-                if let Some(r) = existing.iter().find(|r| r.draft.id.as_ref() == Some(id))
-                    && r.sending.is_some()
-                {
-                    return Err(NodeError::Busy);
-                }
-                id.clone()
-            }
+            Some(id) => id.clone(),
+            None => DraftId::new(skein_core::CommandId::generate().to_string())?,
+        };
+        let base = match known.get(id.as_str()) {
+            Some(k) if k.account != draft.account => return Err(NodeError::InvalidInput),
+            Some(k) if k.entry.deleted => return Err(NodeError::NotFound),
+            Some(k) if k.entry.sending.is_some() => return Err(NodeError::Busy),
+            Some(k) => k.entry.revision,
             None => {
-                if existing.len() >= MAX_DRAFTS {
+                if live >= MAX_DRAFTS {
                     return Err(NodeError::QuotaFull);
                 }
-                DraftId::new(skein_core::CommandId::generate().to_string())?
+                0
             }
         };
         draft.id = Some(id.clone());
-        put_draft(
-            core,
-            &DraftRecord {
-                v: records::FORMAT,
-                updated_at: core.clock.now_ms(),
-                sending: None,
-                draft,
-            },
-        )
-        .await?;
+        draft.revision = next_revision(core, base);
+        put_sealed(core, &draft, None).await?;
         Ok(id)
     }
 
     async fn list_drafts(&self) -> Result<Vec<DraftSummary>, NodeError> {
-        let mut out: Vec<DraftSummary> = draft_records(self.core())
-            .await?
-            .into_iter()
-            .filter(|r| r.sending.is_none())
-            .filter_map(|r| {
-                let d = r.draft;
-                Some(DraftSummary {
-                    id: d.id?,
-                    account: d.account,
-                    subject: d.subject,
-                    recipients: (d.to.len() + d.cc.len() + d.bcc.len()) as u32,
-                    attachments: d.attachments.len() as u32,
-                    updated_at: r.updated_at,
-                })
-            })
-            .collect();
+        self.unlocked()?;
+        let core = self.core();
+        let m = core.group.membership()?;
+        let mut out = Vec::new();
+        for (id, k) in known_drafts(core).await? {
+            if k.entry.deleted || k.entry.sending.is_some() {
+                continue;
+            }
+            let Ok(summary) =
+                rowboat_sync::drafts::open_summary(&m, &skein_id(&k.account)?, &k.entry)
+            else {
+                continue;
+            };
+            out.push(DraftSummary {
+                id: DraftId::new(id)?,
+                account: k.account,
+                subject: summary.subject,
+                recipients: summary.recipients,
+                attachments: summary.attachments,
+                updated_at: k.entry.updated_at,
+                revision: k.entry.revision,
+            });
+        }
         out.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
         Ok(out)
     }
 
     async fn get_draft(&self, id: &DraftId) -> Result<Draft, NodeError> {
+        self.unlocked()?;
         let core = self.core();
-        let Some((bytes, _)) = core
-            .objects
-            .get(&draft_key(id.as_str()))
-            .await
-            .map_err(errors::storage)?
+        let known = known_drafts(core).await?;
+        let Some(k) = known
+            .get(id.as_str())
+            .filter(|k| !k.entry.deleted && k.entry.sending.is_none())
         else {
             return Err(NodeError::NotFound);
         };
-        let r = records::decode_draft_record(&bytes).map_err(|_| NodeError::Storage)?;
-        if r.sending.is_some() {
-            return Err(NodeError::NotFound);
-        }
-        Ok(r.draft)
+        let account = skein_id(&k.account)?;
+        let bytes = core
+            .replication()?
+            .draft_body(&account, &k.entry)
+            .await
+            .map_err(draft_err)?;
+        let m = core.group.membership()?;
+        rowboat_sync::drafts::open(&m, &account, &k.entry, &bytes).map_err(|_| NodeError::Storage)
     }
 
     async fn delete_draft(&self, id: &DraftId) -> Result<bool, NodeError> {
+        self.unlocked()?;
         let core = self.core();
-        let key = draft_key(id.as_str());
-        let exists = core
-            .objects
-            .get(&key)
-            .await
-            .map_err(errors::storage)?
-            .is_some();
-        if exists {
-            core.objects
-                .delete(&key, Expect::Any)
-                .await
-                .map_err(errors::storage)?;
-        }
-        Ok(exists)
+        let known = known_drafts(core).await?;
+        let Some(k) = known.get(id.as_str()).filter(|k| !k.entry.deleted) else {
+            return Ok(false);
+        };
+        self.meta_for(&k.account, Some(CommandClass::Draft)).await?;
+        let entry = DraftEntry::tombstone(
+            id.as_str(),
+            next_revision(core, k.entry.revision),
+            core.clock.now_ms(),
+        );
+        put_entry(core, &k.account, entry).await?;
+        Ok(true)
     }
 
     async fn send(&self, mut draft: Draft) -> Result<SendQueued, NodeError> {
+        self.unlocked()?;
         check::sendable(&draft)?;
         let meta = self
             .meta_for(&draft.account, Some(CommandClass::Send))
@@ -1318,16 +1443,15 @@ impl NodeApi for Api {
         };
         draft.id = Some(draft_id.clone());
         let account = draft.account.clone();
-        put_draft(
-            core,
-            &DraftRecord {
-                v: records::FORMAT,
-                updated_at: core.clock.now_ms(),
-                sending: Some(command.to_string()),
-                draft,
-            },
-        )
-        .await?;
+        let base = known_drafts(core)
+            .await
+            .ok()
+            .and_then(|k| k.get(draft_id.as_str()).map(|k| k.entry.revision))
+            .unwrap_or(0);
+        draft.revision = next_revision(core, base);
+        if let Err(e) = put_sealed(core, &draft, Some(command.to_string())).await {
+            tracing::warn!(error = %e, "the draft of a queued send could not be kept");
+        }
         let due_at = created.0 + core.profile.timing().undo_ms.max(0);
         core.hub.send(NodeEvent::SendSettled {
             account: account.clone(),
@@ -1343,6 +1467,7 @@ impl NodeApi for Api {
     }
 
     async fn cancel_send(&self, account: &AccountId, command: &CommandId) -> Result<(), NodeError> {
+        self.unlocked()?;
         self.meta_for(account, Some(CommandClass::SendCancel))
             .await?;
         let core = self.core();
@@ -1353,13 +1478,6 @@ impl NodeApi for Api {
                 .cancel(&skein_id(account)?, &id)
                 .await
                 .map_err(crate::sync::err)?;
-            core.sends.remove(command.as_str());
-            settle_draft(core, command.as_str(), false).await?;
-            core.hub.send(NodeEvent::CommandSettled {
-                account: account.clone(),
-                command: command.clone(),
-                outcome: CommandOutcome::Cancelled,
-            });
             return Ok(());
         }
         cancel_command(&core.storage, &core.tenant, &skein_id(account)?, &id)
@@ -1376,6 +1494,7 @@ impl NodeApi for Api {
     }
 
     async fn outbox(&self) -> Result<Vec<OutboxItem>, NodeError> {
+        self.unlocked()?;
         let core = self.core();
         let undo = core.profile.timing().undo_ms.max(0);
         let mut out = Vec::new();
@@ -1406,6 +1525,7 @@ impl NodeApi for Api {
     }
 
     async fn search(&self, query: SearchQuery) -> Result<Vec<Envelope>, NodeError> {
+        self.unlocked()?;
         check::search(&query)?;
         let Some(fts) = skein_view::fts_query(&query.text) else {
             return Ok(Vec::new());
@@ -1468,6 +1588,7 @@ impl NodeApi for Api {
         prefix: &str,
         limit: u32,
     ) -> Result<Vec<AddressSuggestion>, NodeError> {
+        self.unlocked()?;
         check::suggest(prefix, limit)?;
         let live: Vec<AccountId> = self
             .live_metas()
@@ -1505,6 +1626,7 @@ impl NodeApi for Api {
         account: &AccountId,
         address: &EmailAddress,
     ) -> Result<bool, NodeError> {
+        self.unlocked()?;
         self.meta(account).await?;
         let name = account.to_string();
         let a = address.to_string();
@@ -1512,10 +1634,12 @@ impl NodeApi for Api {
     }
 
     async fn create_invite(&self) -> Result<PairingInvite, NodeError> {
+        self.unlocked()?;
         self.core().group.create_invite().await
     }
 
     async fn cancel_invite(&self, invite: &str) -> Result<(), NodeError> {
+        self.unlocked()?;
         group::invite_id(invite)?;
         self.core().group.cancel_invite(invite)
     }
@@ -1525,6 +1649,7 @@ impl NodeApi for Api {
         code: &str,
         address: Option<&str>,
     ) -> Result<InviteInfo, NodeError> {
+        self.unlocked()?;
         self.core().group.inspect(code, address)
     }
 
@@ -1533,6 +1658,7 @@ impl NodeApi for Api {
         code: &str,
         address: Option<&str>,
     ) -> Result<PairingResult, NodeError> {
+        self.unlocked()?;
         self.pair(code, address, None).await
     }
 
@@ -1542,6 +1668,7 @@ impl NodeApi for Api {
         address: Option<&str>,
         accounts: &[AccountId],
     ) -> Result<PairingResult, NodeError> {
+        self.unlocked()?;
         if accounts.len() > group::MAX_GRANTS {
             return Err(NodeError::InvalidInput);
         }
@@ -1549,6 +1676,7 @@ impl NodeApi for Api {
     }
 
     async fn grant_to_server(&self, server: &str, accounts: &[AccountId]) -> Result<(), NodeError> {
+        self.unlocked()?;
         group::node_id(server)?;
         if accounts.len() > group::MAX_GRANTS {
             return Err(NodeError::InvalidInput);
@@ -1556,7 +1684,27 @@ impl NodeApi for Api {
         self.core().group.grant_to_server(server, accounts).await
     }
 
+    async fn withdraw_from_server(
+        &self,
+        server: &str,
+        accounts: &[AccountId],
+    ) -> Result<Withdrawn, NodeError> {
+        self.unlocked()?;
+        group::node_id(server)?;
+        if accounts.len() > group::MAX_GRANTS {
+            return Err(NodeError::InvalidInput);
+        }
+        crate::withdraw::withdraw(&self.0, server, accounts).await
+    }
+
+    async fn take_over_from(&self, node_id: &str) -> Result<Vec<AccountId>, NodeError> {
+        self.unlocked()?;
+        group::node_id(node_id)?;
+        crate::leases::take_over_from(self.core(), node_id).await
+    }
+
     async fn confirm_pairing(&self, pairing: &str, matches: bool) -> Result<(), NodeError> {
+        self.unlocked()?;
         group::invite_id(pairing)?;
         self.core().group.confirm(pairing, matches)
     }
@@ -1566,6 +1714,7 @@ impl NodeApi for Api {
     }
 
     async fn rename_node(&self, node_id: &str, label: Option<&str>) -> Result<(), NodeError> {
+        self.unlocked()?;
         group::node_id(node_id)?;
         if let Some(l) = label {
             group::node_label(l)?;
@@ -1573,9 +1722,32 @@ impl NodeApi for Api {
         self.core().group.rename(node_id, label).await
     }
 
-    async fn revoke_node(&self, node_id: &str) -> Result<Revoked, NodeError> {
+    async fn revoke_node(
+        &self,
+        node_id: &str,
+        wipe: Option<rowboat_api::WipeMode>,
+    ) -> Result<Revoked, NodeError> {
+        self.unlocked()?;
         group::node_id(node_id)?;
-        self.core().group.revoke(node_id).await
+        let core = self.core();
+        let mode = wipe.map(crate::lost::from_api);
+        let (revoked, key) = core.group.revoke(node_id, mode).await?;
+        if let Some(mode) = mode {
+            crate::lost::place(core, &key, mode).await?;
+        }
+        Ok(revoked)
+    }
+
+    async fn membership_status(&self) -> Result<rowboat_api::MembershipStatus, NodeError> {
+        let core = self.core();
+        let m = core.group.membership()?;
+        Ok(core.group.lost.membership_status(&m))
+    }
+
+    async fn set_self_lock(&self, limit_ms: u64) -> Result<(), NodeError> {
+        let core = self.core();
+        let m = core.group.membership()?;
+        core.group.lost.set_limit(&m, limit_ms).await
     }
 
     async fn group_status(&self) -> Result<GroupStatus, NodeError> {
@@ -1602,11 +1774,21 @@ impl NodeApi for Api {
         Ok(GroupStatus { server, leaders })
     }
 
+    async fn takeover_delay(&self) -> Result<rowboat_api::TakeoverDelay, NodeError> {
+        crate::push::takeover(self.core()).await
+    }
+
+    async fn set_takeover_delay(&self, delay_ms: u64) -> Result<(), NodeError> {
+        self.unlocked()?;
+        crate::push::set_takeover(self.core(), delay_ms).await
+    }
+
     async fn notify_rules(&self) -> Result<rowboat_api::NotifyRules, NodeError> {
         crate::push::rules(self.core()).await
     }
 
     async fn set_notify_rules(&self, rules: rowboat_api::NotifyRules) -> Result<(), NodeError> {
+        self.unlocked()?;
         crate::push::set_rules(self.core(), rules).await
     }
 
@@ -1614,10 +1796,12 @@ impl NodeApi for Api {
         &self,
         registration: rowboat_api::PushRegistrationRequest,
     ) -> Result<rowboat_api::PushDevice, NodeError> {
+        self.unlocked()?;
         crate::push::register(self.core(), registration).await
     }
 
     async fn unregister_push(&self) -> Result<bool, NodeError> {
+        self.unlocked()?;
         crate::push::unregister(self.core()).await
     }
 
@@ -1626,6 +1810,7 @@ impl NodeApi for Api {
     }
 
     async fn push_secret(&self) -> Result<rowboat_api::Secret, NodeError> {
+        self.unlocked()?;
         crate::push::secret(self.core()).await
     }
 
@@ -1633,6 +1818,7 @@ impl NodeApi for Api {
         &self,
         sealed: &[u8],
     ) -> Result<rowboat_api::PushNotification, NodeError> {
+        self.unlocked()?;
         crate::push::open(self.core(), sealed).await
     }
 

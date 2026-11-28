@@ -474,3 +474,160 @@ async fn a_server_revokes_only_itself() {
     )
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_withdrawn_server_loses_the_account_for_good() {
+    let clock = Clock::new();
+    let (m, member, _) = found(&clock).await;
+    let acct = res();
+    let kept = account_resource(&format!("c{}", "d".repeat(26))).unwrap();
+    m.ensure_resource(&acct, CLASSES).await.unwrap();
+    m.ensure_resource(&kept, CLASSES).await.unwrap();
+    let (server, _) = add_device(&m, &member, NodeClass::Server, &clock).await;
+    let sk = server.identity.public();
+    let granted = m
+        .grant_server(&sk, &[acct.clone(), kept.clone()])
+        .await
+        .unwrap();
+    let old_grant = granted
+        .iter()
+        .find(|e| matches!(e.op(), Op::Grant { resource, .. } if resource == &acct))
+        .cloned()
+        .unwrap();
+    let epoch = m.with_log(|l| l.state().resource(&acct).unwrap().epoch());
+
+    let r = m
+        .withdraw_server(&sk, std::slice::from_ref(&acct))
+        .await
+        .unwrap();
+    assert_eq!(r.secrets_rotation_required, vec![acct.clone()]);
+    assert_eq!(r.rotated, vec![acct.clone()]);
+    let now = clock.now()();
+    let st = m.log();
+    for cap in [Capability::Read, Capability::Lead] {
+        assert!(!st.state().may(&sk, &acct, &cap, now), "{cap:?}");
+        assert!(
+            st.state().may(&sk, &kept, &cap, now),
+            "{cap:?} stays on the other"
+        );
+    }
+    assert!(
+        m.may(&acct, &Capability::Lead),
+        "the member keeps the account"
+    );
+    let fresh = st.state().resource(&acct).unwrap().epoch();
+    assert_eq!(fresh, epoch + 1);
+    assert!(epochs::open(&st, &acct, fresh, &Recipient::Node(sk), &server.kem).is_err());
+    assert!(m.resource_keys(&acct, fresh).is_ok());
+
+    let again = m
+        .withdraw_server(&sk, std::slice::from_ref(&acct))
+        .await
+        .unwrap();
+    assert_eq!(again, Revocation::default(), "nothing left to take back");
+
+    let head = m.head();
+    assert_eq!(m.apply_remote(vec![old_grant.clone()]).await.unwrap(), 0);
+    assert_eq!(m.head(), head);
+    let view = view_of(&m, server, &clock).await;
+    assert_eq!(view.apply_remote(vec![old_grant]).await.unwrap(), 0);
+    assert!(
+        !view.may(&acct, &Capability::Lead),
+        "a replayed grant restores nothing"
+    );
+    assert!(view.resource_keys(&acct, fresh).is_err());
+    let at = Timestamp(now.0 + 1);
+    let mut forged = m.log();
+    assert!(
+        forged
+            .append(
+                &view.keys().identity,
+                Op::Grant {
+                    resource: acct.clone(),
+                    principal: Principal::Node(sk),
+                    capabilities: [Capability::Read, Capability::Lead].into(),
+                },
+                at
+            )
+            .is_err(),
+        "a server cannot grant itself the account back"
+    );
+}
+
+#[tokio::test]
+async fn only_the_creator_withdraws_and_only_from_its_own_server() {
+    let clock = Clock::new();
+    let (m, member, _) = found(&clock).await;
+    let acct = res();
+    m.ensure_resource(&acct, CLASSES).await.unwrap();
+    let (server, _) = add_device(&m, &member, NodeClass::Server, &clock).await;
+    let sk = server.identity.public();
+    m.grant_server(&sk, std::slice::from_ref(&acct))
+        .await
+        .unwrap();
+    let (phone, _) = add_device(&m, &member, NodeClass::Phone, &clock).await;
+
+    assert_eq!(
+        m.withdraw_server(&phone.identity.public(), std::slice::from_ref(&acct))
+            .await
+            .unwrap_err(),
+        MembershipError::NotFound,
+        "a phone is not a server"
+    );
+    assert_eq!(
+        m.withdraw_server(&Identity::generate().public(), std::slice::from_ref(&acct))
+            .await
+            .unwrap_err(),
+        MembershipError::NotFound
+    );
+    let missing = account_resource(&format!("e{}", "f".repeat(26))).unwrap();
+    assert_eq!(
+        m.withdraw_server(&sk, &[missing]).await.unwrap_err(),
+        MembershipError::NotFound
+    );
+
+    let other = Identity::generate();
+    m.append(vec![Op::AddMember {
+        member: other.public(),
+        recovery: baton_keys::RecoveryRoot::generate().public(),
+        role: Role::Member,
+    }])
+    .await
+    .unwrap();
+    let (theirs, _) = add_device(&m, &other, NodeClass::Desktop, &clock).await;
+    let their_view = view_of(&m, theirs, &clock).await;
+    let foreign = account_resource(&format!("g{}", "h".repeat(26))).unwrap();
+    their_view.ensure_resource(&foreign, CLASSES).await.unwrap();
+    m.apply_remote(their_view.log().entries()[m.head().0 as usize + 1..].to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        m.withdraw_server(&sk, std::slice::from_ref(&foreign))
+            .await
+            .unwrap_err(),
+        MembershipError::NotAuthorized,
+        "another member's account"
+    );
+    assert_eq!(
+        their_view
+            .withdraw_server(&sk, std::slice::from_ref(&acct))
+            .await
+            .unwrap_err(),
+        MembershipError::NotFound,
+        "another member's server"
+    );
+
+    let mut keys = keys(None);
+    keys.identity = phone.identity;
+    keys.kem = phone.kem;
+    let keyless = view_of(&m, keys, &clock).await;
+    assert_eq!(
+        keyless
+            .withdraw_server(&sk, std::slice::from_ref(&acct))
+            .await
+            .unwrap_err(),
+        MembershipError::NotAuthorized,
+        "without the member key"
+    );
+    assert!(m.node_may(&sk, &acct, &Capability::Lead), "nothing changed");
+}

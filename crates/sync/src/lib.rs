@@ -22,6 +22,7 @@
 
 mod attest;
 pub mod commands;
+pub mod drafts;
 mod grant;
 pub mod handover;
 pub mod heads;
@@ -74,6 +75,10 @@ pub enum SyncError {
     /// The node's storage failed.
     #[error("storage failed")]
     Storage,
+    /// The owner keeps a newer state this step may not replace: a draft that waits behind a send
+    /// or was deleted.
+    #[error("conflict")]
+    Conflict,
 }
 
 impl From<rowboat_group::MembershipError> for SyncError {
@@ -131,6 +136,14 @@ pub trait Host: Send + Sync {
     /// A command issued here settled without its outcome coming through the journal.
     fn settled(&self, account: &AccountId, command: &str, outcome: Settled);
 
+    /// The owner of `account` cancelled the send `command` issued here
+    /// ([`crate::Replication::cancel`]): it never runs. A cancel the owner refused (the send had
+    /// started, or was not queued there) calls nothing; the send's own outcome follows. Nothing
+    /// by default.
+    fn cancelled(&self, account: &AccountId, command: &str) {
+        let _ = (account, command);
+    }
+
     /// `peer` issued a command under a group log newer than this node's: exchange logs with it.
     fn group_behind(&self, peer: &PublicKey) {
         let _ = peer;
@@ -161,13 +174,29 @@ pub trait Host: Send + Sync {
         let _ = (account, fence);
     }
 
-    /// Whether this node took `account` over from an owner that went silent and may still have
-    /// run what it was sent: a command this node delivered to that owner (since it started)
-    /// without getting an answer then settles as [`Settled::Uncertain`] instead of being run
-    /// here. False by default.
-    fn previous_owner_silent(&self, account: &AccountId) -> bool {
+    /// When this node took `account` over from a server that went silent (not after its leaving
+    /// notice), in Unix milliseconds, while it holds the account under that takeover (the
+    /// record moves with the account's state to the next holder and is cleared once the account
+    /// went back through the server). A command issued before that point may already have run
+    /// on the silent server, so without this node's `cmdkey` record of it, an unrepeatable one
+    /// (send, move, delete) from another node, and any one this node itself delivered to that
+    /// server, settle as [`Settled::Uncertain`] instead of being run here. Read from the node's
+    /// own storage, so it survives a restart. `None` by default.
+    async fn silent_takeover(&self, account: &AccountId) -> Option<i64> {
         let _ = account;
-        false
+        None
+    }
+
+    /// `peer` answered a round's request for the heads of `asked` with `heads` (verified:
+    /// account, fence and the kind of grant behind it); an account of `asked` missing from
+    /// `heads` is one the peer holds no head of. Nothing by default.
+    async fn answered(
+        &self,
+        peer: &PublicKey,
+        asked: &[AccountId],
+        heads: &[(AccountId, u64, Option<GrantKind>)],
+    ) {
+        let _ = (peer, asked, heads);
     }
 
     /// A holder under a higher fence continued `account` from a head before this node's own

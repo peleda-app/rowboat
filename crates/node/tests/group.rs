@@ -166,7 +166,7 @@ async fn three_nodes(endpoints: Arc<dyn Endpoints>) {
     })
     .await;
 
-    let revoked = a.node.api().revoke_node(&c_id).await.unwrap();
+    let revoked = a.node.api().revoke_node(&c_id, None).await.unwrap();
     assert_eq!(revoked.secrets_rotation_required, vec![account.clone()]);
     until("the second node to hear of the revocation", || async {
         b.node
@@ -179,7 +179,7 @@ async fn three_nodes(endpoints: Arc<dyn Endpoints>) {
     })
     .await;
     assert_eq!(
-        a.node.api().revoke_node(&c_id).await.unwrap_err(),
+        a.node.api().revoke_node(&c_id, None).await.unwrap_err(),
         NodeError::InvalidInput,
         "revoked twice"
     );

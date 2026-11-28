@@ -23,7 +23,8 @@ fn spec(class: NodeClass, fakes: &FakeProviders, endpoints: &Arc<dyn Endpoints>)
         fakes: fakes.clone(),
         endpoints: endpoints.clone(),
         timing: group_timing(),
-        on_revoked: None,
+        on_wipe: None,
+        lock: None,
     }
 }
 

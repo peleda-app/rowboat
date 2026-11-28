@@ -151,6 +151,8 @@ fn a_member_with_the_capability_issues_and_the_leaseholder_opens() {
     assert_eq!(&checked.payload[..], b"msg-42 \\Seen");
     assert_eq!(checked.class, "flag");
     assert_eq!(checked.issuer, w.alice_phone.public());
+    assert_eq!(checked.issued_at, T);
+    assert_eq!(wire.issued_at(), T);
 
     let result = CommandResult::sign(&w.server, &checked, &w.key, &Outcome::Applied, T).unwrap();
     let back = CommandResult::decode(&result.encode()).unwrap();

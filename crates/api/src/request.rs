@@ -44,6 +44,8 @@ pub enum CommandClass {
     NotifyRules,
     /// `register_push`, `unregister_push`.
     PushRegister,
+    /// `set_takeover_delay`.
+    TakeoverDelay,
 }
 
 impl CommandClass {
@@ -64,6 +66,7 @@ impl CommandClass {
             Self::SendCancel => "mail-send-cancel",
             Self::NotifyRules => "notify-rules",
             Self::PushRegister => "push-register",
+            Self::TakeoverDelay => "group-takeover-delay",
         }
     }
 }
@@ -162,6 +165,12 @@ pub enum Request {
     },
     /// Withdraw this device's push registration.
     UnregisterPush,
+    /// Set the group's takeover delay.
+    SetTakeoverDelay {
+        /// The delay in milliseconds, [`crate::MIN_TAKEOVER_DELAY_MS`] to
+        /// [`crate::MAX_TAKEOVER_DELAY_MS`].
+        delay_ms: u64,
+    },
 }
 
 impl Request {
@@ -185,6 +194,7 @@ impl Request {
             Self::CancelSend { .. } => CommandClass::SendCancel,
             Self::SetNotifyRules { .. } => CommandClass::NotifyRules,
             Self::RegisterPush { .. } | Self::UnregisterPush => CommandClass::PushRegister,
+            Self::SetTakeoverDelay { .. } => CommandClass::TakeoverDelay,
         }
     }
 
@@ -205,6 +215,14 @@ impl Request {
             Self::SetNotifyRules { rules } => rules.check().map_err(|_| NodeError::InvalidInput),
             Self::RegisterPush { registration } => registration.check(),
             Self::UnregisterPush => Ok(()),
+            Self::SetTakeoverDelay { delay_ms } => {
+                if (crate::MIN_TAKEOVER_DELAY_MS..=crate::MAX_TAKEOVER_DELAY_MS).contains(delay_ms)
+                {
+                    Ok(())
+                } else {
+                    Err(NodeError::InvalidInput)
+                }
+            }
         }
     }
 }

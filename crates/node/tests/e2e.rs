@@ -324,6 +324,8 @@ async fn send_with_an_undo_window() {
         text: "See you at the garden.".into(),
         reply: None,
         attachments: vec![],
+        cursor: None,
+        revision: 0,
     };
     let id = api.save_draft(draft.clone()).await.unwrap();
     assert_eq!(api.list_drafts().await.unwrap().len(), 1);
@@ -386,6 +388,8 @@ async fn a_send_leaves_without_its_bcc_and_files_a_sent_copy() {
         text: "See you at the garden.".into(),
         reply: None,
         attachments: vec![],
+        cursor: None,
+        revision: 0,
     };
     let id = api.save_draft(draft).await.unwrap();
     let mut saved = api.get_draft(&id).await.unwrap();
@@ -1121,4 +1125,596 @@ async fn a_permanent_delete_needs_the_delete_forever_class() {
         .await
         .unwrap();
     t.node.shutdown().await;
+}
+
+mod drafts {
+    use std::sync::Arc;
+
+    use futures::StreamExt;
+    use rowboat_api::*;
+    use rowboat_endpoint::Endpoints;
+    use rowboat_endpoint_memory::MemoryEndpoints;
+    use rowboat_node::SystemClock;
+    use rowboat_node::testing::{TestNode, reopen_on, test_node_on};
+
+    use super::common::{add, seed, until, wait_messages};
+
+    struct Three {
+        memory: MemoryEndpoints,
+        owner: TestNode,
+        phone: TestNode,
+        desk: TestNode,
+        account: AccountId,
+    }
+
+    fn key(t: &TestNode) -> baton_identity::PublicKey {
+        baton_identity::PublicKey::from_node_id(&baton_core::NodeId::new(t.node.node_id()).unwrap())
+            .unwrap()
+    }
+
+    async fn pair(a: &TestNode, b: &mut TestNode, endpoints: &Arc<dyn Endpoints>) {
+        let api = a.node.api();
+        let mut events = api.group_events();
+        let answer = tokio::spawn(async move {
+            while let Some(e) = events.next().await {
+                if let GroupEvent::PairingCheck {
+                    pairing,
+                    confirm: true,
+                    ..
+                } = e
+                {
+                    let _ = api.confirm_pairing(&pairing, true).await;
+                    break;
+                }
+            }
+        });
+        let invite = a.node.api().create_invite().await.unwrap();
+        let r = b.node.api().accept_invite(&invite.qr, None).await.unwrap();
+        assert!(r.restart_required);
+        answer.await.unwrap();
+        b.node.shutdown().await;
+        let placeholder = rowboat_node::testing::test_node(0).await.unwrap();
+        let old = std::mem::replace(&mut b.node, placeholder.node);
+        drop(old);
+        b.node = reopen_on(
+            &b.dir,
+            &b.fakes,
+            &b.keystore,
+            0,
+            Arc::new(SystemClock),
+            Some(endpoints.clone()),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn three(users: &[&str]) -> (Three, Vec<AccountId>) {
+        let memory = MemoryEndpoints::new();
+        let endpoints: Arc<dyn Endpoints> = Arc::new(memory.clone());
+        let owner = test_node_on(Arc::new(SystemClock), endpoints.clone())
+            .await
+            .unwrap();
+        let mut accounts = Vec::new();
+        for u in users {
+            seed(&owner, u, "INBOX", 1).await;
+            accounts.push(add(&owner, u).await);
+        }
+        let mut phone = test_node_on(Arc::new(SystemClock), endpoints.clone())
+            .await
+            .unwrap();
+        let mut desk = test_node_on(Arc::new(SystemClock), endpoints.clone())
+            .await
+            .unwrap();
+        pair(&owner, &mut phone, &endpoints).await;
+        pair(&owner, &mut desk, &endpoints).await;
+        for n in [&phone, &desk] {
+            for a in &accounts {
+                wait_messages(&*n.node.api(), a, 1).await;
+            }
+        }
+        let account = accounts[0].clone();
+        (
+            Three {
+                memory,
+                owner,
+                phone,
+                desk,
+                account,
+            },
+            accounts,
+        )
+    }
+
+    impl Three {
+        fn nodes(&self) -> [&TestNode; 3] {
+            [&self.owner, &self.phone, &self.desk]
+        }
+
+        async fn shutdown(self) {
+            for n in self.nodes() {
+                n.node.shutdown().await;
+            }
+        }
+    }
+
+    fn draft(account: &AccountId, text: &str) -> Draft {
+        Draft {
+            id: None,
+            account: account.clone(),
+            to: vec![Recipient {
+                name: Some("Sam".into()),
+                address: EmailAddress::new("sam@example.org").unwrap(),
+            }],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Garden plans".into(),
+            text: text.into(),
+            reply: None,
+            attachments: vec![],
+            cursor: Some(text.len() as u32),
+            revision: 0,
+        }
+    }
+
+    async fn shows(t: &TestNode, id: &DraftId, text: &str) -> bool {
+        t.node
+            .api()
+            .get_draft(id)
+            .await
+            .is_ok_and(|d| d.text == text)
+    }
+
+    async fn listed(t: &TestNode) -> Vec<DraftSummary> {
+        t.node.api().list_drafts().await.unwrap_or_default()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_draft_typed_on_a_reader_reaches_a_third_node() {
+        let (t, _) = three(&["ada"]).await;
+        let mut d = draft(&t.account, "Tomatoes in the north bed");
+        d.cursor = Some(8);
+        let id = t.phone.node.api().save_draft(d).await.unwrap();
+        let mine = t.phone.node.api().get_draft(&id).await.unwrap();
+        assert_eq!(mine.cursor, Some(8), "the save shows on the phone at once");
+        for n in [&t.owner, &t.desk] {
+            until("the draft to reach every node", || async {
+                shows(n, &id, "Tomatoes in the north bed").await
+            })
+            .await;
+            let there = n.node.api().get_draft(&id).await.unwrap();
+            assert_eq!(there.cursor, Some(8));
+            assert_eq!(there.revision, mine.revision);
+            assert_eq!(listed(n).await.len(), 1);
+        }
+        until("the phone's save to be covered by the index", || async {
+            t.phone.node.unsent_drafts_for_tests().await == 0
+        })
+        .await;
+        t.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rapid_saves_keep_the_newest_revision_and_a_late_older_one_loses() {
+        let (t, _) = three(&["ada"]).await;
+        let phone = t.phone.node.api();
+        let mut d = draft(&t.account, "0");
+        let id = phone.save_draft(d.clone()).await.unwrap();
+        d.id = Some(id.clone());
+        let mut revisions = Vec::new();
+        for n in 1..20 {
+            d.text = n.to_string();
+            d.cursor = Some(d.text.len() as u32);
+            phone.save_draft(d.clone()).await.unwrap();
+            revisions.push(phone.get_draft(&id).await.unwrap().revision);
+        }
+        assert!(revisions.windows(2).all(|w| w[0] < w[1]), "{revisions:?}");
+        let newest = *revisions.last().unwrap();
+        for n in t.nodes() {
+            until("the newest revision everywhere", || async {
+                n.node
+                    .api()
+                    .get_draft(&id)
+                    .await
+                    .is_ok_and(|g| g.text == "19" && g.revision == newest)
+            })
+            .await;
+            assert_eq!(listed(n).await.len(), 1, "one draft, not twenty");
+        }
+        until("every save to settle", || async {
+            t.phone.node.unsent_drafts_for_tests().await == 0
+        })
+        .await;
+        let mut late = d.clone();
+        late.text = "an older revision".into();
+        assert!(
+            t.desk
+                .node
+                .save_raw_draft_for_tests(&late, revisions[3], None)
+                .await
+        );
+        until("the late save to be refused", || async {
+            t.desk.node.unsent_drafts_for_tests().await == 0
+        })
+        .await;
+        for n in t.nodes() {
+            let g = n.node.api().get_draft(&id).await.unwrap();
+            assert_eq!((g.text.as_str(), g.revision), ("19", newest));
+        }
+        t.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_draft_saved_while_the_owner_is_unreachable_reaches_it_on_reconnect() {
+        let (t, _) = three(&["ada"]).await;
+        let hub = t.memory.hub();
+        hub.partition(&[&[key(&t.owner)], &[key(&t.phone), key(&t.desk)]]);
+        let id = t
+            .phone
+            .node
+            .api()
+            .save_draft(draft(&t.account, "Written on the train"))
+            .await
+            .unwrap();
+        assert!(shows(&t.phone, &id, "Written on the train").await);
+        assert_eq!(t.phone.node.unsent_drafts_for_tests().await, 1);
+        assert!(listed(&t.owner).await.is_empty());
+        hub.heal();
+        for n in t.nodes() {
+            until("the offline save to arrive", || async {
+                shows(n, &id, "Written on the train").await
+            })
+            .await;
+        }
+        until("the save to be covered", || async {
+            t.phone.node.unsent_drafts_for_tests().await == 0
+        })
+        .await;
+        t.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_from_the_desk_settles_a_phone_draft_everywhere() {
+        let (t, _) = three(&["ada"]).await;
+        until("the sent mailbox to be known on the desk", || async {
+            t.desk
+                .node
+                .api()
+                .list_mailboxes(&t.account)
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.role == Some(MailboxRole::Sent))
+        })
+        .await;
+        let id = t
+            .phone
+            .node
+            .api()
+            .save_draft(draft(&t.account, "Seedlings on Friday"))
+            .await
+            .unwrap();
+        until("the desk to see it", || async {
+            shows(&t.desk, &id, "Seedlings on Friday").await
+        })
+        .await;
+        t.owner
+            .fakes
+            .sender()
+            .script(Err(skein_send::SendError::Refused {
+                permanent: true,
+                code: 550,
+                text: "no".into(),
+            }));
+        let before = t.desk.node.api().get_draft(&id).await.unwrap();
+        let mut events = t.desk.node.api().events();
+        let sent = t.desk.node.api().send(before.clone()).await.unwrap();
+        assert_eq!(sent.draft, id);
+        let outcome = super::within("the failed send to settle", async {
+            while let Some(e) = events.next().await {
+                if let NodeEvent::SendSettled {
+                    command, outcome, ..
+                } = e
+                    && command == sent.command
+                    && !matches!(outcome, SendOutcome::Waiting { .. })
+                {
+                    return outcome;
+                }
+            }
+            panic!("events ended");
+        })
+        .await;
+        assert!(matches!(outcome, SendOutcome::Failed { .. }), "{outcome:?}");
+        for n in t.nodes() {
+            until("the draft to come back everywhere", || async {
+                n.node
+                    .api()
+                    .get_draft(&id)
+                    .await
+                    .is_ok_and(|g| g.text == "Seedlings on Friday" && g.revision > before.revision)
+            })
+            .await;
+        }
+        let again = t.desk.node.api().get_draft(&id).await.unwrap();
+        let mut events = t.desk.node.api().events();
+        let sent = t.desk.node.api().send(again).await.unwrap();
+        let outcome = super::within("the send to settle", async {
+            while let Some(e) = events.next().await {
+                if let NodeEvent::SendSettled {
+                    command, outcome, ..
+                } = e
+                    && command == sent.command
+                    && !matches!(outcome, SendOutcome::Waiting { .. })
+                {
+                    return outcome;
+                }
+            }
+            panic!("events ended");
+        })
+        .await;
+        assert_eq!(outcome, SendOutcome::Sent { refused: 0 });
+        for n in t.nodes() {
+            until("the draft to go away everywhere", || async {
+                listed(n).await.is_empty()
+                    && matches!(n.node.api().get_draft(&id).await, Err(NodeError::NotFound))
+            })
+            .await;
+        }
+        let deliveries = t.owner.fakes.sender().deliveries();
+        assert_eq!(deliveries.len(), 1, "sent once, by the owner");
+        t.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_save_from_a_stale_index_never_revives_a_draft_behind_a_send_or_deleted() {
+        let (t, _) = three(&["ada"]).await;
+        until("the sent mailbox to be known on the desk", || async {
+            t.desk
+                .node
+                .api()
+                .list_mailboxes(&t.account)
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.role == Some(MailboxRole::Sent))
+        })
+        .await;
+        let id = t
+            .phone
+            .node
+            .api()
+            .save_draft(draft(&t.account, "Seedlings on Friday"))
+            .await
+            .unwrap();
+        until("the desk to see it", || async {
+            shows(&t.desk, &id, "Seedlings on Friday").await
+        })
+        .await;
+        t.owner
+            .fakes
+            .sender()
+            .script(Err(skein_send::SendError::Throttled {
+                retry_after: Some(std::time::Duration::from_secs(600)),
+            }));
+        let d = t.desk.node.api().get_draft(&id).await.unwrap();
+        t.desk.node.api().send(d.clone()).await.unwrap();
+        until("the owner to hide the draft behind the send", || async {
+            listed(&t.owner).await.is_empty() && t.owner.fakes.sender().calls() == 1
+        })
+        .await;
+        let mut late = d.clone();
+        late.text = "typed on the phone meanwhile".into();
+        let revision = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + 60_000;
+        assert!(
+            t.phone
+                .node
+                .save_raw_draft_for_tests(&late, revision, None)
+                .await
+        );
+        until("the owner to answer the phone's save", || async {
+            t.phone.node.unsent_drafts_for_tests().await == 0
+        })
+        .await;
+        for n in t.nodes() {
+            until("the draft to stay hidden everywhere", || async {
+                listed(n).await.is_empty()
+            })
+            .await;
+        }
+
+        let gone = t
+            .phone
+            .node
+            .api()
+            .save_draft(draft(&t.account, "Pots"))
+            .await
+            .unwrap();
+        until("the desk to see the second draft", || async {
+            shows(&t.desk, &gone, "Pots").await
+        })
+        .await;
+        assert!(t.desk.node.api().delete_draft(&gone).await.unwrap());
+        until("the phone to learn of the delete", || async {
+            matches!(
+                t.phone.node.api().get_draft(&gone).await,
+                Err(NodeError::NotFound)
+            )
+        })
+        .await;
+        let mut again = draft(&t.account, "Pots, again");
+        again.id = Some(gone.clone());
+        assert_eq!(
+            t.phone.node.api().save_draft(again.clone()).await,
+            Err(NodeError::NotFound),
+            "a deleted draft takes no save"
+        );
+        assert!(
+            t.phone
+                .node
+                .save_raw_draft_for_tests(&again, revision + 1, None)
+                .await
+        );
+        until("the owner to answer the phone's save", || async {
+            t.phone.node.unsent_drafts_for_tests().await == 0
+        })
+        .await;
+        for n in t.nodes() {
+            assert_eq!(
+                n.node.api().get_draft(&gone).await,
+                Err(NodeError::NotFound),
+                "the tombstone holds"
+            );
+        }
+        t.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancel_from_a_reader_settles_only_on_the_owners_answer() {
+        let (t, _) = three(&["ada"]).await;
+        until("the sent mailbox to be known on the phone", || async {
+            t.phone
+                .node
+                .api()
+                .list_mailboxes(&t.account)
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.role == Some(MailboxRole::Sent))
+        })
+        .await;
+        let phone = t.phone.node.api();
+        let id = phone
+            .save_draft(draft(&t.account, "Seeds for Sunday"))
+            .await
+            .unwrap();
+        let hub = t.memory.hub();
+        hub.partition(&[&[key(&t.owner)], &[key(&t.phone), key(&t.desk)]]);
+        let d = phone.get_draft(&id).await.unwrap();
+        let mut events = phone.events();
+        let queued = phone.send(d).await.unwrap();
+        phone
+            .cancel_send(&t.account, &queued.command)
+            .await
+            .unwrap();
+        let early = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(e) = events.next().await {
+                if let NodeEvent::CommandSettled {
+                    command,
+                    outcome: CommandOutcome::Cancelled,
+                    ..
+                } = e
+                    && command == queued.command
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert!(
+            !matches!(early, Ok(true)),
+            "cancelled before the owner said so"
+        );
+        assert!(
+            listed(&t.phone).await.is_empty(),
+            "the draft stays hidden until the owner answers"
+        );
+        hub.heal();
+        let sender = t.owner.fakes.sender();
+        until("the owner to settle the send or its cancel", || async {
+            let back = shows(&t.phone, &id, "Seeds for Sunday").await;
+            let gone = matches!(phone.get_draft(&id).await, Err(NodeError::NotFound))
+                && t.phone.node.unsent_drafts_for_tests().await == 0;
+            (back && sender.deliveries().is_empty()) || (gone && sender.deliveries().len() == 1)
+        })
+        .await;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let back = shows(&t.phone, &id, "Seeds for Sunday").await;
+            assert!(
+                !(back && !sender.deliveries().is_empty()),
+                "a sent mail never comes back as a draft"
+            );
+        }
+        assert!(sender.deliveries().len() <= 1);
+        t.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_draft_with_header_injection_from_a_peer_is_refused_on_the_owner() {
+        let (t, _) = three(&["ada"]).await;
+        let mut bad = draft(&t.account, "Hello");
+        bad.id = Some(DraftId::new(skein_core::CommandId::generate().to_string()).unwrap());
+        bad.subject = "Hi\r\nBcc: someone@example.net".into();
+        assert_eq!(
+            t.phone.node.api().save_draft(bad.clone()).await,
+            Err(NodeError::InvalidInput),
+            "refused where it is typed"
+        );
+        assert!(
+            t.phone
+                .node
+                .save_raw_draft_for_tests(&bad, 1_900_000_000_000, None)
+                .await
+        );
+        until("the owner to refuse it", || async {
+            t.phone.node.unsent_drafts_for_tests().await == 0
+        })
+        .await;
+        let id = bad.id.clone().unwrap();
+        let fine = t
+            .phone
+            .node
+            .api()
+            .save_draft(draft(&t.account, "after"))
+            .await
+            .unwrap();
+        for n in t.nodes() {
+            until("a later draft to arrive", || async {
+                shows(n, &fine, "after").await
+            })
+            .await;
+            assert_eq!(
+                n.node.api().get_draft(&id).await,
+                Err(NodeError::NotFound),
+                "the injected draft exists nowhere"
+            );
+            assert_eq!(listed(n).await.len(), 1);
+        }
+        t.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_draft_for_an_account_the_node_cannot_read_is_refused() {
+        let (t, accounts) = three(&["ada", "bea"]).await;
+        let stranger = rowboat_node::testing::test_node(0).await.unwrap();
+        assert_eq!(
+            stranger.node.api().save_draft(draft(&t.account, "x")).await,
+            Err(NodeError::NotFound)
+        );
+        let mut crossed = draft(&accounts[1], "meant for bea");
+        crossed.id = Some(DraftId::new(skein_core::CommandId::generate().to_string()).unwrap());
+        assert!(
+            t.phone
+                .node
+                .save_raw_draft_for_tests(&crossed, 1_900_000_000_000, Some(&accounts[0]))
+                .await
+        );
+        until(
+            "the owner to refuse a body sealed for another account",
+            || async { t.phone.node.unsent_drafts_for_tests().await == 0 },
+        )
+        .await;
+        for n in t.nodes() {
+            assert!(listed(n).await.is_empty());
+        }
+        stranger.node.shutdown().await;
+        t.shutdown().await;
+    }
 }

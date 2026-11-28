@@ -137,6 +137,7 @@ pub(crate) struct NodeGroup {
     now: Now,
     label: String,
     seen: Mutex<BTreeMap<PublicKey, i64>>,
+    pub(crate) lost: crate::lost::Lost,
 }
 
 /// The record that holds the name this node gave `node` (`rename_node`).
@@ -217,6 +218,7 @@ impl NodeGroup {
         limits: Limits,
         now: Now,
         label: String,
+        lost: crate::lost::Lost,
     ) -> Arc<Self> {
         let (hub, _) = broadcast::channel(EVENT_BUFFER);
         let group = Arc::new(Self {
@@ -237,6 +239,7 @@ impl NodeGroup {
             now,
             label: clean_label(&label),
             seen: Mutex::new(BTreeMap::new()),
+            lost,
         });
         let mut events = membership.subscribe();
         tokio::spawn(async move {
@@ -350,9 +353,14 @@ impl NodeGroup {
         let serve = sync::serve(m.clone(), bound.link.clone(), hint.clone(), SYNC_LIMIT)
             .await
             .map_err(err)?;
-        let notices = rowboat_group::notice::serve(m.clone(), bound.link.clone(), SYNC_LIMIT)
-            .await
-            .map_err(err)?;
+        let notices = rowboat_group::notice::serve(
+            m.clone(),
+            bound.link.clone(),
+            self.lost.wipes.get().cloned(),
+            SYNC_LIMIT,
+        )
+        .await
+        .map_err(err)?;
         if let Some(r) = self.replication.get()
             && let Err(e) = r.attach(bound.link.clone()).await
         {
@@ -385,23 +393,32 @@ impl NodeGroup {
                 self.saw(*peer);
             }
         }
+        if !self.moved.load(Ordering::SeqCst) {
+            if results.iter().any(|(_, r)| crate::lost::confirms(r)) {
+                self.lost.confirm().await;
+            } else {
+                self.lost.save().await;
+            }
+        }
         let answered = results.iter().filter(|(_, r)| r.is_ok()).count();
-        if answered == 0 && !m.is_revoked() {
+        if answered == 0 && !(m.is_revoked() && self.lost.wiped()) {
             self.ask_notices(&m, &link).await;
         }
         answered
     }
 
     /// Every peer refused this node: asks each, on the revocation notice protocol, whether this
-    /// node was revoked, and takes the first notice that verifies.
+    /// node was revoked, until one notice carries a wipe that verifies.
     async fn ask_notices(&self, m: &Arc<Membership>, link: &Arc<dyn Link>) {
+        use rowboat_group::notice::Noticed;
         for peer in m.counting_peers() {
             match rowboat_group::notice::ask(m, link, &peer, SYNC_LIMIT).await {
-                Ok(rowboat_group::notice::Noticed::Applied(n)) if n > 0 => {
-                    if m.is_revoked() {
-                        info!("a peer told this node it was revoked");
-                        return;
-                    }
+                Ok(Noticed::Wipe { mode, .. }) => {
+                    self.lost.received(&self.store, m, mode).await;
+                    return;
+                }
+                Ok(Noticed::Applied(n)) if n > 0 && m.is_revoked() => {
+                    info!("a peer told this node it was revoked");
                 }
                 Ok(_) => {}
                 Err(e) => info!(error = %e, "a revocation notice was refused"),
@@ -1105,7 +1122,11 @@ impl NodeGroup {
         Ok(out)
     }
 
-    pub(crate) async fn revoke(self: &Arc<Self>, node_id: &str) -> Result<Revoked, NodeError> {
+    pub(crate) async fn revoke(
+        self: &Arc<Self>,
+        node_id: &str,
+        wipe: Option<rowboat_group::wipe::WipeMode>,
+    ) -> Result<(Revoked, PublicKey), NodeError> {
         let m = self.membership()?;
         if node_id == m.node().node_id().as_str() {
             return Err(NodeError::InvalidInput);
@@ -1113,6 +1134,17 @@ impl NodeGroup {
         let key = node_key(node_id)
             .filter(|k| m.was_certified(k))
             .ok_or(NodeError::NotFound)?;
+        if wipe.is_some() {
+            if m.is_revoked_node(&key) {
+                return Err(NodeError::InvalidInput);
+            }
+            rowboat_group::wipe::prepare(&m, &key)
+                .await
+                .map_err(|e| match e {
+                    MembershipError::Invalid => NodeError::Forbidden,
+                    e => err(e),
+                })?;
+        }
         let r = m.revoke(&key).await.map_err(err)?;
         if let Some(n) = self.net.lock().await.as_ref() {
             let _ = n.link.disconnect_untrusted().await;
@@ -1129,12 +1161,19 @@ impl NodeGroup {
             .filter_map(|a| AccountId::new(a).ok())
             .collect();
         info!("node revoked");
-        Ok(Revoked {
-            secrets_rotation_required: accounts,
-        })
+        Ok((
+            Revoked {
+                secrets_rotation_required: accounts,
+                wipe: wipe.map(crate::lost::to_api),
+            },
+            key,
+        ))
     }
 
     pub(crate) async fn shutdown(&self) {
+        if !self.moved.load(Ordering::SeqCst) {
+            self.lost.save().await;
+        }
         self.tasks.stop().await;
         let endpoints: Vec<_> =
             std::mem::take(&mut *self.invites.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1172,7 +1211,7 @@ fn parse_code(code: &str, address: Option<&str>) -> Result<PairingCode, NodeErro
     })
 }
 
-fn node_key(node_id: &str) -> Option<PublicKey> {
+pub(crate) fn node_key(node_id: &str) -> Option<PublicKey> {
     baton_core::NodeId::new(node_id)
         .ok()
         .and_then(|id| PublicKey::from_node_id(&id).ok())
@@ -1180,7 +1219,7 @@ fn node_key(node_id: &str) -> Option<PublicKey> {
 
 /// The resources of `accounts`, each created by this node's member, plus the group's storage
 /// when this member created it; [`NodeError::NotFound`] for any other account.
-fn chosen_grants(
+pub(crate) fn chosen_grants(
     m: &Membership,
     accounts: &[AccountId],
 ) -> Result<Vec<baton_core::ResourceId>, NodeError> {

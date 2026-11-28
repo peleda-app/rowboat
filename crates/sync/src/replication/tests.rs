@@ -35,6 +35,7 @@ const CLASSES: &[&str] = &[
     "mail-send",
     "mail-send-cancel",
     "mail-sync",
+    "mail-draft",
 ];
 
 #[derive(Clone)]
@@ -65,8 +66,15 @@ struct FakeHost {
     behind: Mutex<Vec<PublicKey>>,
     reset: Mutex<Vec<AccountId>>,
     replication: OnceLock<Weak<Replication>>,
-    silent_owner: std::sync::atomic::AtomicBool,
+    takeover: Mutex<Option<i64>>,
+    answers: Mutex<Vec<Answer>>,
 }
+
+type Answer = (
+    PublicKey,
+    Vec<AccountId>,
+    Vec<(AccountId, u64, Option<crate::GrantKind>)>,
+);
 
 #[async_trait]
 impl Host for FakeHost {
@@ -115,8 +123,20 @@ impl Host for FakeHost {
         self.reset.lock().unwrap().push(account.clone());
     }
 
-    fn previous_owner_silent(&self, _: &AccountId) -> bool {
-        self.silent_owner.load(Ordering::SeqCst)
+    async fn silent_takeover(&self, _: &AccountId) -> Option<i64> {
+        *self.takeover.lock().unwrap()
+    }
+
+    async fn answered(
+        &self,
+        peer: &PublicKey,
+        asked: &[AccountId],
+        heads: &[(AccountId, u64, Option<crate::GrantKind>)],
+    ) {
+        self.answers
+            .lock()
+            .unwrap()
+            .push((*peer, asked.to_vec(), heads.to_vec()));
     }
 }
 
@@ -250,7 +270,7 @@ async fn world() -> World {
     .await
     .unwrap();
     let ma = Arc::new(ma);
-    let account = acct("ax");
+    let account = acct("axxxxxxxxxxxxxxxxxxxxxxxxxx");
     ma.ensure_resource(&res(&account), CLASSES).await.unwrap();
     let (kb, _) = certify(&ma, &member, &clock).await;
     let mb = Arc::new(
@@ -1373,6 +1393,7 @@ async fn holder_state(w: &World, ring: &dyn skein_keyring::Keyring) {
     put(&w.a, &format!("cursors/{a}/inbox"), b"cursor-1").await;
     put(&w.a, &format!("state/{a}"), b"state-1").await;
     put(&w.a, &format!("rowboat/cmdkeys/{a}/k1"), b"key-1").await;
+    put(&w.a, &format!("rowboat/drafts/{a}/d1"), b"draft-1").await;
     let path = format!("credentials/{a}/password");
     let sealed = ring
         .seal(
@@ -1444,6 +1465,11 @@ async fn an_offer_moves_the_state_sealed_until_the_next_holder_opens_it() {
     assert_eq!(
         get(&w.b, &format!("rowboat/cmdkeys/{a}/k1")).await.unwrap(),
         b"key-1"
+    );
+    assert_eq!(
+        get(&w.b, &format!("rowboat/drafts/{a}/d1")).await.unwrap(),
+        b"draft-1",
+        "the drafts index moves with the account"
     );
     let path = format!("credentials/{a}/password");
     let sealed = get(&w.b, &path).await.unwrap();
@@ -1788,7 +1814,9 @@ async fn a_command_a_silent_owner_may_have_run_is_uncertain_not_repeated() {
         assert_eq!(w.b.r.outbox_len(), 1, "no answer: it stays in the outbox");
 
         w.b.host.leads.lock().unwrap().insert(w.account.clone());
-        w.b.host.silent_owner.store(silent, Ordering::SeqCst);
+        if silent {
+            *w.b.host.takeover.lock().unwrap() = Some(w.b.m.now().0 + 1);
+        }
         w.b.r.flush().await;
         assert_eq!(w.b.r.outbox_len(), 0);
         let queued = pending(&w.b, &w.account).await;
@@ -1807,4 +1835,337 @@ async fn a_command_a_silent_owner_may_have_run_is_uncertain_not_repeated() {
         }
         swallow.abort();
     }
+}
+
+/// Question 81: an owner that took the account over from a silent server answers a send or move
+/// another node issued before the takeover as uncertain, unless it holds the command's `cmdkey`
+/// record (it came with the server's state); flag changes and commands issued after the
+/// takeover run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrepeatable_command_from_before_a_silent_takeover_is_uncertain_without_its_cmdkey() {
+    let w = world().await;
+    write(&w.a, &w.account, 1, 2, 2, 1).await;
+    w.b.r.round().await;
+    let message = Bytes::from_static(b"From: ada@example.com\r\nTo: bob@example.org\r\n\r\nhi\r\n");
+    let blob =
+        w.b.local
+            .blobs
+            .put(&tenant(), message.clone())
+            .await
+            .unwrap();
+    w.a.local.blobs.put(&tenant(), message).await.unwrap();
+    let send = || send_body(blob, "ada@example.com");
+
+    let (held, held_bytes) = parked(&w.b, &w.account, send()).await;
+    assert_eq!(outcome_of(&w.b, &w.a, &held_bytes).await, Outcome::Applied);
+    let (early, early_bytes) = parked(&w.b, &w.account, send()).await;
+    let moved = CommandBody::Move {
+        from: "INBOX".into(),
+        to: "Archive".into(),
+        items: vec![ItemRef {
+            id: "1:1".into(),
+            uid: Some(1),
+        }],
+    };
+    let (_, move_bytes) = parked(&w.b, &w.account, moved).await;
+    let (flag, flag_bytes) = parked(&w.b, &w.account, flags(&w.account)).await;
+    w.clock.advance(1);
+    *w.a.host.takeover.lock().unwrap() = Some(w.a.m.now().0);
+    w.clock.advance(1);
+    let (late, late_bytes) = parked(&w.b, &w.account, send()).await;
+
+    for _ in 0..2 {
+        assert_eq!(
+            outcome_of(&w.b, &w.a, &early_bytes).await,
+            Outcome::Uncertain
+        );
+    }
+    assert_eq!(
+        outcome_of(&w.b, &w.a, &move_bytes).await,
+        Outcome::Uncertain
+    );
+    assert_eq!(outcome_of(&w.b, &w.a, &flag_bytes).await, Outcome::Applied);
+    assert_eq!(outcome_of(&w.b, &w.a, &late_bytes).await, Outcome::Applied);
+    assert_eq!(
+        outcome_of(&w.b, &w.a, &held_bytes).await,
+        Outcome::Applied,
+        "answered from the record it holds"
+    );
+    let queued: Vec<CommandId> = pending(&w.a, &w.account)
+        .await
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(queued.iter().filter(|c| **c == held).count(), 1);
+    assert!(queued.contains(&flag) && queued.contains(&late));
+    assert!(
+        !queued.contains(&early),
+        "never run by the node that took over"
+    );
+}
+
+/// Question 81: the issuer's record that it delivered a command survives a restart, so an
+/// issuer that restarts and then takes the account over from the owner it delivered to (which
+/// went silent) still settles it uncertain; a command it never delivered runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_issuer_that_takes_over_still_settles_a_delivered_command_uncertain() {
+    let w = world().await;
+    write(&w.a, &w.account, 1, 2, 2, 1).await;
+    w.b.r.round().await;
+    let owner = w.b.r.peers().owner(&w.account).unwrap();
+    w.a.r.detach().await;
+    let protocol = baton_link::Protocol::new(COMMAND_PROTOCOL).unwrap();
+    let mut deaf = w.a.link.listen(&protocol).await.unwrap();
+    let swallow = tokio::spawn(async move {
+        while let Some(mut inc) = futures::StreamExt::next(&mut deaf).await {
+            let _ = rowboat_group::wire::read_frame(
+                &mut *inc.stream,
+                MAX_FRAME,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        }
+    });
+    let delivered = w.b.r.submit(&w.account, flags(&w.account)).await.unwrap();
+    w.b.r.flush().await;
+    assert_eq!(w.b.r.outbox_len(), 1, "no answer: it stays in the outbox");
+    let (unsent, _) = parked(&w.b, &w.account, flags(&w.account)).await;
+    w.clock.advance(1);
+
+    let peers = Arc::new(Peers::new(w.b.m.clone()));
+    peers.set_owner(&w.account, owner);
+    let through = Tiered::new(w.b.local.clone())
+        .with_tier(Arc::new(PeerTier::new(peers.clone())))
+        .build();
+    let again = Arc::new(Replication::new(
+        tenant(),
+        peers,
+        w.b.local.clone(),
+        through,
+        Arc::new(LocalSignal::new()),
+        w.b.host.clone(),
+        w.clock.now(),
+        config(),
+    ));
+    again.load().await.unwrap();
+    assert_eq!(again.outbox_len(), 2);
+    w.b.host.leads.lock().unwrap().insert(w.account.clone());
+    *w.b.host.takeover.lock().unwrap() = Some(w.b.m.now().0);
+    again.flush().await;
+    assert_eq!(again.outbox_len(), 0);
+    let queued: Vec<CommandId> = pending(&w.b, &w.account)
+        .await
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(
+        queued,
+        vec![unsent],
+        "only the command never delivered runs"
+    );
+    assert!(
+        w.b.host
+            .settled
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(c, o)| c == delivered.as_str() && *o == Settled::Uncertain)
+    );
+    assert!(
+        w.b.local
+            .control
+            .list(&tenant(), ATTEMPTED, None, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "delivery records go with their outbox entries"
+    );
+    swallow.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_tells_the_host_what_each_peer_answered() {
+    let w = world().await;
+    write(&w.a, &w.account, 1, 2, 2, 1).await;
+    w.b.r.round().await;
+    let answers = w.b.host.answers.lock().unwrap().clone();
+    let (peer, asked, heads) = answers
+        .iter()
+        .find(|(p, _, _)| *p == w.a.m.node())
+        .expect("the owner answered");
+    assert_eq!(*peer, w.a.m.node());
+    assert!(asked.contains(&w.account));
+    assert_eq!(heads.as_slice(), &[(w.account.clone(), 1, None)]);
+}
+
+fn a_draft(account: &AccountId, text: &str, revision: u64) -> rowboat_api::Draft {
+    rowboat_api::Draft {
+        id: Some(rowboat_api::DraftId::new("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap()),
+        account: rowboat_api::AccountId::new(account.as_str()).unwrap(),
+        to: vec![],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Plans".into(),
+        text: text.into(),
+        reply: None,
+        attachments: vec![],
+        cursor: None,
+        revision,
+    }
+}
+
+async fn sealed(
+    w: &World,
+    text: &str,
+    revision: u64,
+    sending: Option<String>,
+) -> crate::drafts::DraftEntry {
+    let (entry, body) = crate::drafts::seal(
+        &w.b.m,
+        &w.account,
+        &a_draft(&w.account, text, revision),
+        (w.clock.now())().0,
+        sending,
+    )
+    .unwrap();
+    w.a.r
+        .store_body(&w.account, Bytes::from(body))
+        .await
+        .unwrap();
+    entry
+}
+
+fn refused(a: drafts::Apply) -> Option<&'static str> {
+    match a {
+        drafts::Apply::Refused(r) => Some(r),
+        _ => None,
+    }
+}
+
+const DRAFT_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+#[tokio::test]
+async fn a_tombstone_ages_by_the_owners_clock_whatever_the_saver_wrote() {
+    let w = world().await;
+    let issuer = Some(w.b.m.node());
+    let stone = crate::drafts::DraftEntry::tombstone(DRAFT_ID, T0 as u64 + 10, 0);
+    assert!(matches!(
+        w.a.r.apply_draft(&w.account, stone, issuer).await,
+        drafts::Apply::Applied
+    ));
+    let kept = w.a.r.draft_entries(&w.account).await.unwrap();
+    assert_eq!(kept[0].updated_at, (w.clock.now())().0);
+    assert_eq!(w.a.r.prune_drafts().await, 0, "young by the owner's clock");
+    let late = sealed(&w, "brought back", T0 as u64 + 5, None).await;
+    assert_eq!(
+        refused(w.a.r.apply_draft(&w.account, late, issuer).await),
+        Some("stale")
+    );
+    w.clock.advance(crate::drafts::TOMBSTONE_TTL_MS + 1);
+    assert_eq!(w.a.r.prune_drafts().await, 1);
+}
+
+#[tokio::test]
+async fn a_revision_past_the_bound_never_freezes_a_draft() {
+    let w = world().await;
+    let issuer = Some(w.b.m.node());
+    for revision in [u64::MAX, crate::drafts::MAX_REVISION] {
+        let stone = crate::drafts::DraftEntry::tombstone(DRAFT_ID, revision, T0);
+        assert!(!stone.well_formed());
+        assert_eq!(
+            refused(w.a.r.apply_draft(&w.account, stone, issuer).await),
+            Some("invalid")
+        );
+    }
+    let fine = sealed(&w, "still editable", T0 as u64 + 1, None).await;
+    assert!(matches!(
+        w.a.r.apply_draft(&w.account, fine, issuer).await,
+        drafts::Apply::Applied
+    ));
+}
+
+#[tokio::test]
+async fn a_draft_save_under_another_revisions_key_is_refused() {
+    let w = world().await;
+    let entry = sealed(&w, "keyed", T0 as u64 + 7, None).await;
+    let request = RemoteRequest::DraftSave {
+        entry: Box::new(entry.clone()),
+    };
+    let wrong = crate::commands::draft_key(DRAFT_ID, T0 as u64 + 8).unwrap();
+    let bytes =
+        w.b.r
+            .issue(&w.account, &request, &wrong, crate::drafts::DRAFT_TTL_MS)
+            .unwrap();
+    let _ = w.a.r.handle_from(&bytes, None).await;
+    assert!(
+        w.a.r.draft_entries(&w.account).await.unwrap().is_empty(),
+        "a save must carry the key of its own revision"
+    );
+    let right = crate::commands::draft_key(DRAFT_ID, T0 as u64 + 7).unwrap();
+    let bytes =
+        w.b.r
+            .issue(&w.account, &request, &right, crate::drafts::DRAFT_TTL_MS)
+            .unwrap();
+    let _ = w.a.r.handle_from(&bytes, None).await;
+    assert_eq!(w.a.r.draft_entries(&w.account).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_later_save_never_revives_a_draft_behind_a_send_or_deleted() {
+    let w = world().await;
+    let issuer = Some(w.b.m.node());
+    let t = T0 as u64;
+    let first = sealed(&w, "first", t + 10, None).await;
+    assert!(matches!(
+        w.a.r.apply_draft(&w.account, first, issuer).await,
+        drafts::Apply::Applied
+    ));
+    let command = skein_core::CommandId::generate().to_string();
+    let sending = sealed(&w, "first", t + 11, Some(command.clone())).await;
+    assert!(matches!(
+        w.a.r.apply_draft(&w.account, sending.clone(), issuer).await,
+        drafts::Apply::Applied
+    ));
+    let autosave = sealed(&w, "typed on another device", t + 12, None).await;
+    assert_eq!(
+        refused(w.a.r.apply_draft(&w.account, autosave, issuer).await),
+        Some("sending"),
+        "a save issued after the send does not clear it"
+    );
+    let other = sealed(
+        &w,
+        "first",
+        t + 12,
+        Some(skein_core::CommandId::generate().to_string()),
+    )
+    .await;
+    assert_eq!(
+        refused(w.a.r.apply_draft(&w.account, other, issuer).await),
+        Some("sending")
+    );
+    let restore = crate::drafts::DraftEntry {
+        revision: t + 13,
+        sending: None,
+        ..sending
+    };
+    assert!(
+        matches!(
+            w.a.r.apply_draft(&w.account, restore, issuer).await,
+            drafts::Apply::Applied
+        ),
+        "the send's own restore brings it back"
+    );
+    let stone = crate::drafts::DraftEntry::tombstone(DRAFT_ID, t + 14, T0);
+    assert!(matches!(
+        w.a.r.apply_draft(&w.account, stone, issuer).await,
+        drafts::Apply::Applied
+    ));
+    let revive = sealed(&w, "after the delete", t + 15, None).await;
+    assert_eq!(
+        refused(w.a.r.apply_draft(&w.account, revive, issuer).await),
+        Some("deleted"),
+        "a newer save after a delete needs a new id"
+    );
+    let e = w.a.r.draft_entries(&w.account).await.unwrap();
+    assert!(e.len() == 1 && e[0].deleted);
 }

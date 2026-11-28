@@ -287,6 +287,8 @@ async fn mail_flow(server: Server) {
             text: "Shall we meet by the greenhouse at noon?".into(),
             reply: None,
             attachments: vec![],
+            cursor: None,
+            revision: 0,
         })
         .await
         .unwrap();

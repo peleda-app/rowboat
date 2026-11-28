@@ -1,7 +1,16 @@
 //! Who arbitrates the leases of the node's accounts (GROUP.md, "Priority and arbiters").
 //!
-//! - The group has no server node: the node's own `lease-cas` over its control state, as in
-//!   phase 1 (each node leads what it added; question 47).
+//! - The group has no server node and one device: the node's own `lease-cas` over its control
+//!   state, as in phase 1.
+//! - The group has no server node and several devices (question 47): a device hosts
+//!   `baton-lease-server` for the group, chosen by [`NodeLeases::watch_round`]: a device that
+//!   already hosts and answers is kept, else the first of the fallback order (desktops before
+//!   phones, then by key) that can run, each waiting a delay that grows with its rank; a device
+//!   that cannot run never hosts. Grants are signed as [`GrantKind::Fallback`], so heads keep the
+//!   grant rule. Who may lead each account follows its last writer ([`crate::fallback::device_lead`]):
+//!   a device that went to sleep releases its accounts and says so with a signed notice, and one
+//!   that vanished without it keeps them until a device takes them over by hand
+//!   ([`take_over_from`]).
 //! - The group has a server node (the one with the lowest key when several count): that server
 //!   runs `baton-lease-server` on its link, authorized from the group log ([`GroupAuthority`]),
 //!   and every other node takes and renews leases and heartbeats there (`RemoteLeases`,
@@ -99,6 +108,24 @@ impl skein_engine::Eligible for LeadEligible {
         if !m.node_may(&key, &r, &Capability::Lead) {
             return false;
         }
+        if let Some(crate::fallback::Lead::Only(nodes)) = core
+            .eligibility
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device
+            .get(account.as_str())
+            && !nodes.contains(&key)
+        {
+            return false;
+        }
+        if core
+            .withdrawals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keeps_from(account.as_str(), &key, &m.node())
+        {
+            return false;
+        }
         let eligibility = core.eligibility.lock().unwrap_or_else(|e| e.into_inner());
         if key == m.node() {
             !core.arbiter.is_yielded(account.as_str())
@@ -129,6 +156,8 @@ pub(crate) struct Eligibility {
     /// server is back, this node continues them under a grant of the server before anyone else
     /// leads them (everyone else yields to it).
     pub fallback_tail: std::collections::BTreeSet<String>,
+    /// In a group of devices only, who may lead each account (empty otherwise).
+    pub device: HashMap<String, crate::fallback::Lead>,
 }
 
 /// Whether this node wrote the account's journal last: its head is attested by this node, or, with
@@ -210,10 +239,55 @@ pub(crate) async fn refresh_eligibility(core: &crate::boot::Core) {
         .handed
         .clone();
     let mut fallback_tail = std::collections::BTreeSet::new();
+    let devices = core.arbiter.device_mode();
+    if devices {
+        core.arbiter.restore().await;
+    }
+    let alive = if devices {
+        core.arbiter.alive_devices().await
+    } else {
+        None
+    };
+    if let Some(a) = &alive {
+        core.arbiter.refresh_released(a).await;
+    }
+    let membership = core.group.membership().ok();
+    let others: Vec<PublicKey> = membership
+        .as_ref()
+        .map(|m| {
+            crate::fallback::candidates(m)
+                .into_iter()
+                .filter(|k| *k != m.node())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut device = HashMap::new();
     for name in accounts {
         let Ok(account) = AccountId::new(name.as_str()) else {
             continue;
         };
+        if devices && let Some(m) = &membership {
+            let (writer, fence) = head_writer(core, &account).await;
+            let lead = match core.arbiter.slept(&name) {
+                Some(f) if writer == Some(m.node()) && fence <= f && !others.is_empty() => {
+                    crate::fallback::Lead::Only(others.clone())
+                }
+                slept => {
+                    if slept.is_some() {
+                        core.arbiter.clear_slept(&name).await;
+                    }
+                    let holds = match (writer, alive.as_ref()) {
+                        (Some(w), Some(a)) if a.get(&w) == Some(&false) => {
+                            writer_holds(core, &account, &w).await
+                        }
+                        _ => false,
+                    };
+                    core.arbiter
+                        .device_rule(&name, writer, fence, m, alive.as_ref(), holds)
+                }
+            };
+            device.insert(name.clone(), lead);
+        }
         if fallback_written(core, &account).await {
             fallback_tail.insert(name.clone());
         }
@@ -229,10 +303,137 @@ pub(crate) async fn refresh_eligibility(core: &crate::boot::Core) {
             sole.insert(name);
         }
     }
+    if devices {
+        core.arbiter.save_homes().await;
+    }
     let mut e = core.eligibility.lock().unwrap_or_else(|e| e.into_inner());
     e.stateful = stateful;
     e.sole = sole;
     e.fallback_tail = fallback_tail;
+    e.device = device;
+}
+
+/// Whether the arbiter still records the writer `w` as the holder of `account`'s lease: it let
+/// the lease run out instead of releasing it (or still holds it). True when the arbiter cannot
+/// say.
+async fn writer_holds(core: &crate::boot::Core, account: &AccountId, w: &PublicKey) -> bool {
+    let group = skein_core::coordination::group(&core.tenant);
+    let key = skein_core::coordination::lease_key(account);
+    match tokio::time::timeout(LEADER_ASK, core.arbiter.holder(&group, &key)).await {
+        Ok(Ok(holder)) => holder.is_some_and(|l| l.node.as_str() == w.node_id().as_str()),
+        _ => true,
+    }
+}
+
+/// A head's signer, fence and seq.
+pub(crate) type Signed = (Option<PublicKey>, u64, u64);
+
+/// The newer of this node's own head and the staged offer's, by fence then seq: who wrote the
+/// account last as far as this node knows, and at which fence.
+pub(crate) fn newer_writer(
+    local: Option<Signed>,
+    staged: Option<Signed>,
+) -> (Option<PublicKey>, u64) {
+    let pick = match (local, staged) {
+        (Some(l), Some(s)) if (s.1, s.2) > (l.1, l.2) => Some(s),
+        (Some(l), _) => Some(l),
+        (None, s) => s,
+    };
+    pick.map_or((None, 0), |(w, f, _)| (w, f))
+}
+
+fn signed_of(h: &skein_storage::SignedHead) -> Signed {
+    (
+        h.attestation
+            .as_deref()
+            .and_then(|a| rowboat_sync::attestation_signer(&h.head, a).ok()),
+        h.head.fence.0,
+        h.head.seq.0,
+    )
+}
+
+/// The node that signed `account`'s newest head this node holds, its own or in a staged offer,
+/// and that head's fence.
+pub(crate) async fn head_writer(
+    core: &crate::boot::Core,
+    account: &AccountId,
+) -> (Option<PublicKey>, u64) {
+    let local = core
+        .local
+        .log
+        .signed_head(&core.tenant, account)
+        .await
+        .ok()
+        .map(|h| signed_of(&h));
+    let staged = match core.replication.get() {
+        Some(r) => r
+            .staged(account)
+            .await
+            .and_then(|o| o.signed(&core.tenant).ok())
+            .filter(|h| &h.head.account == account)
+            .map(|h| signed_of(&h)),
+        None => None,
+    };
+    newer_writer(local, staged)
+}
+
+/// Takes over by hand every account the device `node` wrote last, for a device that vanished
+/// without going to sleep properly (question 47): see [`rowboat_api::NodeApi::take_over_from`].
+pub(crate) async fn take_over_from(
+    core: &crate::boot::Core,
+    node: &str,
+) -> Result<Vec<rowboat_api::AccountId>, rowboat_api::NodeError> {
+    use rowboat_api::NodeError;
+    let device = |m: &Membership, k: &PublicKey| {
+        m.counts(k) && matches!(m.class_of(k), Some(NodeClass::Desktop | NodeClass::Phone))
+    };
+    let id = NodeId::new(node).map_err(|_| NodeError::InvalidInput)?;
+    let target = PublicKey::from_node_id(&id).map_err(|_| NodeError::InvalidInput)?;
+    let m = core.group.membership()?;
+    let me = m.node();
+    if !device(&m, &me) || crate::fallback::has_server(&m) {
+        return Err(NodeError::Forbidden);
+    }
+    if target == me {
+        return Err(NodeError::InvalidInput);
+    }
+    if !device(&m, &target) {
+        return Err(NodeError::NotFound);
+    }
+    if !core.can_run.load(std::sync::atomic::Ordering::SeqCst) || !core.arbiter.device_mode() {
+        return Err(NodeError::Busy);
+    }
+    let alive = core
+        .arbiter
+        .alive_devices()
+        .await
+        .is_some_and(|a| a.get(&target) == Some(&true));
+    if alive || core.arbiter.probe(target).await {
+        return Err(NodeError::Busy);
+    }
+    let mut taken = Vec::new();
+    for meta in crate::api::all_metas(core).await.unwrap_or_default() {
+        let Ok(account) = AccountId::new(meta.account.as_str()) else {
+            continue;
+        };
+        let writer = head_writer(core, &account).await.0;
+        if writer == Some(target)
+            || (writer == Some(me) && core.arbiter.slept(account.as_str()).is_some())
+        {
+            taken.push(meta.account);
+        }
+    }
+    let names: Vec<String> = taken.iter().map(|a| a.to_string()).collect();
+    core.arbiter.taken_over(target, &names);
+    for name in &names {
+        core.arbiter.clear_slept(name).await;
+    }
+    warn!(
+        accounts = taken.len(),
+        "taking over by hand from a device that vanished; its queued commands are reported uncertain"
+    );
+    refresh_eligibility(core).await;
+    Ok(taken)
 }
 
 /// Whether this node wrote the account's journal last under a fallback arbiter's grant.
@@ -259,10 +460,14 @@ pub(crate) enum Arbiter {
     Host,
     /// The group's server arbitrates.
     Remote(PublicKey),
-    /// The server is silent; another device arbitrates.
+    /// The server is silent, or the group has no server; another device arbitrates.
     Fallback(PublicKey),
-    /// The server is silent; this device arbitrates.
+    /// The server is silent, or the group has no server; this device arbitrates.
     FallbackHost,
+    /// The group has no server and several devices: one of them arbitrates (a base only).
+    Devices,
+    /// The group has no server and no device arbitrates yet.
+    Pending,
 }
 
 impl Arbiter {
@@ -320,7 +525,8 @@ pub(crate) struct NodeLeases {
     request_timeout: Duration,
     probe_timeout: Duration,
     stagger: Duration,
-    timing: FallbackTiming,
+    default_timing: FallbackTiming,
+    timing: Mutex<FallbackTiming>,
     local: Arc<CasLeases>,
     local_liveness: Arc<CasLiveness>,
     host: tokio::sync::Mutex<Option<LeaseServer>>,
@@ -344,11 +550,42 @@ pub(crate) struct NodeLeases {
     stopped: std::sync::atomic::AtomicBool,
     left: std::sync::atomic::AtomicBool,
     runnable: std::sync::atomic::AtomicBool,
+    devices_since: Mutex<Option<u64>>,
+    takeover_floor: Duration,
+    released: Arc<Mutex<std::collections::BTreeSet<PublicKey>>>,
+    homes: Mutex<HashMap<String, (PublicKey, u64)>>,
+    homes_dirty: std::sync::atomic::AtomicBool,
+    slept: Mutex<HashMap<String, memory::Slept>>,
+    restored: std::sync::atomic::AtomicBool,
+    by_hand: Mutex<std::collections::BTreeSet<String>>,
     #[cfg(feature = "testing")]
     forced: std::sync::atomic::AtomicBool,
 }
 
 const LEFT_RECORD: &str = "rowboat/fallback/left";
+
+/// How many times the group's takeover delay a phone waits.
+pub(crate) const PHONE_FACTOR: u32 = 2;
+
+/// The fallback timing a node uses: the group's takeover delay (times [`PHONE_FACTOR`] on a
+/// phone) with its default return delay, else the node's own default.
+pub(crate) fn effective_timing(
+    group: Option<Duration>,
+    default: FallbackTiming,
+    phone: bool,
+) -> FallbackTiming {
+    match group {
+        Some(d) if phone => FallbackTiming::after(d * PHONE_FACTOR),
+        Some(d) => FallbackTiming::after(d),
+        None => default,
+    }
+}
+
+/// The group's takeover delay as this node follows it: never below `floor`, whoever signed the
+/// record.
+pub(crate) fn floored(group: Option<Duration>, floor: Duration) -> Option<Duration> {
+    group.map(|d| d.max(floor))
+}
 
 impl NodeLeases {
     #[allow(clippy::too_many_arguments)]
@@ -359,6 +596,7 @@ impl NodeLeases {
         request_timeout: Duration,
         heartbeat: Duration,
         timing: FallbackTiming,
+        takeover_floor: Duration,
         storage: Storage,
         tenant: TenantId,
     ) -> Self {
@@ -376,7 +614,9 @@ impl NodeLeases {
             request_timeout,
             probe_timeout: (heartbeat * 2).min(Duration::from_secs(5)),
             stagger: heartbeat * 2,
-            timing,
+            default_timing: timing,
+            takeover_floor,
+            timing: Mutex::new(timing),
             local,
             local_liveness,
             host: tokio::sync::Mutex::new(None),
@@ -400,6 +640,13 @@ impl NodeLeases {
             stopped: std::sync::atomic::AtomicBool::new(false),
             left: std::sync::atomic::AtomicBool::new(false),
             runnable: std::sync::atomic::AtomicBool::new(true),
+            devices_since: Mutex::new(None),
+            released: Arc::new(Mutex::new(Default::default())),
+            homes: Mutex::new(HashMap::new()),
+            homes_dirty: std::sync::atomic::AtomicBool::new(false),
+            slept: Mutex::new(HashMap::new()),
+            restored: std::sync::atomic::AtomicBool::new(false),
+            by_hand: Mutex::new(Default::default()),
             #[cfg(feature = "testing")]
             forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -437,7 +684,14 @@ impl NodeLeases {
             .map(|n| n.node)
             .min();
         match server {
-            None => Arbiter::Local,
+            None => {
+                let devices = crate::fallback::candidates(&m);
+                if devices.len() >= 2 && devices.contains(&me) {
+                    Arbiter::Devices
+                } else {
+                    Arbiter::Local
+                }
+            }
             Some(s) if s == me => Arbiter::Host,
             Some(s) => Arbiter::Remote(s),
         }
@@ -449,6 +703,7 @@ impl NodeLeases {
             Arbiter::Remote(_) if Self::lock(&self.watch).in_fallback() => {
                 Self::lock(&self.chosen).unwrap_or(base)
             }
+            Arbiter::Devices => Self::lock(&self.chosen).unwrap_or(Arbiter::Pending),
             _ => base,
         };
         let before = Self::lock(&self.last).replace(now);
@@ -484,9 +739,35 @@ impl NodeLeases {
         Self::lock(&self.watch).back_for(self.now_ms())
     }
 
-    /// The fallback timing.
+    /// The fallback timing this node uses now.
     pub(crate) fn fallback_timing(&self) -> FallbackTiming {
-        self.timing
+        self.timing()
+    }
+
+    fn timing(&self) -> FallbackTiming {
+        *Self::lock(&self.timing)
+    }
+
+    /// Follows the group's takeover delay (`None`: the group has none, and this node uses its
+    /// profile's): a phone waits [`PHONE_FACTOR`] times as long, so desktops take a silent
+    /// server's accounts first. Returns the timing in use.
+    pub(crate) fn follow_group_takeover(&self, group: Option<Duration>) -> FallbackTiming {
+        let group = floored(group, self.takeover_floor);
+        let phone = self
+            .group
+            .membership()
+            .is_ok_and(|m| m.class_of(&m.node()) == Some(NodeClass::Phone));
+        let timing = effective_timing(group, self.default_timing, phone);
+        let before = std::mem::replace(&mut *Self::lock(&self.timing), timing);
+        if before != timing {
+            info!(
+                takeover_ms = timing.takeover.as_millis() as u64,
+                "the takeover delay changed"
+            );
+            Self::lock(&self.watch).set_timing(timing);
+            Self::lock(&self.gaps).set_takeover(timing.takeover.as_millis() as i64);
+        }
+        timing
     }
 
     /// Treats the server as silent whatever this device observes, or stops doing so (tests of
@@ -513,9 +794,117 @@ impl NodeLeases {
         self.runnable.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Whether this device considers the server silent now.
+    /// Whether this device considers the server silent now, or the group has no server and
+    /// several devices (a device arbitrates either way).
     pub(crate) fn in_fallback(&self) -> bool {
-        self.base() != Arbiter::Host && Self::lock(&self.watch).in_fallback()
+        match self.base() {
+            Arbiter::Devices => true,
+            Arbiter::Host => false,
+            _ => Self::lock(&self.watch).in_fallback(),
+        }
+    }
+
+    /// Whether the group has no server and several devices, one of which arbitrates.
+    pub(crate) fn device_mode(&self) -> bool {
+        self.base() == Arbiter::Devices
+    }
+
+    /// The devices the group's arbiter counts alive now, each with whether it can run; `None`
+    /// when the arbiter cannot be asked.
+    pub(crate) async fn alive_devices(&self) -> Option<HashMap<PublicKey, bool>> {
+        let group = skein_core::coordination::group(&self.tenant);
+        let (_, live) = self.liveness().await.ok()?;
+        let alive = live.alive(&group, Timestamp::now()).await.ok()?;
+        Some(
+            alive
+                .into_iter()
+                .filter_map(|p| {
+                    PublicKey::from_node_id(&p.node)
+                        .ok()
+                        .map(|k| (k, p.can_run))
+                })
+                .collect(),
+        )
+    }
+
+    /// Forgets the release of every device that runs again.
+    pub(crate) async fn refresh_released(&self, alive: &HashMap<PublicKey, bool>) {
+        let changed = {
+            let mut released = Self::lock(&self.released);
+            let before = released.len();
+            released.retain(|k| alive.get(k) != Some(&true));
+            released.len() != before
+        };
+        if changed {
+            memory::save_released(&self.storage, &self.tenant, &self.released).await;
+        }
+    }
+
+    /// Who may lead `account` in a group of devices only, given its last writer and that head's
+    /// fence ([`crate::fallback::device_lead`]). The device a released account goes back to
+    /// (its home) is the writer at the release, until it writes again above that fence.
+    pub(crate) fn device_rule(
+        &self,
+        account: &str,
+        writer: Option<PublicKey>,
+        fence: u64,
+        m: &Membership,
+        alive: Option<&HashMap<PublicKey, bool>>,
+        holds: bool,
+    ) -> crate::fallback::Lead {
+        let released = writer.is_some_and(|w| Self::lock(&self.released).contains(&w));
+        let home = {
+            let mut homes = Self::lock(&self.homes);
+            if let (true, Some(w)) = (released, writer)
+                && !homes.contains_key(account)
+            {
+                homes.insert(account.to_owned(), (w, fence));
+                self.homes_dirty
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if homes
+                .get(account)
+                .is_some_and(|(h, f)| Some(*h) == writer && fence > *f)
+            {
+                homes.remove(account);
+                self.homes_dirty
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            homes.get(account).map(|(h, _)| *h)
+        };
+        let w = crate::fallback::Writer {
+            node: writer,
+            counts: writer.is_some_and(|w| m.counts(&w)),
+            alive: writer.and_then(|w| alive.and_then(|a| a.get(&w).copied())),
+            released,
+            holds,
+        };
+        crate::fallback::device_lead(w, alive.is_some(), home)
+    }
+
+    /// Records that `account`, written last by `node` at `fence`, goes back to `node` when it
+    /// runs again (this desktop goes to sleep).
+    pub(crate) fn mark_home(&self, account: &str, node: PublicKey, fence: u64) {
+        Self::lock(&self.homes).insert(account.to_owned(), (node, fence));
+        self.homes_dirty
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// `node` vanished and this device takes `accounts` (those it wrote last) over by hand: they
+    /// count as released, and their queued commands are presumed started on the next take.
+    pub(crate) fn taken_over(&self, node: PublicKey, accounts: &[String]) {
+        Self::lock(&self.released).insert(node);
+        Self::lock(&self.by_hand).extend(accounts.iter().cloned());
+    }
+
+    /// Whether `account` was taken over by hand and its queue is not yet presumed started; true
+    /// once ([`NodeLeases::presume_again`] puts it back after a failed take).
+    pub(crate) fn presume_by_hand(&self, account: &str) -> bool {
+        Self::lock(&self.by_hand).remove(account)
+    }
+
+    pub(crate) fn presume_again(&self, account: &str) {
+        Self::lock(&self.by_hand).insert(account.to_owned());
     }
 
     fn is_stopped(&self) -> bool {
@@ -573,7 +962,7 @@ impl NodeLeases {
                     if kind == GrantKind::Server {
                         Self::lock(&self.gaps).serving_since(
                             (self.clock)().0,
-                            self.timing.takeover.as_millis() as i64,
+                            self.timing().takeover.as_millis() as i64,
                         );
                     }
                     *host = Some(s);
@@ -648,6 +1037,7 @@ impl NodeLeases {
             return Err(LeaseError::Unavailable);
         }
         let leases: Arc<dyn Leases> = match arbiter {
+            Arbiter::Devices | Arbiter::Pending => return Err(LeaseError::Unavailable),
             Arbiter::Local => self.local.clone(),
             Arbiter::Host | Arbiter::FallbackHost => self.host().await.0,
             Arbiter::Remote(s) | Arbiter::Fallback(s) => self.remote(s).await?.0,
@@ -661,6 +1051,7 @@ impl NodeLeases {
             return Err(LeaseError::Unavailable);
         }
         let live: Arc<dyn Liveness> = match arbiter {
+            Arbiter::Devices | Arbiter::Pending => return Err(LeaseError::Unavailable),
             Arbiter::Local => self.local_liveness.clone(),
             Arbiter::Host | Arbiter::FallbackHost => self.host().await.1,
             Arbiter::Remote(s) | Arbiter::Fallback(s) => self.remote(s).await?.1,
@@ -742,6 +1133,15 @@ impl NodeLeases {
         }
     }
 
+    /// Whether the group log names the account of `key` and no longer lets this node lead it (a
+    /// grant removed, as when the account was taken back from this server).
+    pub(crate) fn lost_lead(&self, key: &LeaseKey) -> bool {
+        let (Ok(m), Some(r)) = (self.group.membership(), account_resource(key.as_str())) else {
+            return false;
+        };
+        m.with_log(|l| l.state().resource(&r).is_some()) && !m.may(&r, &Capability::Lead)
+    }
+
     /// Whether `account` is kept from this node because a fallback holder (or a later grant)
     /// holds it: see [`NodeLeases::yield_account`].
     pub(crate) fn is_yielded(&self, account: &str) -> bool {
@@ -759,10 +1159,50 @@ impl NodeLeases {
         debug!(%account, fence, "yielding the account to its fallback holder");
     }
 
+    /// On the server, ends the yield of each account of `asked` that `peer` holds while its
+    /// answer shows it no longer carries a fallback grant newer than the server's last grant of
+    /// the account (it dropped its fallback journal): nobody would lead the account otherwise
+    /// until the yield ran out (question 84).
+    pub(crate) async fn holder_answered(
+        &self,
+        peer: &PublicKey,
+        asked: &[AccountId],
+        heads: &[(AccountId, u64, Option<GrantKind>)],
+    ) {
+        if self.base() != Arbiter::Host {
+            return;
+        }
+        let Ok(m) = self.group.membership() else {
+            return;
+        };
+        for account in asked {
+            if !self.is_yielded(account.as_str()) {
+                continue;
+            }
+            let head = heads
+                .iter()
+                .find(|(a, _, _)| a == account)
+                .map(|(_, f, k)| (*f, *k));
+            let key = skein_core::coordination::lease_key(account);
+            let (leases, _) = self.host().await;
+            let last = leases
+                .holder(m.group(), &key)
+                .await
+                .ok()
+                .flatten()
+                .map_or(0, |l| l.fence.0);
+            let dropped = Self::lock(&self.yielded).dropped(account.as_str(), peer, head, last);
+            if dropped {
+                info!(%account, "the fallback holder dropped its journal; the yield ends");
+                Self::lock(&self.yielded).end(account.as_str());
+            }
+        }
+    }
+
     /// Ends the yields whose holder continued under a server's grant, went quiet, or that expired.
     pub(crate) async fn refresh_yields(&self) {
         let entries = Self::lock(&self.yielded).entries();
-        let yield_ms = self.timing.yield_for().as_millis() as u64;
+        let yield_ms = self.timing().yield_for().as_millis() as u64;
         let stale_ms = self.ttl_ms.saturating_mul(2);
         for (name, fence) in entries {
             let expired =
@@ -844,8 +1284,12 @@ impl NodeLeases {
                     *Self::lock(&self.chosen) = None;
                 }
             }
-            Arbiter::Local | Arbiter::Fallback(_) | Arbiter::FallbackHost => {
-                *Self::lock(&self.watch) = ServerWatch::new(self.now_ms(), self.timing);
+            Arbiter::Devices => {
+                *Self::lock(&self.watch) = ServerWatch::new(self.now_ms(), self.timing());
+                self.choose_devices(&m).await;
+            }
+            Arbiter::Local | Arbiter::Fallback(_) | Arbiter::FallbackHost | Arbiter::Pending => {
+                *Self::lock(&self.watch) = ServerWatch::new(self.now_ms(), self.timing());
                 *Self::lock(&self.chosen) = None;
             }
         }
@@ -906,14 +1350,58 @@ impl NodeLeases {
         *Self::lock(&self.chosen) = choice;
     }
 
+    /// Picks the arbiter of a group of devices only: a device that hosts and answers is kept
+    /// (the first of the fallback order that does; while this node hosts, only one before it),
+    /// else this node hosts when it can run and every device before it stayed silent for a delay
+    /// that grows with its rank.
+    async fn choose_devices(&self, m: &Membership) {
+        let me = m.node();
+        let order = crate::fallback::candidates(m);
+        let Some(rank) = order.iter().position(|k| *k == me) else {
+            *Self::lock(&self.chosen) = None;
+            return;
+        };
+        let hosting = self.host.lock().await.is_some() && self.is_runnable();
+        let mut found = None;
+        for (r, c) in order.iter().enumerate() {
+            if *c == me {
+                continue;
+            }
+            if hosting && r > rank {
+                break;
+            }
+            if self.probe(*c).await {
+                found = Some(*c);
+                break;
+            }
+        }
+        let now = self.now_ms();
+        let choice = match found {
+            Some(c) => {
+                *Self::lock(&self.devices_since) = None;
+                Some(Arbiter::Fallback(c))
+            }
+            None if self.is_runnable() => {
+                let since = *Self::lock(&self.devices_since).get_or_insert(now);
+                let due = (self.stagger * rank as u32).as_millis() as u64;
+                (hosting || now.saturating_sub(since) >= due).then_some(Arbiter::FallbackHost)
+            }
+            None => None,
+        };
+        if choice == Some(Arbiter::FallbackHost) {
+            self.host().await;
+        }
+        *Self::lock(&self.chosen) = choice;
+    }
+
     async fn sample_gaps(&self, m: &Membership) {
-        let min_gap = self.timing.min_gap().as_millis() as i64;
+        let min_gap = self.timing().min_gap().as_millis() as i64;
         if !self
             .gaps_loaded
             .swap(true, std::sync::atomic::Ordering::SeqCst)
             && let Ok(Some(_)) = self.storage.control.get(&self.tenant, LEFT_RECORD).await
         {
-            let until = (self.clock)().0 + 4 * self.timing.takeover.as_millis() as i64;
+            let until = (self.clock)().0 + 4 * self.timing().takeover.as_millis() as i64;
             Self::lock(&self.gaps).left_gracefully(until);
             let _ = self
                 .storage
@@ -994,6 +1482,11 @@ impl NodeLeases {
                         .await)
         {
             self.yield_account(signed.head.account.as_str(), signed.head.fence.0);
+            Self::lock(&self.yielded).set_holder(
+                signed.head.account.as_str(),
+                signed.head.fence.0,
+                signer,
+            );
         }
         ok
     }
@@ -1023,8 +1516,8 @@ impl NodeLeases {
                 .map(|k| (k, alive.contains(&l.node)))
         });
         let now = (self.clock)().0;
-        let min_gap = self.timing.min_gap().as_millis() as i64;
-        let window = 4 * self.timing.takeover.as_millis() as i64;
+        let min_gap = self.timing().min_gap().as_millis() as i64;
+        let window = 4 * self.timing().takeover.as_millis() as i64;
         let gaps = Self::lock(&self.gaps);
         let silent = |k: &PublicKey| gaps.silent(k, now, min_gap, window);
         ServerView {
@@ -1051,7 +1544,9 @@ impl NodeLeases {
         let group = self.group.clone();
         let wake = self.wake.clone();
         let raised = self.leaving.clone();
+        let released = self.released.clone();
         let clock = self.clock.clone();
+        let (storage, tenant) = (self.storage.clone(), self.tenant.clone());
         *listening = Some(tokio::spawn(async move {
             use futures::StreamExt;
             while let Some(inc) = incoming.next().await {
@@ -1064,14 +1559,64 @@ impl NodeLeases {
                 else {
                     continue;
                 };
-                if Leaving::verify(&bytes, &inc.peer, &m, (clock)().0).is_some() {
+                let now = (clock)().0;
+                if Leaving::verify(&bytes, &inc.peer, &m, now).is_some() {
                     info!("the group's server says it is leaving");
                     raised.store(true, std::sync::atomic::Ordering::SeqCst);
+                    wake.notify_one();
+                } else if Leaving::verify_asleep(&bytes, &inc.peer, &m, now).is_some() {
+                    info!("a device released its accounts and goes to sleep");
+                    released
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(inc.peer);
+                    memory::save_released(&storage, &tenant, &released).await;
                     wake.notify_one();
                 }
                 let _ = rowboat_group::wire::write_frame(&mut *stream, &[1], limit).await;
             }
         }));
+    }
+
+    /// In a group of devices only, tells the other devices that this one released every account
+    /// it led and goes to sleep, so they lead them meanwhile. Returns how many acknowledged.
+    pub(crate) async fn announce_asleep(&self) -> usize {
+        let Ok(m) = self.group.membership() else {
+            return 0;
+        };
+        let Some(link) = self.group.link().await else {
+            return 0;
+        };
+        let me = m.node();
+        let notice = Leaving::sign_asleep(&m.keys().identity, m.group().as_str(), (self.clock)().0);
+        let protocol = Protocol::new(LEAVING_PROTOCOL).expect("constant");
+        let limit = Duration::from_secs(2);
+        let sends = crate::fallback::candidates(&m)
+            .into_iter()
+            .filter(|p| *p != me)
+            .map(|peer| {
+                let (link, protocol, notice) = (link.clone(), protocol.clone(), notice.clone());
+                async move {
+                    let Ok(Ok(mut s)) =
+                        tokio::time::timeout(limit, link.open(&peer, &protocol)).await
+                    else {
+                        return false;
+                    };
+                    rowboat_group::wire::write_frame(&mut *s, &notice, limit)
+                        .await
+                        .is_ok()
+                        && rowboat_group::wire::read_frame(&mut *s, 16, limit)
+                            .await
+                            .is_ok()
+                }
+            });
+        let told = futures::future::join_all(sends)
+            .await
+            .into_iter()
+            .filter(|ok| *ok)
+            .count();
+        info!(told, "told the group's devices this one goes to sleep");
+        told
     }
 
     /// Stops arbitrating for good and tells the group's devices this server is leaving, so they
@@ -1146,7 +1691,7 @@ impl Leases for NodeLeases {
         key: &LeaseKey,
         profile: &NodeProfile,
     ) -> Result<Option<Lease>, LeaseError> {
-        if self.is_yielded(key.as_str()) {
+        if self.is_yielded(key.as_str()) || self.lost_lead(key) {
             let (arbiter, leases) = self.leases().await?;
             let held = leases.holder(group, key).await;
             self.note(arbiter, held.as_ref());
@@ -1190,7 +1735,7 @@ impl Leases for NodeLeases {
         key: &LeaseKey,
         profile: &NodeProfile,
     ) -> Result<TakeoverOutcome, LeaseError> {
-        if self.is_yielded(key.as_str()) {
+        if self.is_yielded(key.as_str()) || self.lost_lead(key) {
             return Ok(TakeoverOutcome::Refused);
         }
         let (arbiter, leases) = self.leases().await?;
@@ -1242,3 +1787,5 @@ impl Liveness for NodeLeases {
 
 #[cfg(test)]
 mod tests;
+
+mod memory;

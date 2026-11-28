@@ -32,6 +32,8 @@ fn draft() -> Draft {
         text: "The tomatoes did well.\nThe zucchini did not.".into(),
         reply: None,
         attachments: vec![],
+        cursor: None,
+        revision: 0,
     }
 }
 

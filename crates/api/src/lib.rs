@@ -27,8 +27,9 @@ pub use events::{
     MAX_NEW_MAIL, NewMail, NodeEvent, SendOutcome,
 };
 pub use group::{
-    AccountLeader, GroupStatus, InviteInfo, InviteKind, NodeSummary, PairingInvite, PairingResult,
-    Revoked, ServerState,
+    AccountLeader, GroupStatus, InviteInfo, InviteKind, MAX_TAKEOVER_DELAY_MS,
+    MIN_TAKEOVER_DELAY_MS, MembershipStatus, NodeSummary, PairingInvite, PairingResult, Revoked,
+    ServerState, TakeoverDelay, WipeMode, Withdrawn,
 };
 pub use ids::{
     AccountId, CommandId, DraftId, EmailAddress, MAX_ADDRESS, MailboxId, MessageId, Tag, ThreadId,
@@ -141,23 +142,33 @@ pub trait NodeApi: Send + Sync {
     /// Moves to the trash, or deletes for good with `permanent`.
     async fn delete(&self, targets: Targets, permanent: bool) -> Result<Queued, NodeError>;
 
-    /// Saves a local draft (new when `id` is `None`); at most [`MAX_DRAFTS`].
+    /// Saves a draft (new when `id` is `None`) under a new revision; at most [`MAX_DRAFTS`] live
+    /// drafts per account (`QuotaFull`). The account's owner keeps it and every node that reads
+    /// the account sees it; a save made while the owner is out of reach shows here at once and
+    /// reaches the owner when it can. `Busy` while the draft waits behind a send, `NotFound` once
+    /// it was deleted or sent (a save never brings it back; save under a new id). The owner
+    /// refuses the same saves when this node had not heard yet: the save then goes from this
+    /// node too.
     async fn save_draft(&self, draft: Draft) -> Result<DraftId, NodeError>;
 
-    /// Every local draft, newest first.
+    /// Every draft of the accounts this node reads, newest first, with this node's saves not yet
+    /// at the owner.
     async fn list_drafts(&self) -> Result<Vec<DraftSummary>, NodeError>;
 
-    /// One local draft.
+    /// One draft at its newest revision this node knows.
     async fn get_draft(&self, id: &DraftId) -> Result<Draft, NodeError>;
 
-    /// Deletes a local draft; `true` when one was there.
+    /// Deletes a draft on every node; `true` when one was there.
     async fn delete_draft(&self, id: &DraftId) -> Result<bool, NodeError>;
 
     /// Queues the draft for sending after the undo window and deletes it as a draft.
     async fn send(&self, draft: Draft) -> Result<SendQueued, NodeError>;
 
     /// Cancels a send inside its undo window and brings it back as a draft;
-    /// [`NodeError::AlreadyStarted`] once it may have left.
+    /// [`NodeError::AlreadyStarted`] once it may have left. On a node that does not lead the
+    /// account this only asks the owner: the draft stays hidden until the owner answers, and
+    /// `NodeEvent::CommandSettled { outcome: Cancelled }` with the draft's return come only once
+    /// it cancelled the send; when it had started, the send's own outcome follows instead.
     async fn cancel_send(&self, account: &AccountId, command: &CommandId) -> Result<(), NodeError>;
 
     /// Sends waiting in the queue.
@@ -235,6 +246,38 @@ pub trait NodeApi: Send + Sync {
     /// create; [`NodeError::Forbidden`] without the member key.
     async fn grant_to_server(&self, server: &str, accounts: &[AccountId]) -> Result<(), NodeError>;
 
+    /// Takes `accounts` back from the server `server` onto this device (app question 3): a
+    /// cooperative handover, then the server's grant on each account is removed and the
+    /// account's keys move to a new epoch the server cannot open. This device takes over every
+    /// account the server still leads, with the server's newest state (journal head, queued
+    /// sends, credentials, cursors), so no mail is fetched again and no queued send runs twice;
+    /// it waits a bounded time for that (sixteen heartbeats) and answers [`NodeError::Busy`],
+    /// changing nothing, when it could not (it cannot run now, the server did not answer, or
+    /// the handover did not finish). Accounts the server may not read are skipped. The server
+    /// then stops leading them and drops its copy. At most [`group::MAX_GRANTS`] accounts
+    /// ([`NodeError::InvalidInput`]); [`NodeError::NotFound`] for a node that is not a counting
+    /// server of this member or an account this member did not create; [`NodeError::Forbidden`]
+    /// without the member key.
+    async fn withdraw_from_server(
+        &self,
+        server: &str,
+        accounts: &[AccountId],
+    ) -> Result<Withdrawn, NodeError>;
+
+    /// In a group of devices only, takes over by hand every account the device `node_id` wrote
+    /// last, for "that device is gone" after it vanished without going to sleep properly (a
+    /// crash, a lost laptop). Until then the other devices never lead its accounts by
+    /// themselves. This device leads them from the newest state the vanished device offered; its
+    /// queued commands that cannot be repeated (sends) are reported uncertain instead of run
+    /// again, since the vanished device may have run them. Returns the accounts taken over
+    /// (possibly none). [`NodeError::Forbidden`] when this node is not a counting desktop or phone
+    /// or the group has a server (whose devices take over by themselves);
+    /// [`NodeError::InvalidInput`] for this node itself or a malformed id;
+    /// [`NodeError::NotFound`] when `node_id` is not a counting desktop or phone of the group;
+    /// [`NodeError::Busy`] when this node cannot run now, has no arbiter yet, or `node_id` still
+    /// runs (the group's arbiter counts it alive, or it arbitrates and answers).
+    async fn take_over_from(&self, node_id: &str) -> Result<Vec<AccountId>, NodeError>;
+
     /// The person's answer to a [`GroupEvent::PairingCheck`] that asked for confirmation:
     /// whether both screens show the same fingerprint. [`NodeError::NotFound`] when nothing
     /// waits for that answer.
@@ -248,15 +291,49 @@ pub trait NodeApi: Send + Sync {
     /// gives in later pairings. [`NodeError::NotFound`] for a node the group never certified.
     async fn rename_node(&self, node_id: &str, label: Option<&str>) -> Result<(), NodeError>;
 
-    /// Revokes a node for good and rotates the keys of everything it could read. Refuses this
-    /// node itself ([`NodeError::InvalidInput`]); [`NodeError::NotFound`] for a node the group
-    /// never certified, [`NodeError::Forbidden`] when this node may not revoke it.
-    async fn revoke_node(&self, node_id: &str) -> Result<Revoked, NodeError>;
+    /// Revokes a node for good and rotates the keys of everything it could read. With `wipe`,
+    /// also places a signed wipe command for it (GROUP.md, "Lost devices"): kept by every node of
+    /// the group, the server included, and sent with every revocation notice the node asks for,
+    /// so the device erases with that mode the next time it reaches any of them; it checks the
+    /// command against its own log and wipes only when it verifies. Refuses this node itself
+    /// ([`NodeError::InvalidInput`]); [`NodeError::NotFound`] for a node the group never
+    /// certified, [`NodeError::Forbidden`] when this node may not revoke it or, with `wipe`, may
+    /// not wipe it (its member must be an owner or admin), and then nothing is revoked.
+    async fn revoke_node(
+        &self,
+        node_id: &str,
+        wipe: Option<WipeMode>,
+    ) -> Result<Revoked, NodeError>;
+
+    /// Whether this node's membership is confirmed and whether it is locked: after the configured
+    /// silence (14 days by default on devices, question 53) without a verified contact with its
+    /// group, reads and commands fail with [`NodeError::MembershipLocked`] until a valid head
+    /// arrives. Always answers, locked or not.
+    async fn membership_status(&self) -> Result<MembershipStatus, NodeError>;
+
+    /// Sets the self-lock's silence limit in milliseconds, `0` for off, kept in the node's own
+    /// state and in force at once (question 53). `InvalidInput` outside one to 365 days;
+    /// `MembershipLocked` while locked; `Forbidden` when it would raise the limit or turn it off
+    /// and this node had no verified contact with its group within the last day (lowering it is
+    /// always allowed). A cap given to the node at build time still lowers what is set here.
+    async fn set_self_lock(&self, limit_ms: u64) -> Result<(), NodeError>;
 
     /// Whether the group's server answers and which node leads each account this node reads.
     /// Asks the arbiter for each account, so it may take up to its timeout when the arbiter is
     /// silent.
     async fn group_status(&self) -> Result<GroupStatus, NodeError>;
+
+    /// The group's takeover delay and the one this node uses now (GROUP.md, "When the server is
+    /// silent").
+    async fn takeover_delay(&self) -> Result<TakeoverDelay, NodeError>;
+
+    /// Sets how long the group's server must be silent before the devices take its accounts
+    /// over, for every node of the group, the server included: signed by this node and spread
+    /// to the others, which use it from their next watch round (a phone waits twice as long).
+    /// [`NodeError::InvalidInput`] below [`MIN_TAKEOVER_DELAY_MS`] (a second in the test
+    /// profile) or above [`MAX_TAKEOVER_DELAY_MS`]; only a device may set it
+    /// ([`NodeError::Forbidden`] on a server).
+    async fn set_takeover_delay(&self, delay_ms: u64) -> Result<(), NodeError>;
 
     /// The person's notification rules, as every node of the group applies them (the defaults
     /// until a device wrote some).

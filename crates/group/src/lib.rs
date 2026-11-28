@@ -10,6 +10,10 @@
 //!   and attempt limits.
 //! - [`sync`]: the group log exchange between nodes over the node's link (`peleda/group/1`).
 //! - [`notice`]: revocation notices for revoked nodes (`peleda/revoked/1`, B4).
+//! - [`wipe`]: signed wipe commands for a lost device, issued with its revocation and checked
+//!   against its own log.
+//! - [`confirm`]: membership confirmation, the silence since the last verified contact, for the
+//!   node's self-lock.
 //! - [`records`]: signed group records beside the log (the notification rules, device push
 //!   registrations) and their exchange (`records`).
 //! - [`wire`]: the length-prefixed, canonically encoded frames the node's link protocols share.
@@ -17,6 +21,7 @@
 //! A library: storage, transports and the person's confirmation arrive as contracts
 //! (`StateStore`, `Endpoints`/`Link`, [`pairing::Confirm`]); time arrives as a [`Now`].
 
+pub mod confirm;
 pub mod invite;
 mod membership;
 pub mod notice;
@@ -24,6 +29,7 @@ pub mod pairing;
 pub mod records;
 mod resources;
 pub mod sync;
+pub mod wipe;
 pub mod wire;
 
 use std::sync::Arc;

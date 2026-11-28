@@ -178,6 +178,8 @@ mod tests {
             text: "t".into(),
             reply: None,
             attachments: vec![],
+            cursor: None,
+            revision: 0,
         }
     }
 

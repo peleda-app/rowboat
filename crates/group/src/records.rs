@@ -8,6 +8,10 @@
 //!
 //! - [`RecordKey::NotifyRules`]: the person's notification rules, written by a device of the
 //!   group (a desktop or phone certificate that counts); never by a server.
+//! - [`RecordKey::TakeoverDelay`]: how long the group's server must be silent before the
+//!   devices take its accounts over ([`TakeoverDelay`]), written by a device of the group (a
+//!   desktop or phone certificate that counts); never by a server, so a server cannot keep the
+//!   devices from taking over.
 //! - [`RecordKey::PushRegistration`]: a device's push registration, written only by that device,
 //!   which must count. The device's own tombstone (no body) carries the next version like any
 //!   write. Any other node that counts may write a withdrawal: a tombstone at the version of the
@@ -15,6 +19,10 @@
 //!   is gone can withdraw it for every node. A withdrawal is taken only over that exact
 //!   registration, so it never beats the device's newer registration and its version cannot run
 //!   ahead of the device's.
+//! - [`RecordKey::Wipe`]: the wipe command for a revoked node (`crate::wipe`), written by a node
+//!   whose member is an owner or admin and that holds `admin` and `command(wipe)` on the target's
+//!   node resource; its body is a [`crate::wipe::WipeRecord`] whose command is for that node. Every
+//!   node keeps it so any of them, the server included, sends it with a revocation notice.
 //!
 //! The newest record per key wins: the higher version, then a withdrawal over the registration it
 //! withdraws, then the higher signer key and signature bytes, so every node picks the same one
@@ -70,6 +78,66 @@ pub enum RecordKey {
     NotifyRules,
     /// The push registration of the device with this node key.
     PushRegistration(PublicKey),
+    /// The group's takeover delay ([`TakeoverDelay`]).
+    TakeoverDelay,
+    /// The wipe command for the node with this key.
+    Wipe(PublicKey),
+}
+
+/// The body of a [`RecordKey::TakeoverDelay`] record: how long the group's server must be
+/// silent before the devices take its accounts over, the same for every node of the group (a
+/// phone waits a fixed multiple of it). Between [`TakeoverDelay::MIN`] and
+/// [`TakeoverDelay::MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverDelay {
+    v: u8,
+    takeover_ms: u64,
+}
+
+impl TakeoverDelay {
+    /// The body's version.
+    pub const VERSION: u8 = 1;
+    /// The shortest delay a record may carry (tests run with seconds; the node API asks for a
+    /// minute outside the test profile).
+    pub const MIN: Duration = Duration::from_secs(1);
+    /// The longest delay a record may carry.
+    pub const MAX: Duration = Duration::from_secs(24 * 60 * 60);
+    const MAX_ENCODED: usize = 16;
+
+    /// A body for `delay`, `None` outside [`TakeoverDelay::MIN`]..=[`TakeoverDelay::MAX`] or
+    /// not a whole number of milliseconds.
+    pub fn new(delay: Duration) -> Option<Self> {
+        let ms = u64::try_from(delay.as_millis()).ok()?;
+        (Duration::from_millis(ms) == delay && (Self::MIN..=Self::MAX).contains(&delay)).then_some(
+            Self {
+                v: Self::VERSION,
+                takeover_ms: ms,
+            },
+        )
+    }
+
+    /// The delay.
+    pub fn delay(&self) -> Duration {
+        Duration::from_millis(self.takeover_ms)
+    }
+
+    /// The canonical encoding.
+    pub fn encode(&self) -> Vec<u8> {
+        wire::encode(self)
+    }
+
+    /// Parses the canonical encoding: the version, the bounds and the exact bytes are checked,
+    /// so equal delays have one encoding. Never panics.
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        if bytes.len() > Self::MAX_ENCODED {
+            return Err(RecordError::Malformed);
+        }
+        let d: Self = wire::decode(bytes).map_err(|_| RecordError::Malformed)?;
+        match Self::new(d.delay()) {
+            Some(ok) if d.v == Self::VERSION && ok.encode() == bytes => Ok(ok),
+            _ => Err(RecordError::Malformed),
+        }
+    }
 }
 
 /// One signed record. `body` is `None` for a tombstone.
@@ -205,6 +273,14 @@ impl GroupRecord {
     /// the signer counts in the log, and the key's rule holds (see the module docs).
     pub fn check(&self, m: &Membership) -> Result<(), RecordError> {
         self.verify(m.group(), &m.genesis_hash())?;
+        if let (RecordKey::Wipe(target), Some(body)) = (&self.key, &self.body) {
+            let record =
+                crate::wipe::WipeRecord::decode(body).map_err(|_| RecordError::Malformed)?;
+            if crate::wipe::target_of(&record.command).as_deref() != Some(target.node_id().as_str())
+            {
+                return Err(RecordError::Malformed);
+            }
+        }
         if allowed(m, &self.key, &self.signer, self.body.is_some()) {
             Ok(())
         } else {
@@ -252,11 +328,27 @@ pub fn allowed(m: &Membership, key: &RecordKey, signer: &PublicKey, body: bool) 
         return false;
     }
     match key {
-        RecordKey::NotifyRules => matches!(
+        RecordKey::NotifyRules | RecordKey::TakeoverDelay => matches!(
             m.class_of(signer),
             Some(NodeClass::Desktop | NodeClass::Phone)
         ),
         RecordKey::PushRegistration(device) => m.counts(device) && (!body || device == signer),
+        RecordKey::Wipe(target) => {
+            let Some(resource) = crate::node_resource(target.node_id().as_str()) else {
+                return false;
+            };
+            m.was_certified(target)
+                && matches!(
+                    m.role_of(signer),
+                    Some(baton_group::Role::Owner | baton_group::Role::Admin)
+                )
+                && m.node_may(signer, &resource, &baton_group::Capability::Admin)
+                && m.node_may(
+                    signer,
+                    &resource,
+                    &baton_group::Capability::Command(crate::wipe::WIPE_CLASS.to_owned()),
+                )
+        }
     }
 }
 
@@ -347,7 +439,8 @@ impl RecordSet {
         self.records.retain(|k, r| {
             let device_gone = match k {
                 RecordKey::PushRegistration(d) => m.is_revoked_node(d) || !m.was_certified(d),
-                RecordKey::NotifyRules => false,
+                RecordKey::Wipe(d) => !m.was_certified(d),
+                RecordKey::NotifyRules | RecordKey::TakeoverDelay => false,
             };
             !m.is_revoked_node(&r.signer) && !device_gone
         });
@@ -455,6 +548,16 @@ pub fn fuzz_decoders(bytes: &[u8]) {
     }
     let _ = wire::decode::<Exchange>(bytes);
     let _ = RecordSet::decode_stored(bytes);
+    fuzz_takeover(bytes);
+}
+
+/// Runs the takeover delay body decoder over `bytes`, for the fuzz target: whatever decodes
+/// is within the bounds and encodes back to the same bytes. Never panics on hostile input.
+pub fn fuzz_takeover(bytes: &[u8]) {
+    if let Ok(d) = TakeoverDelay::decode(bytes) {
+        assert_eq!(d.encode(), bytes);
+        assert!((TakeoverDelay::MIN..=TakeoverDelay::MAX).contains(&d.delay()));
+    }
 }
 
 #[cfg(test)]

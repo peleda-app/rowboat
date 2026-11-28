@@ -27,6 +27,13 @@ rowboat-rules = { path = "../crates/rules" }
 rowboat-push-send-link = { path = "../crates/push-send-link" }
 rowboat-push-send-apns = { path = "../crates/push-send-apns" }
 rowboat-push-send-fcm = { path = "../crates/push-send-fcm" }
+baton-core = { path = "../baton/crates/core" }
+baton-group = { path = "../baton/crates/group" }
+baton-identity = { path = "../baton/crates/identity" }
+baton-keys = { path = "../baton/crates/keys" }
+baton-lease = { path = "../baton/crates/lease" }
+baton-state-memory = { path = "../baton/crates/state-memory" }
+tokio = { version = "1", features = ["rt", "io-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -103,6 +110,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "takeover_record"
+path = "fuzz_targets/takeover_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "push_records"
 path = "fuzz_targets/push_records.rs"
 test = false
@@ -112,6 +126,20 @@ bench = false
 [[bin]]
 name = "push_answers"
 path = "fuzz_targets/push_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wipe_payload"
+path = "fuzz_targets/wipe_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wipe_notice"
+path = "fuzz_targets/wipe_notice.rs"
 test = false
 doc = false
 bench = false

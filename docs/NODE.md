@@ -211,7 +211,7 @@ Lists are newest first with an opaque cursor (`(sort_date, id)` and, for scopes 
 | `move_to(targets, mailbox)` | `move` per source mailbox; refuses a mailbox of another account | `mail-move` |
 | `archive(targets)` | a move to the account's archive mailbox (the `archive` role, else the one set with `update_account`; `NoArchive` otherwise); on Gmail, a move out of the inbox to All Mail | `mail-move` |
 | `delete(targets, permanent)` | `delete` with `to_trash` when the provider has a trash and `permanent` is false; `permanent` true deletes for good (the app asks first) | `mail-delete`; `mail-delete-forever` when `permanent` |
-| `save_draft(draft)`, `list_drafts()`, `get_draft(id)`, `delete_draft(id)` | local drafts in the sealed objects (`drafts/{id}`, at most 200 drafts of at most 25 MiB each); not synced to the provider in phase 1 | `mail-draft` |
+| `save_draft(draft)`, `list_drafts()`, `get_draft(id)`, `delete_draft(id)` | drafts kept by the account's owner and read by every node of the account (GROUP.md, "Drafts through the owner"), each save under a new revision with a cursor; at most 200 drafts of at most 25 MiB each; phase 1 drafts in `system/drafts/{id}` move to the owner on first use; not synced to the provider | `mail-draft` |
 | `send(draft)` | see "Sending" | `mail-send` |
 | `cancel_send(account, command)` | `skein_engine::cancel_command`; `AlreadyStarted` once the message may have left | `mail-send-cancel` |
 | `outbox()` | queued and waiting sends with their due time and try count | |
@@ -281,6 +281,8 @@ Built 2026-11-27, specified in [PUSH.md](PUSH.md). The calls the app uses:
 
 | Operation | Does | Class |
 | --- | --- | --- |
+| `takeover_delay()` | the group's takeover delay (`group_ms`, `None` until a device set one) and the one this node uses (`this_node_ms`: the group's, twice it on a phone, else the profile's) | |
+| `set_takeover_delay(delay_ms)` | signs the group's takeover delay as this node's group record and spreads it; every node follows it from its next watch round (GROUP.md, "When the server is silent"); `InvalidInput` below `MIN_TAKEOVER_DELAY_MS` (60 s; 1 s in the test profile) or above `MAX_TAKEOVER_DELAY_MS` (a day), `Forbidden` on a server | `group-takeover-delay` |
 | `notify_rules()` | the person's rules as every node of the group applies them; the defaults until a device wrote some | |
 | `set_notify_rules(rules)` | normalizes and checks the rules (`push::checked_rules`: `InvalidInput` when they still break a rule), signs them as this node's group record and spreads them; `Forbidden` on a server | `notify-rules` |
 | `register_push(registration)` | `PushRegistrationRequest { platform, token, topic }`: creates the device's push key in the keystore on first use (`rowboat.push-key`), checks the token's form for the platform (`InvalidInput`), signs the registration into the group and returns the `PushDevice`; registering again replaces it | `push-register` |

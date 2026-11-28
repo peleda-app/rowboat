@@ -149,6 +149,8 @@ pub struct Checked {
     pub issuer: PublicKey,
     /// The epoch the payload was sealed under (results are sealed under it too).
     pub epoch: u64,
+    /// When the issuer signed it, by the issuer's clock.
+    pub issued_at: Timestamp,
     /// The opened payload, wiped on drop.
     pub payload: Zeroizing<Vec<u8>>,
     group: GroupId,
@@ -291,6 +293,11 @@ impl Command {
         &self.body.issuer
     }
 
+    /// When the issuer signed it, by the issuer's clock (checked only by [`Command::check`]).
+    pub fn issued_at(&self) -> Timestamp {
+        self.body.issued_at
+    }
+
     /// Everything a leaseholder of `resource` checks before handing a command to its worker:
     /// signature; same group and `resource`; a valid class; a time window of at most
     /// [`MAX_TTL_MS`], not stamped more than [`MAX_SKEW_MS`] ahead of `now` and not expired; that
@@ -361,6 +368,7 @@ impl Command {
             idempotency_key: inner.idempotency_key,
             issuer: b.issuer,
             epoch: b.epoch,
+            issued_at: b.issued_at,
             payload: Zeroizing::new(inner.payload),
             group: b.group.clone(),
         })

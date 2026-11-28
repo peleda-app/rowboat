@@ -390,7 +390,8 @@ pub async fn handover(accounts: usize, per_account: usize) -> Result<HandedOver,
         fakes: fakes.clone(),
         endpoints: endpoints.clone(),
         timing: group_timing(),
-        on_revoked: None,
+        on_wipe: None,
+        lock: None,
     };
     let desktop = test_node_as(&spec(baton_lease::NodeClass::Desktop))
         .await

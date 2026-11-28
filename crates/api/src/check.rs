@@ -92,6 +92,7 @@ pub fn draft(d: &Draft) -> Result<(), NodeError> {
     }))?;
     ok(one_line(&d.subject, MAX_SUBJECT_CHARS))?;
     ok(d.text.len() <= MAX_TEXT_BYTES && !d.text.contains('\0'))?;
+    ok(d.cursor.is_none_or(|c| d.text.is_char_boundary(c as usize)))?;
     if let Some(reply) = &d.reply {
         ok(header_id(&reply.message_id))?;
         ok(reply.references.len() <= 32 && reply.references.iter().all(|r| header_id(r)))?;

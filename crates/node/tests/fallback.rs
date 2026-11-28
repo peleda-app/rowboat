@@ -33,7 +33,8 @@ fn spec(class: NodeClass, fakes: &FakeProviders, endpoints: &Arc<dyn Endpoints>)
         fakes: fakes.clone(),
         endpoints: endpoints.clone(),
         timing: group_timing(),
-        on_revoked: None,
+        on_wipe: None,
+        lock: None,
     }
 }
 
@@ -408,6 +409,8 @@ async fn a_cut_off_server_that_kept_fetching_loses_its_tail_and_nothing_is_sent_
             text: "Sent once.".into(),
             reply: None,
             attachments: vec![],
+            cursor: None,
+            revision: 0,
         })
         .await
         .unwrap();
@@ -702,6 +705,8 @@ async fn queued_send_is_never_repeated(announce: bool) {
             text: "Never twice.".into(),
             reply: None,
             attachments: vec![],
+            cursor: None,
+            revision: 0,
         })
         .await
         .unwrap();
@@ -906,4 +911,259 @@ async fn with_production_timing_a_returning_server_continues_the_fallback_journa
         "the server's journal continues the desktop's"
     );
     shows(&p.server, &p.account, 5).await;
+}
+
+fn draft(account: &AccountId, subject: &str) -> Draft {
+    Draft {
+        id: None,
+        account: account.clone(),
+        to: vec![Recipient {
+            name: None,
+            address: EmailAddress::new("sam@example.org").unwrap(),
+        }],
+        cc: vec![],
+        bcc: vec![],
+        subject: subject.into(),
+        text: "Once only.".into(),
+        reply: None,
+        attachments: vec![],
+        cursor: None,
+        revision: 0,
+    }
+}
+
+async fn takeover_ms(t: &TestNode) -> u64 {
+    t.node.api().takeover_delay().await.unwrap().this_node_ms
+}
+
+async fn settled(events: &mut EventStream, command: &CommandId) -> SendOutcome {
+    within("the send to settle", async {
+        while let Some(e) = events.next().await {
+            if let NodeEvent::SendSettled {
+                command: c,
+                outcome,
+                ..
+            } = e
+                && &c == command
+                && !matches!(outcome, SendOutcome::Waiting { .. })
+            {
+                return outcome;
+            }
+        }
+        panic!("events ended");
+    })
+    .await
+}
+
+/// Question 81: a phone's send reaches the server, which sends it, but the answer never comes
+/// back; the server is then cut off, the desktop takes the account over without the server's
+/// `cmdkey` record of the send, and the phone delivers the send again, now to the desktop. The
+/// desktop answers uncertain and the provider sees one send; a send issued after the takeover
+/// goes out normally. With `restart`, the desktop restarts between its takeover and the
+/// redelivery and still answers uncertain (the takeover point is kept in its storage).
+async fn a_redelivered_send_after_a_silent_takeover(restart: bool) {
+    log();
+    let mut p = pair(NodeClass::Desktop).await;
+    let device_api = p.device.node.api();
+    device_api.set_takeover_delay(4_000).await.unwrap();
+    until("the server to use the group's delay", || async {
+        takeover_ms(&p.server).await == 4_000
+    })
+    .await;
+    let endpoints: Arc<dyn Endpoints> = Arc::new(p.memory.clone());
+    let phone_spec = spec(NodeClass::Phone, &p.fakes, &endpoints);
+    let mut phone = test_node_as(&phone_spec).await.unwrap();
+    join(&p.device, &mut phone, &phone_spec).await;
+    shows(&phone, &p.account, 3).await;
+    until("the phone to wait twice the group's delay", || async {
+        takeover_ms(&phone).await == 8_000
+    })
+    .await;
+    let phone_api = phone.node.api();
+    until("the Sent mailbox on the phone", || async {
+        phone_api
+            .list_mailboxes(&p.account)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|m| m.role == Some(MailboxRole::Sent))
+    })
+    .await;
+
+    let hub = p.memory.hub();
+    hub.partition(&[&[key(&p.server), key(&phone)], &[key(&p.device)]]);
+    p.server.node.mute_command_replies_for_tests(true);
+    let mut events = phone_api.events();
+    let first = phone_api
+        .send(draft(&p.account, "Before the takeover"))
+        .await
+        .unwrap();
+    until("the server to send it", || async {
+        p.fakes.sender().deliveries().len() == 1
+    })
+    .await;
+    hub.partition(&[&[key(&p.server)], &[key(&phone), key(&p.device)]]);
+    leads(&p.device, &p.account).await;
+    assert_eq!(p.device.node.fallback_for_tests(), Some("silence"));
+    until("the desktop to keep its takeover point", || async {
+        p.device
+            .node
+            .takeover_point_for_tests(&p.account)
+            .await
+            .is_some()
+    })
+    .await;
+    if restart {
+        hub.partition(&[&[key(&p.server)], &[key(&phone)], &[key(&p.device)]]);
+        let spec = p.device_spec.clone();
+        rebuild(&mut p.device, &spec).await;
+        assert!(
+            p.device
+                .node
+                .takeover_point_for_tests(&p.account)
+                .await
+                .is_some(),
+            "the takeover point survives a restart"
+        );
+        hub.partition(&[&[key(&p.server)], &[key(&phone), key(&p.device)]]);
+        leads(&p.device, &p.account).await;
+    }
+
+    assert_eq!(
+        settled(&mut events, &first.command).await,
+        SendOutcome::Uncertain
+    );
+    assert_eq!(
+        p.fakes.sender().deliveries().len(),
+        1,
+        "the desktop never sent what the cut-off server sent"
+    );
+
+    phone_api
+        .send(draft(&p.account, "After the takeover"))
+        .await
+        .unwrap();
+    until("the desktop to send the new one", || async {
+        p.fakes.sender().deliveries().len() == 2
+    })
+    .await;
+    p.server.node.kill_for_tests().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_a_cut_off_server_ran_is_uncertain_on_the_desktop_that_took_over() {
+    a_redelivered_send_after_a_silent_takeover(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_a_cut_off_server_ran_stays_uncertain_across_a_restart_of_the_taker() {
+    a_redelivered_send_after_a_silent_takeover(true).await;
+}
+
+/// Question 84: the takeover delay is the group's, so a desktop set to four seconds and the
+/// server (whose own default is sixteen) both use four, and the account is never without a
+/// leader for longer than a lease time-to-live when the server comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_group_takeover_delay_is_shared_and_never_leaves_the_account_unled() {
+    log();
+    let mut p = pair(NodeClass::Desktop).await;
+    assert_eq!(takeover_ms(&p.server).await, 16_000);
+    p.device.node.api().set_takeover_delay(4_000).await.unwrap();
+    for node in [&p.device, &p.server] {
+        until("every node to use the group's delay", || async {
+            let d = node.node.api().takeover_delay().await.unwrap();
+            d.group_ms == Some(4_000) && d.this_node_ms == 4_000
+        })
+        .await;
+    }
+    let hub = p.memory.hub();
+    hub.partition(&[&[key(&p.server)], &[key(&p.device)]]);
+    let cut = tokio::time::Instant::now();
+    leads(&p.device, &p.account).await;
+    add_mail(&p.fakes, "ada", 3, 1).await;
+    shows(&p.device, &p.account, 4).await;
+    until("the desktop to write under its fallback grant", || async {
+        p.device.node.grant_for_tests(&p.account).await == Some(GrantKind::Fallback)
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_secs(10).saturating_sub(cut.elapsed())).await;
+    p.server.node.kill_for_tests().await;
+    hub.heal();
+    let spec = p.server_spec.clone();
+    reopen(&mut p.server, &spec).await;
+    let started = tokio::time::Instant::now();
+    let mut unled = Duration::ZERO;
+    let mut since: Option<tokio::time::Instant> = None;
+    while started.elapsed() < Duration::from_secs(20) {
+        let led = p.server.node.leads(&p.account) || p.device.node.leads(&p.account);
+        match (led, since) {
+            (false, None) => since = Some(tokio::time::Instant::now()),
+            (true, Some(s)) => {
+                unled = unled.max(s.elapsed());
+                since = None;
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if let Some(s) = since {
+        unled = unled.max(s.elapsed());
+    }
+    let ttl = Duration::from_secs(8);
+    assert!(
+        unled <= ttl + Duration::from_secs(2),
+        "nobody led the account for {unled:?}, longer than one lease time-to-live"
+    );
+    assert_eq!(
+        takeover_ms(&p.server).await,
+        4_000,
+        "the record survives a restart"
+    );
+    add_mail(&p.fakes, "ada", 4, 1).await;
+    shows(&p.device, &p.account, 5).await;
+}
+
+/// Question 84, attacks: a takeover delay signed by a server, or by a device revoked since, is
+/// never taken; a server cannot set one through the API either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_delay_from_a_server_or_a_revoked_device_is_refused() {
+    log();
+    let mut p = pair(NodeClass::Desktop).await;
+    assert_eq!(
+        p.server.node.api().set_takeover_delay(120_000).await,
+        Err(NodeError::Forbidden)
+    );
+    let forged = p.server.node.sign_takeover_for_tests(9, 1_000);
+    assert_eq!(p.device.node.take_records_for_tests(vec![forged]).await, 0);
+    assert_eq!(
+        p.device.node.api().set_takeover_delay(999).await,
+        Err(NodeError::InvalidInput)
+    );
+    assert_eq!(
+        p.device
+            .node
+            .api()
+            .set_takeover_delay(MAX_TAKEOVER_DELAY_MS + 1)
+            .await,
+        Err(NodeError::InvalidInput)
+    );
+
+    let endpoints: Arc<dyn Endpoints> = Arc::new(p.memory.clone());
+    let other_spec = spec(NodeClass::Desktop, &p.fakes, &endpoints);
+    let mut other = test_node_as(&other_spec).await.unwrap();
+    join(&p.device, &mut other, &other_spec).await;
+    let signed = other.node.sign_takeover_for_tests(5, 2_000);
+    p.device
+        .node
+        .api()
+        .revoke_node(other.node.node_id(), None)
+        .await
+        .unwrap();
+    assert_eq!(p.device.node.take_records_for_tests(vec![signed]).await, 0);
+    assert_eq!(
+        p.device.node.api().takeover_delay().await.unwrap().group_ms,
+        None
+    );
+    let _ = &mut p;
 }

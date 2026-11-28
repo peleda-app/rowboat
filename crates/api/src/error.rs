@@ -79,6 +79,10 @@ pub enum NodeError {
     /// The other node (a device or a server) could not be reached.
     #[error("peer unreachable")]
     PeerUnreachable,
+    /// The node has gone too long without a verified contact with its group (the self-lock):
+    /// reads and commands are refused until it reaches another node of the group or the server.
+    #[error("membership not confirmed")]
+    MembershipLocked,
     /// Anything else.
     #[error("internal error")]
     Internal,

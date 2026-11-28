@@ -677,6 +677,72 @@ impl Membership {
         Ok(out)
     }
 
+    /// Takes `resources` back from the server node `server`: its grant on each is removed
+    /// (`Grant` with no capabilities), then each gets a new key epoch it cannot open. Resources it
+    /// held no grant on are skipped. Needs the member key; [`MembershipError::NotFound`] for a node
+    /// that is not a counting server of this node's member or a resource that does not exist,
+    /// [`MembershipError::NotAuthorized`] for one this member did not create. The returned
+    /// `secrets_rotation_required` lists the resources the server could lead (it may have kept
+    /// their secrets), `rotated` those that got a new epoch.
+    pub async fn withdraw_server(
+        &self,
+        server: &PublicKey,
+        resources: &[ResourceId],
+    ) -> Result<Revocation, MembershipError> {
+        let _guard = self.write.lock().await;
+        let member = self.member()?.public();
+        let now = self.now();
+        let (ops, led) = {
+            let log = self.log.read().expect("log lock");
+            let state = log.state();
+            let cert = state.node(server, now).ok_or(MembershipError::NotFound)?;
+            if cert.class != NodeClass::Server || cert.member != member {
+                return Err(MembershipError::NotFound);
+            }
+            let mut ops = Vec::new();
+            let mut led = Vec::new();
+            for r in resources {
+                let s = state.resource(r).ok_or(MembershipError::NotFound)?;
+                if s.creator() != &member {
+                    return Err(MembershipError::NotAuthorized);
+                }
+                let Some(caps) = s.grants().get(&Principal::Node(*server)) else {
+                    continue;
+                };
+                if caps.contains(&Capability::Lead) {
+                    led.push(r.clone());
+                }
+                ops.push(Op::Grant {
+                    resource: r.clone(),
+                    principal: Principal::Node(*server),
+                    capabilities: BTreeSet::new(),
+                });
+            }
+            (ops, led)
+        };
+        if ops.is_empty() {
+            return Ok(Revocation::default());
+        }
+        self.append_locked(ops).await?;
+        let mut rotated = Vec::new();
+        for r in resources {
+            let op = {
+                let log = self.log.read().expect("log lock");
+                let state = log.state();
+                if !state.needs_rotation(r, now) {
+                    continue;
+                }
+                epochs::new_epoch(state, r, now)?.0
+            };
+            self.append_locked(vec![op]).await?;
+            rotated.push(r.clone());
+        }
+        Ok(Revocation {
+            secrets_rotation_required: led,
+            rotated,
+        })
+    }
+
     async fn share_locked(&self, resources: &[ResourceId]) -> Result<Vec<Entry>, MembershipError> {
         let mut out = Vec::new();
         let epochs: Vec<(ResourceId, u64)> = {
@@ -832,6 +898,14 @@ impl Membership {
         self.append_locked(vec![Op::RenewNode { cert: renewed }])
             .await?;
         Ok(true)
+    }
+
+    /// The role of the member of `node`, when `node` counts now.
+    pub fn role_of(&self, node: &PublicKey) -> Option<Role> {
+        let log = self.log.read().expect("log lock");
+        let state = log.state();
+        let cert = state.node(node, self.now())?;
+        state.role(&cert.member)
     }
 
     /// The role of this node's member.

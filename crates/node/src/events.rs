@@ -75,6 +75,13 @@ impl Sends {
 pub(crate) enum Chore {
     /// A send settled for good: drop its draft (sent) or bring it back (failed).
     SendDone { command: String, sent: bool },
+    /// A command of an account settled for good, issued by another node or none: the owner
+    /// settles a draft waiting behind it.
+    Settled {
+        account: AccountId,
+        command: String,
+        sent: bool,
+    },
     /// Messages arrived after the account's first sync: ask the notification policy.
     Arrived {
         account: AccountId,
@@ -176,6 +183,13 @@ impl ViewObserver for Observer {
                     outcome,
                 });
                 continue;
+            }
+            if !matches!(o.kind, OutcomeKind::Applied) {
+                let _ = self.chores.try_send(Chore::Settled {
+                    account: account.clone(),
+                    command: command.to_string(),
+                    sent: !matches!(o.kind, OutcomeKind::Failed | OutcomeKind::Conflict),
+                });
             }
             let outcome = match o.kind {
                 OutcomeKind::Applied | OutcomeKind::Sent { .. } => CommandOutcome::Applied,
@@ -282,6 +296,15 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            chores.try_recv().unwrap(),
+            Chore::Settled {
+                account: AccountId::new(account.clone()).unwrap(),
+                command: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+                sent: false
+            },
+            "the owner settles a draft behind another node's command"
+        );
         assert_eq!(
             chores.try_recv().unwrap(),
             Chore::SendDone {

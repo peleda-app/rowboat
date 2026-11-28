@@ -25,6 +25,8 @@ fn draft() -> Draft {
         text: "Hi".into(),
         reply: None,
         attachments: vec![],
+        cursor: None,
+        revision: 0,
     }
 }
 
@@ -232,6 +234,26 @@ fn requests_round_trip_and_are_checked_on_decode() {
 }
 
 #[test]
+fn takeover_delay_requests_are_bounded() {
+    let ok = Request::SetTakeoverDelay { delay_ms: 120_000 };
+    assert_eq!(decode_request(&encode_request(&ok)).unwrap(), ok);
+    assert_eq!(ok.class().as_str(), "group-takeover-delay");
+    for delay_ms in [
+        0,
+        MIN_TAKEOVER_DELAY_MS - 1,
+        MAX_TAKEOVER_DELAY_MS + 1,
+        u64::MAX,
+    ] {
+        let bad = encode_request(&Request::SetTakeoverDelay { delay_ms });
+        assert_eq!(decode_request(&bad), Err(NodeError::InvalidInput));
+    }
+    assert_eq!(
+        decode_request(br#"{"op":"set_takeover_delay","delay_ms":-1}"#),
+        Err(NodeError::InvalidInput)
+    );
+}
+
+#[test]
 fn push_requests_round_trip_and_are_checked() {
     let rules = Request::SetNotifyRules {
         rules: crate::push::checked_rules(NotifyRules {
@@ -283,6 +305,17 @@ fn errors_serialize_as_kinds() {
         serde_json::to_string(&NodeError::KeysLost).unwrap(),
         r#"{"kind":"keys_lost"}"#
     );
+    assert_eq!(
+        serde_json::to_string(&NodeError::MembershipLocked).unwrap(),
+        r#"{"kind":"membership_locked"}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&crate::WipeMode::KeysAndData).unwrap(),
+        r#""keys_and_data""#
+    );
+    let revoked: crate::Revoked =
+        serde_json::from_str(r#"{"secrets_rotation_required":[]}"#).unwrap();
+    assert_eq!(revoked.wipe, None, "an older answer reads without a wipe");
 }
 
 proptest! {

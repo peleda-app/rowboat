@@ -31,6 +31,7 @@ mod fallback;
 mod group;
 mod handover;
 mod leases;
+mod lost;
 mod notify;
 mod overlay;
 mod parser;
@@ -44,11 +45,14 @@ mod sync;
 mod tasks;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod withdraw;
 
-pub use boot::{BuildError, KEY_NAMES, Node, NodeBuilder, Profile, Push, RevokedHook, TestTiming};
-pub use clock::{Clock, ManualClock, SystemClock};
+pub use boot::{BuildError, KEY_NAMES, Node, NodeBuilder, Profile, Push, TestTiming};
+pub use clock::{Clock, ManualClock, MonotonicClock, SystemClock};
 pub use fallback::{FallbackTiming, fuzz_leaving};
 pub use group::ServerInvite;
+pub use lost::{DEFAULT_SELF_LOCK_MS, WipeHook};
 pub use probe::ServerProber;
 pub use providers::{ImapSmtp, Providers};
 pub use push::{PUSH_KEY_NAME, PushSenders};
+pub use withdraw::fuzz_withdraw;

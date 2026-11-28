@@ -225,7 +225,9 @@ pub struct NodeBuilder {
     clock: Arc<dyn Clock>,
     endpoints: Option<Arc<dyn Endpoints>>,
     class: Option<NodeClass>,
-    on_revoked: Option<RevokedHook>,
+    on_wipe: Option<crate::lost::WipeHook>,
+    self_lock: Option<Duration>,
+    monotonic: Option<Arc<dyn Clock>>,
     signal: Option<Arc<dyn baton_signal::Signal>>,
     push: Option<Push>,
     push_senders: crate::push::PushSenders,
@@ -248,10 +250,6 @@ pub struct Push {
     /// The Pub/Sub topic Gmail publishes to, when Gmail push is set up.
     pub gmail_topic: Option<String>,
 }
-
-/// Called once when the node learns that its group revoked it (from a peer's revocation notice
-/// or the group log). The app wipes from here; the node itself stops leading.
-pub type RevokedHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Everything the running node shares between its API and its tasks.
 pub(crate) struct Core {
@@ -283,7 +281,6 @@ pub(crate) struct Core {
     pub synced: Arc<Mutex<std::collections::BTreeSet<String>>>,
     pub arbiter: Arc<crate::leases::NodeLeases>,
     pub can_run: std::sync::atomic::AtomicBool,
-    pub on_revoked: Option<RevokedHook>,
     pub push: Option<Push>,
     pub notifier: Arc<crate::push::Notifier>,
     pub engine: std::sync::OnceLock<skein_engine::Engine>,
@@ -301,6 +298,8 @@ pub(crate) struct Core {
     pub eligibility: Mutex<crate::leases::Eligibility>,
     /// The last export order given to an offer of this node's state.
     pub offer_seq: std::sync::atomic::AtomicU64,
+    /// Accounts being taken back from the group's server.
+    pub withdrawals: Mutex<crate::withdraw::Withdrawals>,
 }
 
 impl Core {
@@ -389,7 +388,9 @@ impl Node {
             clock: Arc::new(SystemClock),
             endpoints: None,
             class: None,
-            on_revoked: None,
+            on_wipe: None,
+            self_lock: None,
+            monotonic: None,
             signal: None,
             push: None,
             push_senders: crate::push::PushSenders::default(),
@@ -613,9 +614,30 @@ impl NodeBuilder {
         self
     }
 
-    /// Called once when the node learns that its group revoked it.
-    pub fn on_revoked(mut self, hook: RevokedHook) -> Self {
-        self.on_revoked = Some(hook);
+    /// Called when the group revoked this node and a wipe for it verified against its own log
+    /// (see [`crate::WipeHook`]). On learning it was revoked the node stops leading whether a wipe
+    /// came or not.
+    pub fn on_wipe(mut self, hook: crate::lost::WipeHook) -> Self {
+        self.on_wipe = Some(hook);
+        self
+    }
+
+    /// A cap on how long the node may go without a verified contact with its group before reads
+    /// and commands fail with `MembershipLocked` (question 53). The limit itself is kept in the
+    /// node's state store and changed only through `NodeApi::set_self_lock`: 14 days by default
+    /// on devices, off on a server, or this value on a node's first start. This value only lowers
+    /// the stored limit (it turns a limit stored as off back on); `Duration::ZERO` sets no cap.
+    /// Counted on the monotonic clock ([`NodeBuilder::monotonic`]) and kept across restarts. A
+    /// node with no other nodes never locks.
+    pub fn self_lock(mut self, after: Duration) -> Self {
+        self.self_lock = Some(after);
+        self
+    }
+
+    /// The monotonic clock the self-lock counts silence on; the process's monotonic clock by
+    /// default. Only differences between its readings matter.
+    pub fn monotonic(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.monotonic = Some(clock);
         self
     }
 
@@ -890,7 +912,29 @@ impl NodeBuilder {
                 .clone()
                 .filter(|l| !l.trim().is_empty())
                 .unwrap_or_else(|| self.profile.name().into()),
+            crate::lost::Lost::new(
+                self.monotonic
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(crate::clock::MonotonicClock::new())),
+                self.clock.clone(),
+                self.self_lock.map_or(
+                    if class == NodeClass::Server {
+                        0
+                    } else {
+                        crate::lost::DEFAULT_SELF_LOCK_MS
+                    },
+                    |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+                ),
+                self.self_lock
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                self.on_wipe.clone(),
+            ),
         );
+        group
+            .lost
+            .load(&group.store(), &membership)
+            .await
+            .map_err(|_| BuildError::Storage)?;
         let timing = self.profile.timing();
         let arbiter = Arc::new(crate::leases::NodeLeases::new(
             group.clone(),
@@ -905,6 +949,10 @@ impl NodeBuilder {
             },
             timing.heartbeat,
             self.fallback.unwrap_or_else(|| self.profile.fallback()),
+            match self.profile {
+                Profile::Test(_) => rowboat_group::records::TakeoverDelay::MIN,
+                _ => Duration::from_millis(rowboat_api::MIN_TAKEOVER_DELAY_MS),
+            },
             local.clone(),
             tenant.clone(),
         ));
@@ -959,7 +1007,6 @@ impl NodeBuilder {
             synced: Arc::default(),
             arbiter,
             can_run: std::sync::atomic::AtomicBool::new(true),
-            on_revoked: self.on_revoked,
             push: self.push,
             notifier: Arc::new(crate::push::Notifier::new(&push_group, self.push_senders)),
             engine: std::sync::OnceLock::new(),
@@ -970,7 +1017,13 @@ impl NodeBuilder {
             led: Mutex::default(),
             eligibility: Mutex::default(),
             offer_seq: std::sync::atomic::AtomicU64::new(0),
+            withdrawals: Mutex::default(),
         });
+        let _ = core
+            .group
+            .lost
+            .wipes
+            .set(crate::lost::source(Arc::downgrade(&core)));
         let led: std::collections::BTreeSet<String> = crate::api::all_metas(&core)
             .await
             .map_err(|_| BuildError::Storage)?

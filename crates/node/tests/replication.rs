@@ -178,6 +178,8 @@ async fn follow_and_act(endpoints: Arc<dyn Endpoints>) {
         text: "Sent through the owner.".into(),
         reply: None,
         attachments: vec![],
+        cursor: None,
+        revision: 0,
     };
     let mut events = reader.events();
     let sent = reader.send(draft).await.unwrap();

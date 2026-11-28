@@ -16,9 +16,19 @@
 //!   went silent (not on its leaving notice), the first time this node takes an account whose
 //!   journal a server wrote last, every queued command that cannot be repeated is presumed
 //!   started (Skein's `presume_started`): the server may still have been running the same queue
-//!   when it was cut off, so those commands are reported uncertain instead of run twice.
+//!   when it was cut off, so those commands are reported uncertain instead of run twice. The
+//!   takeover point (the fallback grant's fence and the time) is kept in the account's control
+//!   state and moves with its offers: until the account goes back through the server, a remote
+//!   unrepeatable command issued before that point and without a `cmdkey` record here is
+//!   answered uncertain (question 81, [`rowboat_sync::Host::silent_takeover`]).
 //!
-//! With the local arbiter (a group without a server) neither runs: each node leads what it added.
+//! - **Taking over by hand.** In a group of devices only, a device that vanished without going to
+//!   sleep properly keeps its accounts until another device takes them over by hand
+//!   ([`crate::leases::take_over_from`], question 47). The first take of each such account then
+//!   presumes its imported queue started and keeps the takeover point, exactly as a takeover from
+//!   a silent server does.
+//!
+//! With the local arbiter (a group of one device) neither runs: the node leads what it added.
 
 use std::sync::Weak;
 
@@ -61,6 +71,68 @@ async fn server_wrote_last(core: &Core, account: &AccountId) -> bool {
         .as_deref()
         .and_then(|a| rowboat_sync::attestation_signer(&head.head, a).ok())
         .is_some_and(|s| m.class_of(&s) == Some(baton_lease::NodeClass::Server))
+}
+
+/// Where this node keeps the point it took `account` over from a silent server.
+fn takeover_path(account: &str) -> String {
+    format!("{}/{account}", rowboat_sync::handover::TAKEOVER_RECORDS)
+}
+
+/// The point this node (or a holder before it) took an account over from a silent server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Takeover {
+    pub v: u8,
+    /// The fence of the fallback grant.
+    pub fence: u64,
+    /// When, in Unix milliseconds of the taker's clock.
+    pub at_ms: i64,
+}
+
+/// The takeover point kept for `account`, if any.
+pub(crate) async fn takeover(core: &Core, account: &str) -> Option<Takeover> {
+    let (bytes, _) = core
+        .local
+        .control
+        .get(&core.tenant, &takeover_path(account))
+        .await
+        .ok()??;
+    serde_json::from_slice::<Takeover>(&bytes)
+        .ok()
+        .filter(|t| t.v == 1)
+}
+
+async fn mark_takeover(
+    core: &Core,
+    account: &AccountId,
+    fence: u64,
+) -> Result<(), skein_storage::StorageError> {
+    let now = core.clock.now_ms();
+    let at_ms = takeover(core, account.as_str())
+        .await
+        .map_or(now, |t| t.at_ms.max(now));
+    let record = Takeover { v: 1, fence, at_ms };
+    core.local
+        .control
+        .put(
+            &core.tenant,
+            &takeover_path(account.as_str()),
+            bytes::Bytes::from(serde_json::to_vec(&record).expect("plain struct")),
+            skein_storage::Expect::Any,
+        )
+        .await
+        .map(|_| ())
+}
+
+async fn clear_takeover(core: &Core, account: &AccountId) {
+    let _ = core
+        .local
+        .control
+        .delete(
+            &core.tenant,
+            &takeover_path(account.as_str()),
+            skein_storage::Expect::Any,
+        )
+        .await;
 }
 
 pub(crate) async fn can_lead_alone(core: &Core, account: &AccountId) -> bool {
@@ -120,17 +192,40 @@ impl LeaseHooks for NodeHooks {
             }
             info!(%account, fence = lease.fence.0, "took the account over with its state");
             core.hub.send(NodeEvent::AccountsChanged);
+        } else if crate::withdraw::needs_offer(&core, account).await {
+            info!(%account, "waiting for the server's state of the account");
+            return Err(EngineError::NotOwner);
         } else if !can_lead_alone(&core, account).await {
             return Err(EngineError::NotOwner);
         }
-        if server_wrote_last(&core, account).await && core.arbiter.presume_once(account.as_str()) {
+        let by_hand = core.arbiter.presume_by_hand(account.as_str());
+        let silent = core.arbiter.fallback_reason() == Some(crate::fallback::Reason::Silence)
+            && server_wrote_last(&core, account).await;
+        if !core.arbiter.arbiter().fallback() {
+            clear_takeover(&core, account).await;
+        } else if (by_hand || silent)
+            && let Err(e) = mark_takeover(&core, account, lease.fence.0).await
+        {
+            warn!(%account, error = %e, "the takeover point could not be kept");
+            if by_hand {
+                core.arbiter.presume_again(account.as_str());
+            }
+            return Err(EngineError::NotOwner);
+        }
+        if by_hand
+            || (server_wrote_last(&core, account).await
+                && core.arbiter.presume_once(account.as_str()))
+        {
             match skein_engine::presume_started(&core.storage, &core.tenant, account).await {
                 Ok(n) if n > 0 => {
-                    warn!(%account, commands = n, "taken over from a silent server: its queued commands are reported uncertain")
+                    warn!(%account, commands = n, by_hand, "taken over from a node that vanished: its queued commands are reported uncertain")
                 }
                 Ok(_) => {}
                 Err(e) => {
                     warn!(%account, error = %e, "the queue could not be marked");
+                    if by_hand {
+                        core.arbiter.presume_again(account.as_str());
+                    }
                     return Err(EngineError::NotOwner);
                 }
             }

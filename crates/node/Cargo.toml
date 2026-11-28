@@ -20,6 +20,7 @@ testing = [
   "dep:tempfile",
   "skein-mail/testing",
   "skein-send/testing",
+  "rowboat-sync/testing",
 ]
 
 [dependencies]
@@ -135,6 +136,14 @@ required-features = ["testing"]
 
 [[test]]
 name = "push"
+required-features = ["testing"]
+
+[[test]]
+name = "withdraw"
+required-features = ["testing"]
+
+[[test]]
+name = "two_devices"
 required-features = ["testing"]
 
 [lints]

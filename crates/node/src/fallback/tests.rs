@@ -458,3 +458,181 @@ fn a_yield_ends_once_the_holder_stops_showing_its_fence() {
     assert!(!y.contains("a1"));
     assert_eq!(y.fence("a1"), None);
 }
+
+#[test]
+fn a_new_group_takeover_delay_reaches_the_server_and_the_devices_watch() {
+    let a = Identity::generate().public();
+    let gap = 2_000;
+    let mut w = GapWatch::default();
+    w.observe(a, Some(1_000), gap);
+    w.serving_since(12_000, 16_000);
+    assert!(!w.silent(&a, 12_500, gap, 64_000));
+    w.set_takeover(4_000);
+    assert!(
+        w.silent(&a, 12_500, gap, 64_000),
+        "with the group's shorter delay the outage counts"
+    );
+    let mut watch = ServerWatch::new(0, FallbackTiming::after(Duration::from_secs(16)));
+    assert_eq!(watch.tick(4_000), None);
+    watch.set_timing(FallbackTiming::after(Duration::from_secs(4)));
+    assert_eq!(watch.tick(4_000), Some(Change::Fallback(Reason::Silence)));
+}
+
+#[test]
+fn a_server_yield_ends_only_on_the_holders_own_answer_without_a_newer_fallback_grant() {
+    let holder = Identity::generate().public();
+    let other = Identity::generate().public();
+    let mut y = Yields::default();
+    y.see("a1", 9, 0);
+    assert!(
+        !y.dropped("a1", &holder, None, 0),
+        "no holder known yet: nothing is ended by an answer"
+    );
+    y.set_holder("a1", 8, holder);
+    assert!(
+        !y.dropped("a1", &holder, None, 0),
+        "a holder of another fence"
+    );
+    y.set_holder("a1", 9, holder);
+    assert!(!y.dropped("a1", &holder, Some((9, Some(GrantKind::Fallback))), 5));
+    assert!(!y.dropped("a1", &other, None, 5), "another node's answer");
+    assert!(y.dropped("a1", &holder, Some((9, Some(GrantKind::Fallback))), 9));
+    assert!(y.dropped("a1", &holder, Some((4, Some(GrantKind::Server))), 5));
+    assert!(y.dropped("a1", &holder, Some((12, None)), 5));
+    assert!(y.dropped("a1", &holder, None, 5));
+    y.see("a1", 11, 10);
+    assert!(
+        !y.dropped("a1", &holder, None, 5),
+        "a newer fence forgets the old holder"
+    );
+}
+
+#[tokio::test]
+async fn an_asleep_notice_verifies_only_from_a_counting_device_of_a_group_without_a_server() {
+    let g = Group::new().await;
+    let phone = g.add(NodeClass::Phone).await;
+    let desktop = g.add(NodeClass::Desktop).await;
+    let group = g.m.group().as_str().to_owned();
+    let good = Leaving::sign_asleep(&desktop, &group, T0);
+    assert!(Leaving::verify_asleep(&good, &desktop.public(), &g.m, T0 + 1000).is_some());
+    assert!(
+        Leaving::verify(&good, &desktop.public(), &g.m, T0).is_none(),
+        "an asleep notice is no server's leaving notice"
+    );
+    let leaving = Leaving::sign(&desktop, &group, T0);
+    assert!(
+        Leaving::verify_asleep(&leaving, &desktop.public(), &g.m, T0).is_none(),
+        "a leaving notice is no asleep notice"
+    );
+    assert!(
+        Leaving::verify_asleep(&good, &phone.public(), &g.m, T0).is_none(),
+        "relayed by another device"
+    );
+    let stranger = Identity::generate();
+    let foreign = Leaving::sign_asleep(&stranger, &group, T0);
+    assert!(Leaving::verify_asleep(&foreign, &stranger.public(), &g.m, T0).is_none());
+    let elsewhere = Leaving::sign_asleep(&desktop, "gother", T0);
+    assert!(Leaving::verify_asleep(&elsewhere, &desktop.public(), &g.m, T0).is_none());
+    assert!(
+        Leaving::verify_asleep(&good, &desktop.public(), &g.m, T0 + LEAVING_SKEW_MS + 1).is_none(),
+        "a replayed old notice"
+    );
+    let mut flipped = good.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 1;
+    assert!(Leaving::verify_asleep(&flipped, &desktop.public(), &g.m, T0).is_none());
+    assert!(Leaving::verify_asleep(&[0; MAX_LEAVING + 1], &desktop.public(), &g.m, T0).is_none());
+
+    let server = g.add(NodeClass::Server).await;
+    let from_server = Leaving::sign_asleep(&server, &group, T0);
+    assert!(
+        Leaving::verify_asleep(&from_server, &server.public(), &g.m, T0).is_none(),
+        "a server never goes to sleep"
+    );
+    assert!(
+        Leaving::verify_asleep(&good, &desktop.public(), &g.m, T0).is_none(),
+        "with a server the devices fall back to it, not to each other"
+    );
+    g.m.revoke(&server.public()).await.unwrap();
+    assert!(Leaving::verify_asleep(&good, &desktop.public(), &g.m, T0).is_some());
+    g.m.revoke(&desktop.public()).await.unwrap();
+    assert!(
+        Leaving::verify_asleep(&good, &desktop.public(), &g.m, T0).is_none(),
+        "a revoked device"
+    );
+}
+
+#[test]
+fn who_may_lead_follows_the_last_writer_in_a_group_of_devices() {
+    let desktop = Identity::generate().public();
+    let phone = Identity::generate().public();
+    let w = |alive: Option<bool>, released: bool| Writer {
+        node: Some(desktop),
+        counts: true,
+        alive,
+        released,
+        holds: false,
+    };
+    assert_eq!(device_lead(Writer::default(), true, None), Lead::Any);
+    assert_eq!(
+        device_lead(
+            Writer {
+                counts: false,
+                ..w(None, false)
+            },
+            true,
+            None
+        ),
+        Lead::Any,
+        "a revoked writer keeps nothing"
+    );
+    assert_eq!(
+        device_lead(w(Some(true), false), true, None),
+        Lead::Only(vec![desktop]),
+        "a running writer keeps its account"
+    );
+    assert_eq!(
+        device_lead(w(Some(false), false), true, None),
+        Lead::Any,
+        "a writer that released its lease and hands back"
+    );
+    assert_eq!(
+        device_lead(
+            Writer {
+                holds: true,
+                ..w(Some(false), false)
+            },
+            true,
+            Some(phone)
+        ),
+        Lead::Only(vec![desktop, phone]),
+        "a writer whose lease ran out instead of being released keeps its queue"
+    );
+    assert_eq!(device_lead(w(None, true), true, None), Lead::Any);
+    assert_eq!(
+        device_lead(w(None, false), true, None),
+        Lead::Only(vec![desktop]),
+        "a writer that vanished without releasing waits for a takeover by hand"
+    );
+    assert_eq!(
+        device_lead(w(None, true), false, None),
+        Lead::Only(vec![desktop]),
+        "without the arbiter nobody else is chosen"
+    );
+    let on_phone = Writer {
+        node: Some(phone),
+        counts: true,
+        alive: Some(true),
+        released: false,
+        holds: false,
+    };
+    assert_eq!(
+        device_lead(on_phone, true, Some(desktop)),
+        Lead::Only(vec![phone, desktop]),
+        "the desktop takes back what it released"
+    );
+    assert_eq!(
+        device_lead(on_phone, true, Some(phone)),
+        Lead::Only(vec![phone])
+    );
+}

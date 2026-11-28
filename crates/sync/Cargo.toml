@@ -12,6 +12,10 @@ readme = "docs/README.md"
 [package.metadata.dojo]
 kind = "library"
 
+[features]
+# Fault injection for the node's tests: `Replication::mute_replies`.
+testing = []
+
 [dependencies]
 rowboat-group.workspace = true
 rowboat-api.workspace = true

@@ -220,6 +220,8 @@ pub async fn validation(api: &dyn NodeApi) {
         text: String::new(),
         reply: None,
         attachments: vec![],
+        cursor: None,
+        revision: 0,
     };
     assert_kind(
         api.save_draft(draft.clone()).await,
@@ -284,17 +286,18 @@ async fn group(api: &dyn NodeApi, info: &NodeInfo) {
         "unknown invite",
     );
     assert_kind(
-        api.revoke_node(CANARY).await,
+        api.revoke_node(CANARY, None).await,
         NodeError::InvalidInput,
         "node id",
     );
     assert_kind(
-        api.revoke_node(&info.node_id).await,
+        api.revoke_node(&info.node_id, Some(crate::WipeMode::Keys))
+            .await,
         NodeError::InvalidInput,
         "revoking itself",
     );
     assert_kind(
-        api.revoke_node(&"a".repeat(52)).await,
+        api.revoke_node(&"a".repeat(52), None).await,
         NodeError::NotFound,
         "a node the group never had",
     );
@@ -319,6 +322,33 @@ async fn group(api: &dyn NodeApi, info: &NodeInfo) {
         api.grant_to_server(&"a".repeat(52), &[]).await,
         NodeError::NotFound,
         "a server the group never had",
+    );
+    assert_kind(
+        api.withdraw_from_server(CANARY, &[]).await,
+        NodeError::InvalidInput,
+        "withdrawn server id",
+    );
+    assert_kind(
+        api.withdraw_from_server(&"a".repeat(52), &[]).await,
+        NodeError::NotFound,
+        "withdrawing from a server the group never had",
+    );
+    assert_kind(
+        api.withdraw_from_server(&info.node_id, &[]).await,
+        NodeError::NotFound,
+        "this node is no server",
+    );
+    let many: Vec<AccountId> = (0..=group::MAX_GRANTS)
+        .map(|n| {
+            let letter = |d: usize| char::from(b'a' + (d % 26) as u8);
+            let (x, y, z) = (letter(n / 676), letter(n / 26), letter(n));
+            AccountId::new(format!("a{}{x}{y}{z}", "b".repeat(23))).unwrap()
+        })
+        .collect();
+    assert_kind(
+        api.withdraw_from_server(&"a".repeat(52), &many).await,
+        NodeError::InvalidInput,
+        "too many accounts",
     );
     assert_kind(
         api.rename_node(CANARY, Some("name")).await,
@@ -347,6 +377,12 @@ async fn group(api: &dyn NodeApi, info: &NodeInfo) {
         Some("Suite")
     );
     api.rename_node(&info.node_id, None).await.unwrap();
+    let membership = api.membership_status().await.unwrap();
+    assert!(!membership.revoked, "a fresh node is not revoked");
+    assert!(
+        !membership.locked,
+        "a node alone in its group or just started is not locked"
+    );
     let status = api.group_status().await.unwrap();
     let mut accounts: Vec<_> = status.leaders.iter().map(|l| l.account.clone()).collect();
     accounts.sort();

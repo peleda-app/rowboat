@@ -140,11 +140,23 @@ impl Host for NodeHost {
         }
     }
 
-    fn previous_owner_silent(&self, _: &skein_core::AccountId) -> bool {
-        self.core.upgrade().is_some_and(|core| {
-            core.arbiter.arbiter().fallback()
-                && core.arbiter.fallback_reason() == Some(crate::fallback::Reason::Silence)
-        })
+    async fn silent_takeover(&self, account: &skein_core::AccountId) -> Option<i64> {
+        let core = self.core.upgrade()?;
+        crate::handover::takeover(&core, account.as_str())
+            .await
+            .map(|t| t.at_ms)
+    }
+
+    async fn answered(
+        &self,
+        peer: &PublicKey,
+        asked: &[skein_core::AccountId],
+        heads: &[(skein_core::AccountId, u64, Option<rowboat_sync::GrantKind>)],
+    ) {
+        if let Some(core) = self.core.upgrade() {
+            core.arbiter.holder_answered(peer, asked, heads).await;
+        }
+        self.answered_slept(peer, asked, heads).await;
     }
 
     async fn superseded(&self, account: &skein_core::AccountId, fence: u64) {
@@ -191,6 +203,10 @@ impl Host for NodeHost {
         core.hub.send(NodeEvent::AccountsChanged);
     }
 
+    fn cancelled(&self, account: &skein_core::AccountId, command: &str) {
+        self.cancelled_send(account, command);
+    }
+
     fn settled(&self, account: &skein_core::AccountId, command: &str, outcome: Settled) {
         let (Some(core), Some(account), Ok(id)) = (
             self.core.upgrade(),
@@ -225,6 +241,61 @@ impl Host for NodeHost {
             account,
             command: id,
             outcome,
+        });
+    }
+}
+
+impl NodeHost {
+    async fn answered_slept(
+        &self,
+        peer: &PublicKey,
+        asked: &[skein_core::AccountId],
+        heads: &[(skein_core::AccountId, u64, Option<rowboat_sync::GrantKind>)],
+    ) {
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        if !core.arbiter.device_mode() {
+            return;
+        }
+        let Ok(m) = core.group.membership() else {
+            return;
+        };
+        let devices = crate::fallback::candidates(&m);
+        if !devices.contains(peer) {
+            return;
+        }
+        let me = m.node();
+        let others: Vec<PublicKey> = devices.into_iter().filter(|k| *k != me).collect();
+        for account in asked {
+            let Some(fence) = core.arbiter.slept(account.as_str()) else {
+                continue;
+            };
+            if !heads.iter().any(|(a, f, _)| a == account && *f > fence) {
+                core.arbiter
+                    .nothing_newer(account.as_str(), *peer, &others)
+                    .await;
+            }
+        }
+    }
+
+    fn cancelled_send(&self, account: &skein_core::AccountId, command: &str) {
+        let (Some(core), Some(account), Ok(id)) = (
+            self.core.upgrade(),
+            skein_account(account),
+            CommandId::new(command.to_owned()),
+        ) else {
+            return;
+        };
+        core.sends.remove(command);
+        let _ = core.chores.try_send(Chore::SendDone {
+            command: command.to_owned(),
+            sent: false,
+        });
+        core.hub.send(NodeEvent::CommandSettled {
+            account,
+            command: id,
+            outcome: CommandOutcome::Cancelled,
         });
     }
 }
@@ -283,6 +354,8 @@ pub(crate) async fn run(
         let work = async {
             if round {
                 replication.round().await;
+                replication.pull_drafts_in_background();
+                replication.resend_drafts().await;
                 replication.prune().await;
             } else if replication.outbox_len() > 0 {
                 replication.flush().await;

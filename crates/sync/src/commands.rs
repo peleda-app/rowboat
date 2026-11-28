@@ -26,6 +26,8 @@ pub const COMMAND_VERSION: u8 = 1;
 pub const COMMAND_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// How long a sync request stays valid, in milliseconds.
 pub const SYNC_TTL_MS: i64 = 60 * 60 * 1000;
+/// How long a draft save stays valid, in milliseconds.
+pub const DRAFT_TTL_MS: i64 = crate::drafts::DRAFT_TTL_MS;
 /// How long the owner keeps a `cmdkey` record, in milliseconds: longer than any command's
 /// validity plus skew, so an expired replay can never run again.
 pub const CMDKEY_TTL_MS: i64 = 2 * 24 * 60 * 60 * 1000;
@@ -51,6 +53,12 @@ pub enum RemoteRequest {
     },
     /// Sync the account now.
     SyncNow,
+    /// Keep this revision of a draft, or its tombstone, unless the owner holds a newer one
+    /// (`mail-draft`, repeatable; the idempotency key is derived from the draft id and revision).
+    DraftSave {
+        /// The entry; its body travels apart, fetched by hash from the issuer.
+        entry: Box<crate::drafts::DraftEntry>,
+    },
 }
 
 impl RemoteRequest {
@@ -72,6 +80,7 @@ impl RemoteRequest {
                 },
                 Self::Cancel { .. } => C::SendCancel,
                 Self::SyncNow => C::Sync,
+                Self::DraftSave { .. } => C::Draft,
             }
             .as_str(),
         )
@@ -110,6 +119,19 @@ pub fn derive_queue_id(issuer: &[u8; 32], resource: &str, key: &str) -> Option<C
     random[6..].copy_from_slice(&digest.as_bytes()[..10]);
     let id = ulid::Ulid::from_parts(u.timestamp_ms(), u128::from_be_bytes(random));
     CommandId::new(id.to_string()).ok()
+}
+
+/// The idempotency key of saving revision `revision` of draft `id`: a ULID whose time is the
+/// revision (the node's revisions are Unix milliseconds or just above) and whose random part is
+/// a hash of the id, so one revision is one key. `None` past the ULID's 48-bit time.
+pub fn draft_key(id: &str, revision: u64) -> Option<String> {
+    if revision >= crate::drafts::MAX_REVISION {
+        return None;
+    }
+    let digest = blake3::derive_key("rowboat-draft-key-v1", id.as_bytes());
+    let mut random = [0u8; 16];
+    random[6..].copy_from_slice(&digest[..10]);
+    Some(ulid::Ulid::from_parts(revision, u128::from_be_bytes(random)).to_string())
 }
 
 /// The messages of the command protocol.
@@ -218,6 +240,25 @@ mod tests {
             }),
         };
         assert_eq!(create.class(), None, "not a remote call");
+    }
+
+    #[test]
+    fn draft_keys_are_one_per_revision() {
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let a = draft_key(id, 1_800_000_000_000).unwrap();
+        assert_eq!(a, draft_key(id, 1_800_000_000_000).unwrap());
+        assert_ne!(a, draft_key(id, 1_800_000_000_001).unwrap());
+        assert_ne!(
+            a,
+            draft_key("01ARZ3NDEKTSV4RRFFQ69G5FAW", 1_800_000_000_000).unwrap()
+        );
+        assert!(derive_queue_id(&[1; 32], "acct-a", &a).is_some());
+        assert!(draft_key(id, 1 << 48).is_none());
+        let save = RemoteRequest::DraftSave {
+            entry: Box::new(crate::drafts::DraftEntry::tombstone(id, 5, 1)),
+        };
+        assert_eq!(save.class(), Some("mail-draft"));
+        assert_eq!(decode_request(&save.encode()).unwrap(), save);
     }
 
     #[test]

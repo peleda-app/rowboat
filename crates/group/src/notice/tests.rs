@@ -68,7 +68,7 @@ async fn pair(endpoints: &MemoryEndpoints) -> (Clock, Identity, Pair) {
         .await
         .unwrap()
         .link;
-    let serving = serve(a.clone(), a_link.clone(), LIMIT).await.unwrap();
+    let serving = serve(a.clone(), a_link.clone(), None, LIMIT).await.unwrap();
     (
         clock,
         member,

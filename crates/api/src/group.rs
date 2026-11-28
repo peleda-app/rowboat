@@ -116,11 +116,68 @@ pub struct GroupStatus {
     pub leaders: Vec<AccountLeader>,
 }
 
+/// The shortest takeover delay [`crate::NodeApi::set_takeover_delay`] accepts, in milliseconds
+/// (a node of the test profile accepts a second).
+pub const MIN_TAKEOVER_DELAY_MS: u64 = 60_000;
+/// The longest takeover delay [`crate::NodeApi::set_takeover_delay`] accepts, in milliseconds.
+pub const MAX_TAKEOVER_DELAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long the group's server must be silent before the devices take its accounts over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverDelay {
+    /// The group's delay in milliseconds, as a device set it for every node of the group; `None`
+    /// until one did (every node then uses its profile's: five minutes, ten on a phone).
+    pub group_ms: Option<u64>,
+    /// The delay this node uses now, in milliseconds: the group's, twice the group's on a phone
+    /// (desktops take a silent server's accounts first), else the profile's.
+    pub this_node_ms: u64,
+}
+
 /// What a revocation left for the person to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revoked {
     /// Accounts the revoked node could lead: it may have kept their passwords or tokens, so they
     /// must be changed (or the OAuth grant revoked).
+    pub secrets_rotation_required: Vec<AccountId>,
+    /// The wipe placed with the revocation, when one was asked for.
+    #[serde(default)]
+    pub wipe: Option<WipeMode>,
+}
+
+/// What a revoked device erases when its wipe arrives (GROUP.md, "Lost devices").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WipeMode {
+    /// Its keys (node key, member key, data keys), so its sealed data no longer opens.
+    Keys,
+    /// Its keys and its data.
+    KeysAndData,
+}
+
+/// Whether this node's membership is confirmed (GROUP.md, "Lost devices", question 53).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipStatus {
+    /// Whether the node ever had a verified contact with its group: a group log head equal to or
+    /// newer than its own from another counting node or the server.
+    pub confirmed: bool,
+    /// Whole days since the last verified contact (or since the node began counting, before the
+    /// first), on the node's monotonic clock.
+    pub days_since: u32,
+    /// Whether reads and commands are refused with [`crate::NodeError::MembershipLocked`] until a
+    /// valid head arrives. Never set when the self-lock is off or the node has no other nodes.
+    pub locked: bool,
+    /// Whether the group revoked this node.
+    pub revoked: bool,
+    /// The silence limit in force, in milliseconds; `0` when the self-lock is off.
+    #[serde(default)]
+    pub limit_ms: u64,
+}
+
+/// What taking accounts back from a server left for the person to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Withdrawn {
+    /// Accounts the server could lead: it held their passwords or tokens and may have kept them,
+    /// so they should be changed (or the OAuth grant revoked). Empty when nothing was taken back.
     pub secrets_rotation_required: Vec<AccountId>,
 }
 

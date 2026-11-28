@@ -23,7 +23,7 @@ pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_SUBJECT_CHARS: usize = 998;
 /// Most characters of a display name or attachment name.
 pub const MAX_NAME_CHARS: usize = 200;
-/// Most local drafts of the node.
+/// Most drafts of the node, and of one account on its owner.
 pub const MAX_DRAFTS: usize = 200;
 /// Most address suggestions.
 pub const MAX_SUGGESTIONS: u32 = 20;
@@ -557,6 +557,14 @@ pub struct Draft {
     /// Attachments.
     #[serde(default)]
     pub attachments: Vec<DraftAttachment>,
+    /// Where the cursor stands in `text`, in UTF-8 bytes on a character boundary, so another
+    /// device continues writing there.
+    #[serde(default)]
+    pub cursor: Option<u32>,
+    /// The revision the node saved it under; newer saves of the same draft carry higher ones.
+    /// Set by the node: ignored in `save_draft` and `send`.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// A draft in a list.
@@ -574,6 +582,9 @@ pub struct DraftSummary {
     pub attachments: u32,
     /// When it was last saved, milliseconds since the epoch.
     pub updated_at: i64,
+    /// The revision it was saved under ([`Draft::revision`]).
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// A queued send.

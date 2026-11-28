@@ -4988,6 +4988,7 @@ name = "rowboat-group"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "baton-command",
  "baton-core",
  "baton-group",
  "baton-identity",

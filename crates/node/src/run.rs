@@ -187,6 +187,7 @@ impl Node {
         }));
         {
             let arbiter = core.arbiter.clone();
+            let records = Arc::downgrade(&core);
             let wake = arbiter.woken();
             let every = timing.heartbeat;
             let mut stop = self.stop.subscribe();
@@ -200,6 +201,12 @@ impl Node {
                         r = stop.wait_for(|s| *s) => {
                             drop(r);
                             break;
+                        }
+                    }
+                    if let Some(core) = records.upgrade() {
+                        crate::push::ensure_loaded(&core).await;
+                        if let Ok(m) = core.group.membership() {
+                            arbiter.follow_group_takeover(core.notifier.takeover(&m));
                         }
                     }
                     arbiter.watch_round().await;
@@ -233,6 +240,10 @@ impl Node {
             },
             self.stop.subscribe(),
         )));
+        tasks.push(tokio::spawn(crate::withdraw::run(
+            core.clone(),
+            self.stop.subscribe(),
+        )));
         tasks.push(tokio::spawn(watch_revocation(
             core.clone(),
             self.stop.subscribe(),
@@ -262,6 +273,90 @@ impl Node {
             return false;
         }
         self.core.arbiter.announce_leaving().await
+    }
+
+    /// Before this device sleeps (question 47): stops running, releases every account it leads
+    /// at a clean point with its state offered to the devices that may lead it, waiting at most
+    /// `within`, then stops arbitrating for the group. In a group of devices only, it then tells
+    /// the other devices with a signed notice that it released its accounts, so a device that can
+    /// run (the strongest one, a phone in the foreground) takes them while this one sleeps; the
+    /// accounts it wrote last go back to it once it runs again ([`Node::wake`]). In a group with a
+    /// server the server takes them. Returns whether every account was released in time; the
+    /// notice goes out only then. With nobody to hand to (a group of one device) it changes
+    /// nothing and returns false.
+    pub async fn prepare_sleep(&self, within: Duration) -> bool {
+        let core = &self.core;
+        if !core.arbiter.shared() {
+            return false;
+        }
+        core.can_run
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(e) = core.engine.get() {
+            e.set_can_run(false);
+        }
+        if core.arbiter.device_mode()
+            && let Ok(m) = core.group.membership()
+        {
+            let me = m.node();
+            for meta in crate::api::all_metas(core).await.unwrap_or_default() {
+                let Ok(account) = skein_core::AccountId::new(meta.account.as_str()) else {
+                    continue;
+                };
+                if let (Some(w), fence) = crate::leases::head_writer(core, &account).await
+                    && w == me
+                {
+                    core.arbiter.mark_home(account.as_str(), me, fence);
+                }
+            }
+        }
+        let done = self.hand_back(within).await;
+        let mut let_go = Vec::new();
+        if core.arbiter.device_mode()
+            && let Ok(m) = core.group.membership()
+        {
+            let me = m.node();
+            for meta in crate::api::all_metas(core).await.unwrap_or_default() {
+                let Ok(account) = skein_core::AccountId::new(meta.account.as_str()) else {
+                    continue;
+                };
+                if core.leads(account.as_str()) {
+                    continue;
+                }
+                if let (Some(w), fence) = crate::leases::head_writer(core, &account).await
+                    && w == me
+                {
+                    let_go.push((account, fence));
+                }
+            }
+        }
+        core.arbiter.set_runnable(false);
+        core.arbiter.watch_round().await;
+        for (account, fence) in let_go {
+            core.arbiter.mark_slept(account.as_str(), fence).await;
+        }
+        if done && core.arbiter.device_mode() {
+            core.arbiter.announce_asleep().await;
+        }
+        info!(done, "ready to sleep");
+        done
+    }
+
+    /// After [`Node::prepare_sleep`]: catches up first (asks the peers for the newest heads of
+    /// every account, waiting at most `within`), then runs again, so the accounts that went to
+    /// another device while this one slept come back through a cooperative handover with that
+    /// device's newest state, never by fetching again. An account this device let go to another
+    /// one stays with the other devices, kept across restarts, until this device holds a head
+    /// above the one it let go at, every other device answered with nothing newer, or the person
+    /// takes it over by hand ([`rowboat_api::NodeApi::take_over_from`]); it never continues
+    /// from its own stale head while the device that led meanwhile is out of reach.
+    pub async fn wake(&self, within: Duration) {
+        self.core.arbiter.woke();
+        if let Ok(r) = self.core.replication() {
+            let _ = tokio::time::timeout(within, r.round()).await;
+        }
+        crate::leases::refresh_eligibility(&self.core).await;
+        self.set_can_run(true);
+        info!("awake");
     }
 
     /// Waits at most `within` for the hand-back that [`Node::set_can_run`]`(false)` started:
@@ -374,9 +469,7 @@ async fn watch_revocation(core: Arc<Core>, mut stop: tokio::sync::watch::Receive
         if let Some(e) = core.engine.get() {
             e.set_can_run(false);
         }
-        if let Some(hook) = &core.on_revoked {
-            hook();
-        }
+        core.group.lost.fire();
     };
     if core.group.membership().is_ok_and(|m| m.is_revoked()) {
         fire(&core);
@@ -469,6 +562,13 @@ async fn housekeeping(
             chore = chores.recv() => match chore {
                 Some(Chore::SendDone { command, sent }) => {
                     if let Err(e) = crate::api::settle_draft(&core, &command, sent).await {
+                        warn!(command = %command, error = %e, "settling a draft failed");
+                    }
+                }
+                Some(Chore::Settled { account, command, sent }) => {
+                    if core.leads(account.as_str())
+                        && let Err(e) = crate::api::settle_draft(&core, &command, sent).await
+                    {
                         warn!(command = %command, error = %e, "settling a draft failed");
                     }
                 }

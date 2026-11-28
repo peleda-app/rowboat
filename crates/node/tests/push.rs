@@ -32,7 +32,8 @@ fn spec(class: NodeClass, fakes: &FakeProviders, endpoints: &Arc<dyn Endpoints>)
         fakes: fakes.clone(),
         endpoints: endpoints.clone(),
         timing: group_timing(),
-        on_revoked: None,
+        on_wipe: None,
+        lock: None,
     }
 }
 
@@ -415,7 +416,12 @@ async fn a_removed_device_gets_nothing() {
     register_fcm(&phone).await;
     knows_device(&desktop, phone.node.node_id()).await;
     let removed = phone.node.node_id().to_owned();
-    desktop.node.api().revoke_node(&removed).await.unwrap();
+    desktop
+        .node
+        .api()
+        .revoke_node(&removed, None)
+        .await
+        .unwrap();
     assert!(desktop.node.api().push_devices().await.unwrap().is_empty());
     phone.node.shutdown().await;
 
@@ -529,7 +535,12 @@ async fn forged_and_replayed_registrations_are_refused() {
     let late = other
         .node
         .sign_record_for_tests(Some(&other_id), 9, Some(b"late".to_vec()));
-    desktop.node.api().revoke_node(&other_id).await.unwrap();
+    desktop
+        .node
+        .api()
+        .revoke_node(&other_id, None)
+        .await
+        .unwrap();
     assert_eq!(
         desktop.node.take_records_for_tests(vec![late]).await,
         0,

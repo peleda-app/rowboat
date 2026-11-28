@@ -6,7 +6,6 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use baton_lease::NodeClass;
 use futures::StreamExt;
@@ -31,7 +30,8 @@ fn spec(class: NodeClass, fakes: &FakeProviders, endpoints: &Arc<dyn Endpoints>)
         fakes: fakes.clone(),
         endpoints: endpoints.clone(),
         timing: group_timing(),
-        on_revoked: None,
+        on_wipe: None,
+        lock: None,
     }
 }
 
@@ -259,12 +259,12 @@ struct Trio {
 
 /// A server that does not lead (the arbiter only) and two desktops: `first` is the one the
 /// lease went to (the weighted choice among equals), `second` follows it.
-async fn trio(revoked: Option<rowboat_node::RevokedHook>) -> Trio {
+async fn trio(wiped: Option<rowboat_node::WipeHook>) -> Trio {
     let memory = MemoryEndpoints::new();
     let endpoints: Arc<dyn Endpoints> = Arc::new(memory.clone());
     let fakes = FakeProviders::new();
     let mut desktop_spec = spec(NodeClass::Desktop, &fakes, &endpoints);
-    desktop_spec.on_revoked = revoked;
+    desktop_spec.on_wipe = wiped;
     let server_spec = spec(NodeClass::Server, &fakes, &endpoints);
     let first = test_node_as(&desktop_spec).await.unwrap();
     seed(&first, "cai", "INBOX", 3).await;
@@ -390,35 +390,113 @@ async fn a_partitioned_holder_that_still_writes_is_refused_everywhere() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_revoked_holder_loses_its_lease_and_learns_why() {
-    log();
-    let fired = Arc::new(AtomicUsize::new(0));
+fn recorder() -> (Arc<std::sync::Mutex<Vec<WipeMode>>>, rowboat_node::WipeHook) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let hook = {
-        let fired = fired.clone();
-        Arc::new(move || {
-            fired.fetch_add(1, Ordering::SeqCst);
-        }) as rowboat_node::RevokedHook
+        let seen = seen.clone();
+        Arc::new(move |mode| seen.lock().unwrap().push(mode)) as rowboat_node::WipeHook
     };
+    (seen, hook)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_holder_loses_its_lease_and_wipes() {
+    log();
+    let (seen, hook) = recorder();
     let t = trio(Some(hook)).await;
-    t.second
+    let revoked = t
+        .second
         .node
         .api()
-        .revoke_node(t.first.node.node_id())
+        .revoke_node(t.first.node.node_id(), Some(WipeMode::KeysAndData))
         .await
         .unwrap();
+    assert_eq!(revoked.wipe, Some(WipeMode::KeysAndData));
     leads(&t.second, &t.account).await;
     add_mail(&t.fakes, "cai", 3, 1).await;
     shows(&t.second, &t.account, 4).await;
-    until("the revocation notice", || async {
-        fired.load(Ordering::SeqCst) > 0
+    until("the wipe to arrive with the revocation notice", || async {
+        !seen.lock().unwrap().is_empty()
     })
     .await;
     until("the revoked node to stop leading", || async {
         !t.first.node.leads(&t.account)
     })
     .await;
-    assert_eq!(fired.load(Ordering::SeqCst), 1, "the hook runs once");
+    let status = t.first.node.api().membership_status().await.unwrap();
+    assert!(status.revoked);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![WipeMode::KeysAndData],
+        "the hook runs once, with the mode"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wipe_reaches_the_device_through_the_server() {
+    log();
+    let (seen, hook) = recorder();
+    let t = trio(Some(hook)).await;
+    let ids = [
+        t.first.node.node_id().to_owned(),
+        t.second.node.node_id().to_owned(),
+        t.server.node.node_id().to_owned(),
+    ];
+    let key = |id: &str| {
+        baton_identity::PublicKey::from_node_id(&baton_core::NodeId::new(id).unwrap()).unwrap()
+    };
+    let hub = t.memory.hub();
+    hub.partition(&[&[key(&ids[0])], &[key(&ids[1]), key(&ids[2])]]);
+    t.second
+        .node
+        .api()
+        .revoke_node(&ids[0], Some(WipeMode::Keys))
+        .await
+        .unwrap();
+    until("the server to hold the wipe", || async {
+        t.server.node.holds_wipe_for_tests(&ids[0])
+    })
+    .await;
+    assert!(seen.lock().unwrap().is_empty(), "cut off, nothing arrived");
+    hub.partition(&[&[key(&ids[0]), key(&ids[2])], &[key(&ids[1])]]);
+    until("the wipe to arrive from the server", || async {
+        !seen.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(*seen.lock().unwrap(), vec![WipeMode::Keys]);
+    hub.heal();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_without_a_wipe_calls_no_hook() {
+    log();
+    let (seen, hook) = recorder();
+    let t = trio(Some(hook)).await;
+    let revoked = t
+        .second
+        .node
+        .api()
+        .revoke_node(t.first.node.node_id(), None)
+        .await
+        .unwrap();
+    assert_eq!(revoked.wipe, None);
+    until("the revoked node to learn of it", || async {
+        t.first
+            .node
+            .api()
+            .membership_status()
+            .await
+            .is_ok_and(|s| s.revoked)
+    })
+    .await;
+    until("the revoked node to stop leading", || async {
+        !t.first.node.leads(&t.account)
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

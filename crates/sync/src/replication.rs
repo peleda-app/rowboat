@@ -29,9 +29,13 @@ use crate::replica::{Caught, Replica, fork_path};
 use crate::tier::{Peers, Served};
 use crate::{Host, Settled, SyncError, verify_remote};
 
+mod drafts;
+
 const OUTBOX: &str = "rowboat/outbox";
 const STAGED: &str = "rowboat/handover";
 const CMDKEYS: &str = "rowboat/cmdkeys";
+const ATTEMPTED: &str = "rowboat/attempted";
+const CANCELS: &str = "rowboat/cancels";
 const MAX_SERVED: usize = 8;
 const MAX_PRUNE: usize = 10_000;
 
@@ -94,6 +98,10 @@ pub struct Replication {
     running: Arc<Mutex<BTreeSet<String>>>,
     fetches: Arc<std::sync::atomic::AtomicUsize>,
     attempted: Mutex<BTreeSet<String>>,
+    drafting: tokio::sync::Mutex<()>,
+    pulling: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "testing")]
+    mute: std::sync::atomic::AtomicBool,
 }
 
 struct Running {
@@ -183,6 +191,12 @@ fn refusal(e: &CommandError) -> &'static str {
     }
 }
 
+/// Whether running `body` twice could do harm (a second send, a move or delete of what moved
+/// since); flag changes are idempotent.
+fn unrepeatable(body: &CommandBody) -> bool {
+    !matches!(body, CommandBody::SetFlags { .. })
+}
+
 fn failed(reason: &str) -> Outcome {
     Outcome::Failed {
         reason: reason.to_owned(),
@@ -231,6 +245,10 @@ impl Replication {
             running: Arc::default(),
             fetches: Arc::default(),
             attempted: Mutex::new(BTreeSet::new()),
+            drafting: tokio::sync::Mutex::new(()),
+            pulling: Arc::default(),
+            #[cfg(feature = "testing")]
+            mute: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -264,6 +282,7 @@ impl Replication {
             }
             after = page.last().cloned();
         }
+        self.load_attempted().await?;
         let forks = self
             .local
             .control
@@ -277,6 +296,73 @@ impl Replication {
             }
         }
         Ok(())
+    }
+
+    async fn load_attempted(&self) -> Result<(), SyncError> {
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .local
+                .control
+                .list(&self.tenant, ATTEMPTED, after.as_deref(), 1000)
+                .await
+                .map_err(storage)?;
+            for path in &page {
+                let Some(queue) = path.rsplit('/').next() else {
+                    continue;
+                };
+                let waiting = self.outbox.lock().expect("outbox lock").contains_key(queue);
+                if waiting {
+                    self.attempted
+                        .lock()
+                        .expect("attempted lock")
+                        .insert(queue.to_owned());
+                } else {
+                    let _ = self
+                        .local
+                        .control
+                        .delete(&self.tenant, path, Expect::Any)
+                        .await;
+                }
+            }
+            if page.len() < 1000 {
+                return Ok(());
+            }
+            after = page.last().cloned();
+        }
+    }
+
+    async fn mark_attempted(&self, queue: &str) -> Result<(), SyncError> {
+        if self
+            .attempted
+            .lock()
+            .expect("attempted lock")
+            .contains(queue)
+        {
+            return Ok(());
+        }
+        self.local
+            .control
+            .put(
+                &self.tenant,
+                &format!("{ATTEMPTED}/{queue}"),
+                Bytes::from_static(b"1"),
+                Expect::Any,
+            )
+            .await
+            .map_err(storage)?;
+        self.attempted
+            .lock()
+            .expect("attempted lock")
+            .insert(queue.to_owned());
+        Ok(())
+    }
+
+    /// While `on`, commands from other nodes are handled as usual but their answers are never
+    /// sent: the issuer sees the owner go silent after running them (tests only).
+    #[cfg(feature = "testing")]
+    pub fn mute_replies(&self, on: bool) {
+        self.mute.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Who to ask, and the fetcher.
@@ -316,12 +402,15 @@ impl Replication {
         let handover = self
             .listen(&link, HANDOVER_PROTOCOL, Self::serve_offer)
             .await?;
+        let drafts = self
+            .listen(&link, crate::drafts::DRAFTS_PROTOCOL, Self::serve_drafts)
+            .await?;
         self.peers.set_fetcher(Some(fetcher));
         *self.link.write().expect("link lock") = Some(link);
         self.serving
             .lock()
             .expect("serving lock")
-            .extend([fetch, heads, commands, handover]);
+            .extend([fetch, heads, commands, handover, drafts]);
         Ok(())
     }
 
@@ -490,6 +579,7 @@ impl Replication {
                     .await;
                 for (peer, r) in got {
                     if let Ok(entries) = r {
+                        self.tell_answered(&peer, chunk, &entries).await;
                         answers.push((peer, entries));
                     }
                 }
@@ -498,6 +588,24 @@ impl Replication {
         let out = self.consider(answers).await;
         self.flush().await;
         out
+    }
+
+    async fn tell_answered(&self, peer: &PublicKey, asked: &[AccountId], entries: &[WireHead]) {
+        let now = (self.now)();
+        let heads: Vec<(AccountId, u64, Option<crate::GrantKind>)> = entries
+            .iter()
+            .take(MAX_ACCOUNTS)
+            .filter_map(|e| {
+                let (signed, _) = e.signed(&self.tenant).ok()?;
+                if !asked.contains(&signed.head.account) {
+                    return None;
+                }
+                verify_remote(&self.membership, &signed, now).ok()?;
+                let kind = crate::head_grant(&signed).map(|g| g.kind);
+                Some((signed.head.account.clone(), signed.head.fence.0, kind))
+            })
+            .collect();
+        self.host.answered(peer, asked, &heads).await;
     }
 
     async fn consider(
@@ -957,7 +1065,9 @@ impl Replication {
         Ok(queue)
     }
 
-    /// Asks the owner of `account` to cancel the send `command` issued here.
+    /// Asks the owner of `account` to cancel the send `command` issued here. Only the owner's
+    /// answer settles it: [`Host::cancelled`] once the owner cancelled it, nothing when the owner
+    /// refused (the send's own outcome follows).
     pub async fn cancel(
         self: &Arc<Self>,
         account: &AccountId,
@@ -968,6 +1078,16 @@ impl Replication {
             command: command.clone(),
         };
         let bytes = self.issue(account, &request, key.as_str(), COMMAND_TTL_MS)?;
+        self.local
+            .control
+            .put(
+                &self.tenant,
+                &format!("{CANCELS}/{key}"),
+                Bytes::from(command.to_string()),
+                Expect::Any,
+            )
+            .await
+            .map_err(storage)?;
         self.enqueue(OutboxEntry {
             v: 1,
             account: account.to_string(),
@@ -1038,14 +1158,49 @@ impl Replication {
                 .lock()
                 .expect("outbox lock")
                 .remove(&entry.queue);
-            self.attempted
+            let was = self
+                .attempted
                 .lock()
                 .expect("attempted lock")
                 .remove(&entry.queue);
+            if was {
+                let _ = self
+                    .local
+                    .control
+                    .delete(
+                        &self.tenant,
+                        &format!("{ATTEMPTED}/{}", entry.queue),
+                        Expect::Any,
+                    )
+                    .await;
+            }
+            if self.draft_settled(&entry.queue, settled.as_ref()).await {
+                continue;
+            }
+            if let Some(send) = self.take_cancel(&entry.queue).await {
+                match (&settled, AccountId::new(entry.account.clone())) {
+                    (None, Ok(account)) => self.host.cancelled(&account, &send),
+                    (Some(s), _) => info!(outcome = ?s, "the owner did not cancel a send"),
+                    _ => {}
+                }
+                continue;
+            }
             if let (Some(s), Ok(account)) = (settled, AccountId::new(entry.account.clone())) {
                 self.host.settled(&account, &entry.queue, s);
             }
         }
+    }
+
+    async fn take_cancel(&self, queue: &str) -> Option<String> {
+        let path = format!("{CANCELS}/{queue}");
+        let (bytes, _) = self.local.control.get(&self.tenant, &path).await.ok()??;
+        let _ = self
+            .local
+            .control
+            .delete(&self.tenant, &path, Expect::Any)
+            .await;
+        let send = String::from_utf8(bytes.to_vec()).ok()?;
+        CommandId::new(send.clone()).ok().map(|_| send)
     }
 
     async fn deliver(&self, entry: &OutboxEntry) -> Delivery {
@@ -1069,10 +1224,7 @@ impl Replication {
                 .lock()
                 .expect("attempted lock")
                 .contains(&entry.queue);
-            if sent_before && self.host.previous_owner_silent(&account) {
-                return Delivery::Settled(Settled::Uncertain);
-            }
-            let reply = self.handle(&entry.command).await;
+            let reply = self.handle_from(&entry.command, Some(sent_before)).await;
             return self.settle(&command, Some(reply));
         }
         let Some(link) = self.link() else {
@@ -1092,13 +1244,10 @@ impl Replication {
                 v: COMMAND_VERSION,
                 bytes: entry.command.clone(),
             };
+            self.mark_attempted(&entry.queue).await.ok()?;
             rowboat_group::wire::write_frame(&mut *s, &rowboat_group::wire::encode(&msg), limit)
                 .await
                 .ok()?;
-            self.attempted
-                .lock()
-                .expect("attempted lock")
-                .insert(entry.queue.clone());
             let bytes = rowboat_group::wire::read_frame(&mut *s, MAX_FRAME, limit)
                 .await
                 .ok()?;
@@ -1157,6 +1306,10 @@ impl Replication {
                 reason: "malformed".into(),
             },
         };
+        #[cfg(feature = "testing")]
+        if self.mute.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let _ = rowboat_group::wire::write_frame(
             &mut *stream,
             &rowboat_group::wire::encode(&reply),
@@ -1165,9 +1318,16 @@ impl Replication {
         .await;
     }
 
-    /// What the owner answers a command: a signed result, a refusal, "not here" (this node does
-    /// not lead the account) or "later" (its group log must catch up, or storage failed).
+    /// What the owner answers a command from another node: a signed result, a refusal, "not
+    /// here" (this node does not lead the account) or "later" (its group log must catch up, or
+    /// storage failed).
     pub(crate) async fn handle(&self, bytes: &[u8]) -> CmdMsg {
+        self.handle_from(bytes, None).await
+    }
+
+    /// [`Replication::handle`]; `own` is `Some(delivered)` for a command from this node's own
+    /// outbox, with whether it was ever delivered to another owner.
+    async fn handle_from(&self, bytes: &[u8], own: Option<bool>) -> CmdMsg {
         let refused = |reason: &str| CmdMsg::Refused {
             reason: reason.to_owned(),
         };
@@ -1199,7 +1359,7 @@ impl Replication {
             Err(CommandError::CatchUp) => return CmdMsg::Later,
             Err(e) => return refused(refusal(&e)),
         };
-        let outcome = match self.run(&account, &checked, now).await {
+        let outcome = match self.run(&account, &checked, now, own).await {
             Ok(o) => o,
             Err(()) => return CmdMsg::Later,
         };
@@ -1220,6 +1380,7 @@ impl Replication {
         account: &AccountId,
         checked: &baton_command::Checked,
         now: Timestamp,
+        own: Option<bool>,
     ) -> Result<Outcome, ()> {
         let Ok(request) = decode_request(&checked.payload) else {
             return Ok(failed("malformed"));
@@ -1250,7 +1411,24 @@ impl Replication {
                     Err(_) => Err(()),
                 }
             }
-            RemoteRequest::Submit { command } => self.queue(account, checked, *command, now).await,
+            RemoteRequest::Submit { command } => {
+                self.queue(account, checked, *command, now, own).await
+            }
+            RemoteRequest::DraftSave { entry } => {
+                if crate::commands::draft_key(&entry.id, entry.revision).as_deref()
+                    != Some(checked.idempotency_key.as_str())
+                {
+                    return Ok(failed("invalid"));
+                }
+                match self
+                    .apply_draft(account, *entry, Some(checked.issuer))
+                    .await
+                {
+                    drafts::Apply::Applied => Ok(Outcome::Applied),
+                    drafts::Apply::Refused(reason) => Ok(failed(reason)),
+                    drafts::Apply::Later => Err(()),
+                }
+            }
         }
     }
 
@@ -1306,6 +1484,7 @@ impl Replication {
         checked: &baton_command::Checked,
         command: Command,
         now: Timestamp,
+        own: Option<bool>,
     ) -> Result<Outcome, ()> {
         if &command.account != account {
             return Ok(failed("wrong_account"));
@@ -1364,6 +1543,14 @@ impl Replication {
                 Some(rec.state)
             }
         };
+        if record.is_none()
+            && self
+                .maybe_ran_before_takeover(account, checked, &command, own)
+                .await
+        {
+            info!(account = %account, command = %command.id, "a command the silent server may have run is uncertain");
+            return Ok(Outcome::Uncertain);
+        }
         let missing = match &command.body {
             CommandBody::Send { blob, .. } => !self
                 .local
@@ -1425,14 +1612,43 @@ impl Replication {
         outcome
     }
 
+    /// Whether `command`, of which this node holds no `cmdkey` record, may have run on the
+    /// server this node took `account` over from while that server was silent
+    /// ([`Host::silent_takeover`]): issued before the takeover, and either unrepeatable and from
+    /// another node, or this node's own and delivered to another owner before.
+    async fn maybe_ran_before_takeover(
+        &self,
+        account: &AccountId,
+        checked: &baton_command::Checked,
+        command: &Command,
+        own: Option<bool>,
+    ) -> bool {
+        let suspect = match own {
+            Some(delivered) => delivered,
+            None => unrepeatable(&command.body),
+        };
+        suspect
+            && self
+                .host
+                .silent_takeover(account)
+                .await
+                .is_some_and(|at| checked.issued_at.0 < at)
+    }
+
     #[cfg(test)]
     pub(crate) fn fetching(&self) -> usize {
         self.fetches.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Deletes `cmdkey` records older than [`CMDKEY_TTL_MS`], looking at most at 10,000.
-    /// Returns how many were deleted.
+    /// Deletes `cmdkey` records older than [`CMDKEY_TTL_MS`], looking at most at 10,000, and the
+    /// drafts' tombstones of led accounts older than [`crate::drafts::TOMBSTONE_TTL_MS`]. Returns
+    /// how many were deleted.
     pub async fn prune(&self) -> usize {
+        let drafts = self.prune_drafts().await;
+        drafts + self.prune_cmdkeys().await
+    }
+
+    async fn prune_cmdkeys(&self) -> usize {
         let now = (self.now)().0;
         let Ok(paths) = self
             .local

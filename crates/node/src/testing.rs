@@ -260,8 +260,20 @@ pub struct Spec {
     pub endpoints: Arc<dyn rowboat_endpoint::Endpoints>,
     /// Timing.
     pub timing: TestTiming,
-    /// Called when the node learns it was revoked.
-    pub on_revoked: Option<crate::RevokedHook>,
+    /// Called when a wipe for the node verified after its revocation.
+    pub on_wipe: Option<crate::WipeHook>,
+    /// The self-lock: after how long, counted on which manual monotonic clock; the profile's
+    /// default on the process's monotonic clock when `None`.
+    pub lock: Option<SelfLock>,
+}
+
+/// The self-lock of a test node.
+#[derive(Clone)]
+pub struct SelfLock {
+    /// The silence after which the node locks.
+    pub after: Duration,
+    /// The monotonic clock it counts on.
+    pub clock: crate::ManualClock,
 }
 
 /// Timing for multi-node tests: 1 s heartbeats (the test profile's leases live eight heartbeats,
@@ -346,8 +358,13 @@ pub async fn reopen_as_with_push(
         .endpoints(spec.endpoints.clone())
         .push_senders(senders)
         .class(spec.class);
-    if let Some(h) = &spec.on_revoked {
-        builder = builder.on_revoked(h.clone());
+    if let Some(h) = &spec.on_wipe {
+        builder = builder.on_wipe(h.clone());
+    }
+    if let Some(l) = &spec.lock {
+        builder = builder
+            .self_lock(l.after)
+            .monotonic(Arc::new(l.clock.clone()));
     }
     let node = builder.build().await?;
     node.start().await;
@@ -397,6 +414,56 @@ pub async fn test_node_on(
 }
 
 impl Node {
+    /// Saves `draft` as a hostile peer would: sealed for its own account without
+    /// `rowboat_api::check::draft`, at `revision`, and carried to the owner of `under` (its own
+    /// account unless given). `false` when it could not be issued here.
+    pub async fn save_raw_draft_for_tests(
+        &self,
+        draft: &rowboat_api::Draft,
+        revision: u64,
+        under: Option<&rowboat_api::AccountId>,
+    ) -> bool {
+        let Ok(m) = self.core.group.membership() else {
+            return false;
+        };
+        let mut draft = draft.clone();
+        draft.revision = revision;
+        let own = skein_core::AccountId::new(draft.account.as_str()).unwrap();
+        let Ok((entry, body)) =
+            rowboat_sync::drafts::seal_unchecked(&m, &own, &draft, self.core.clock.now_ms())
+        else {
+            return false;
+        };
+        let target = under.map_or(own, |a| skein_core::AccountId::new(a.as_str()).unwrap());
+        let Ok(r) = self.core.replication() else {
+            return false;
+        };
+        r.store_body(&target, bytes::Bytes::from(body))
+            .await
+            .is_ok()
+            && r.save_draft(&target, entry, None).await.is_ok()
+    }
+
+    /// How many of this node's draft saves wait for the owner's index.
+    pub async fn unsent_drafts_for_tests(&self) -> usize {
+        match self.core.replication() {
+            Ok(r) => r.local_drafts().await.map_or(0, |l| l.len()),
+            Err(_) => 0,
+        }
+    }
+
+    /// Whether this node holds a live wipe record for the node `node_id`.
+    pub fn holds_wipe_for_tests(&self, node_id: &str) -> bool {
+        let Ok(m) = self.core.group.membership() else {
+            return false;
+        };
+        self.core
+            .notifier
+            .wipes(&m)
+            .iter()
+            .any(|(target, _)| target.node_id().as_str() == node_id)
+    }
+
     /// Appends `count` invented events to this node's own journal of `account` under `fence`
     /// (the fence of its local head when `None`), as a holder that still believes it leads
     /// would. Returns the fence used, or the storage's refusal.
@@ -556,6 +623,50 @@ impl Node {
         self.core.arbiter.serves().await
     }
 
+    /// Whether this node accepts `head` as a peer's: its attestation verifies against this
+    /// node's group log now (the signer counts and may lead the account).
+    pub fn accepts_head_for_tests(&self, head: &rowboat_sync::heads::WireHead) -> bool {
+        let (Ok(m), Ok((signed, _))) =
+            (self.core.group.membership(), head.signed(&self.core.tenant))
+        else {
+            return false;
+        };
+        rowboat_sync::verify_remote(&m, &signed, m.now()).is_ok()
+    }
+
+    /// Whether this node opens the keys of `account`'s current key epoch.
+    pub fn opens_keys_for_tests(&self, account: &rowboat_api::AccountId) -> bool {
+        let Ok(m) = self.core.group.membership() else {
+            return false;
+        };
+        let r = rowboat_group::account_resource(account.as_str()).unwrap();
+        let epoch = m.with_log(|l| l.state().resource(&r).map_or(0, |x| x.epoch()));
+        m.resource_keys(&r, epoch).is_ok()
+    }
+
+    /// Asks this node's arbiter for `account`'s lease as its engine would; true when granted.
+    pub async fn asks_lease_for_tests(&self, account: &rowboat_api::AccountId) -> bool {
+        use baton_lease::Leases;
+        let Some(engine) = self.core.engine.get() else {
+            return false;
+        };
+        let id = skein_core::AccountId::new(account.as_str()).unwrap();
+        let group = skein_core::coordination::group(&self.core.tenant);
+        let key = skein_core::coordination::lease_key(&id);
+        matches!(
+            self.core
+                .arbiter
+                .acquire(&group, &key, &engine.profile())
+                .await,
+            Ok(Some(_))
+        )
+    }
+
+    /// Whether this node keeps a record of `account` (it replicates or leads it).
+    pub async fn keeps_account_for_tests(&self, account: &rowboat_api::AccountId) -> bool {
+        crate::api::meta_of(&self.core, account).await.is_some()
+    }
+
     /// Whether this node holds a journal of `account` (a head past the empty one).
     pub async fn has_head_for_tests(&self, account: &rowboat_api::AccountId) -> bool {
         let id = skein_core::AccountId::new(account.as_str()).unwrap();
@@ -632,6 +743,39 @@ impl Node {
         )
         .unwrap()
         .encode()
+    }
+
+    /// Signs a takeover delay record as this node and returns its encoding (attack tests).
+    pub fn sign_takeover_for_tests(&self, version: u64, delay_ms: u64) -> Vec<u8> {
+        let m = self.core.group.membership().unwrap();
+        let body = rowboat_group::records::TakeoverDelay::new(Duration::from_millis(delay_ms))
+            .unwrap()
+            .encode();
+        rowboat_group::records::GroupRecord::sign(
+            &m.keys().identity,
+            m.group(),
+            &m.genesis_hash(),
+            rowboat_group::records::RecordKey::TakeoverDelay,
+            version,
+            self.core.clock.now_ms(),
+            Some(body),
+        )
+        .unwrap()
+        .encode()
+    }
+
+    /// While `on`, this node handles commands from other nodes but never answers them.
+    pub fn mute_command_replies_for_tests(&self, on: bool) {
+        if let Some(r) = self.core.replication.get() {
+            r.mute_replies(on);
+        }
+    }
+
+    /// The takeover point this node keeps for `account`: the fallback grant's fence.
+    pub async fn takeover_point_for_tests(&self, account: &rowboat_api::AccountId) -> Option<u64> {
+        crate::handover::takeover(&self.core, account.as_str())
+            .await
+            .map(|t| t.fence)
     }
 
     /// Offers encoded group records to this node as a peer would; returns how many it took.

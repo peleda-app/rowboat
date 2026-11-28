@@ -249,6 +249,12 @@ impl LocalObjects for Served {
             return (SegmentHash::of(&bytes) == segment.hash).then_some(bytes);
         }
         let blob = BlobHash::from_bytes(id.0);
+        let draft = format!("{}/{account}/{}", crate::drafts::DRAFT_BYTES, blob.to_hex());
+        if let Ok(Some((bytes, _))) = local.control.get(&self.tenant, &draft).await
+            && blob.matches(&bytes)
+        {
+            return Some(bytes);
+        }
         if !self.host.holds_blob(&account, &blob).await {
             return None;
         }

@@ -115,3 +115,144 @@ async fn the_lease_server_admits_only_what_the_group_log_grants() {
         "a revoked node keeps no lease: renewing is taking"
     );
 }
+
+#[test]
+fn every_node_takes_the_groups_takeover_delay_and_a_phone_a_multiple_of_it() {
+    use super::{PHONE_FACTOR, effective_timing};
+    use crate::FallbackTiming;
+    use std::time::Duration;
+    let desktop = FallbackTiming::after(Duration::from_secs(300));
+    let server = FallbackTiming::after(Duration::from_secs(16));
+    let group = Some(Duration::from_secs(4));
+    assert_eq!(
+        effective_timing(group, desktop, false).takeover,
+        Duration::from_secs(4)
+    );
+    assert_eq!(
+        effective_timing(group, server, false).takeover,
+        Duration::from_secs(4)
+    );
+    assert_eq!(
+        effective_timing(group, desktop, true).takeover,
+        Duration::from_secs(4) * PHONE_FACTOR
+    );
+    assert_eq!(effective_timing(None, server, false), server);
+    assert_eq!(effective_timing(None, desktop, true), desktop);
+}
+
+/// Question 84 on paused time: a desktop and the server that both follow a four-second group
+/// delay agree on when the devices took over, and the server's yield to the desktop ends the
+/// moment the desktop's answer no longer carries a fallback grant above the server's last
+/// grant, well inside one lease time-to-live, instead of when the yield runs out.
+#[tokio::test(start_paused = true)]
+async fn with_one_group_delay_a_dropped_fallback_journal_ends_the_servers_yield_at_once() {
+    use super::effective_timing;
+    use crate::FallbackTiming;
+    use crate::fallback::{Change, Reason, ServerWatch, Yields};
+    use rowboat_sync::GrantKind;
+    use std::time::Duration;
+    let group = Some(Duration::from_secs(4));
+    let device = effective_timing(
+        group,
+        FallbackTiming::after(Duration::from_secs(300)),
+        false,
+    );
+    let server = effective_timing(group, FallbackTiming::after(Duration::from_secs(16)), false);
+    assert_eq!(device, server);
+    let ttl = Duration::from_secs(8);
+    let start = tokio::time::Instant::now();
+    let ms = || start.elapsed().as_millis() as u64;
+    let mut watch = ServerWatch::new(ms(), device);
+    let mut took_over = None;
+    while took_over.is_none() {
+        tokio::time::advance(Duration::from_millis(250)).await;
+        if watch.tick(ms()) == Some(Change::Fallback(Reason::Silence)) {
+            took_over = Some(start.elapsed());
+        }
+    }
+    assert_eq!(took_over, Some(device.takeover));
+
+    let holder = Identity::generate().public();
+    let mut yields = Yields::default();
+    yields.see("acct", 40, ms());
+    yields.set_holder("acct", 40, holder);
+    let server_last_grant = 30;
+    let stale_ms = ttl.as_millis() as u64 * 2;
+    let yield_ms = server.yield_for().as_millis() as u64;
+    assert!(!yields.dropped(
+        "acct",
+        &holder,
+        Some((40, Some(GrantKind::Fallback))),
+        server_last_grant
+    ));
+    assert!(
+        !yields.dropped(
+            "acct",
+            &Identity::generate().public(),
+            None,
+            server_last_grant
+        ),
+        "only the holder's own answer counts"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let dropped_at = start.elapsed();
+    assert!(yields.dropped(
+        "acct",
+        &holder,
+        Some((30, Some(GrantKind::Server))),
+        server_last_grant
+    ));
+    assert!(yields.dropped("acct", &holder, None, server_last_grant));
+    assert!(
+        !yields.expired("acct", ms(), yield_ms, stale_ms),
+        "without the answer the yield would still hold"
+    );
+    yields.end("acct");
+    assert!(!yields.contains("acct"));
+    assert!(dropped_at - took_over.unwrap() < ttl);
+}
+
+#[test]
+fn a_group_record_below_the_floor_is_followed_at_the_floor() {
+    use super::{effective_timing, floored};
+    use std::time::Duration;
+    let minute = Duration::from_secs(60);
+    assert_eq!(floored(None, minute), None);
+    assert_eq!(floored(Some(Duration::from_secs(1)), minute), Some(minute));
+    assert_eq!(
+        floored(Some(Duration::from_secs(600)), minute),
+        Some(Duration::from_secs(600))
+    );
+    let t = effective_timing(
+        floored(Some(Duration::from_secs(1)), minute),
+        crate::fallback::FallbackTiming::after(minute * 5),
+        false,
+    );
+    assert_eq!(t.takeover, minute);
+}
+
+#[test]
+fn the_writer_is_the_newer_of_the_own_head_and_the_staged_offer() {
+    use super::newer_writer;
+    let desktop = Identity::generate().public();
+    let phone = Identity::generate().public();
+    assert_eq!(newer_writer(None, None), (None, 0));
+    assert_eq!(
+        newer_writer(Some((Some(phone), 5, 40)), Some((Some(desktop), 7, 41))),
+        (Some(desktop), 7),
+        "a newer offer from the desktop wins over the phone's own older head"
+    );
+    assert_eq!(
+        newer_writer(Some((Some(phone), 7, 40)), Some((Some(desktop), 7, 45))),
+        (Some(desktop), 7),
+        "same fence, further seq"
+    );
+    assert_eq!(
+        newer_writer(Some((Some(phone), 8, 1)), Some((Some(desktop), 7, 99))),
+        (Some(phone), 8)
+    );
+    assert_eq!(
+        newer_writer(None, Some((Some(desktop), 3, 3))),
+        (Some(desktop), 3)
+    );
+}

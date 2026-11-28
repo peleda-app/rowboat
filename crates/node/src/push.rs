@@ -150,6 +150,15 @@ impl Notifier {
             .unwrap_or_default()
     }
 
+    /// The group's takeover delay as the records hold it now; `None` without a usable record.
+    pub(crate) fn takeover(&self, m: &Membership) -> Option<Duration> {
+        self.read()
+            .get(&RecordKey::TakeoverDelay, m)
+            .and_then(|r| r.body.as_deref())
+            .and_then(|b| records::TakeoverDelay::decode(b).ok())
+            .map(|d| d.delay())
+    }
+
     /// Every live registration with its device key, in key order.
     pub(crate) fn registrations(&self, m: &Membership) -> Vec<(PublicKey, Registration)> {
         self.read()
@@ -161,7 +170,24 @@ impl Notifier {
                     .as_deref()
                     .and_then(|b| Registration::decode(b).ok())
                     .map(|reg| (*device, reg)),
-                RecordKey::NotifyRules => None,
+                RecordKey::NotifyRules | RecordKey::TakeoverDelay | RecordKey::Wipe(_) => None,
+            })
+            .collect()
+    }
+
+    /// The body of the live record of `key`.
+    pub(crate) fn record_body(&self, key: &RecordKey, m: &Membership) -> Option<Vec<u8>> {
+        self.read().get(key, m).and_then(|r| r.body.clone())
+    }
+
+    /// Every live wipe record with its target, in key order.
+    pub(crate) fn wipes(&self, m: &Membership) -> Vec<(PublicKey, GroupRecord)> {
+        self.read()
+            .live(m)
+            .into_iter()
+            .filter_map(|r| match &r.key {
+                RecordKey::Wipe(target) => Some((*target, r.clone())),
+                _ => None,
             })
             .collect()
     }
@@ -178,7 +204,9 @@ impl Notifier {
 fn record_name(key: &RecordKey) -> RecordName {
     let leaf = match key {
         RecordKey::NotifyRules => "rules".to_owned(),
+        RecordKey::TakeoverDelay => "takeover".to_owned(),
         RecordKey::PushRegistration(d) => format!("push-{}", d.node_id()),
+        RecordKey::Wipe(d) => format!("wipe-{}", d.node_id()),
     };
     RecordName::new(format!("{RECORDS_PREFIX}/{leaf}")).expect("valid record names")
 }
@@ -465,6 +493,7 @@ pub(crate) async fn run(
             }
         }
         pipeline::tick(&core).await;
+        crate::lost::renew(&core).await;
         ticks = ticks.wrapping_add(1);
     }
     for t in core.notifier.listeners.lock().await.drain(..) {
@@ -596,6 +625,38 @@ pub(crate) async fn rules(core: &Core) -> Result<NotifyRules, NodeError> {
 pub(crate) async fn set_rules(core: &Core, rules: NotifyRules) -> Result<(), NodeError> {
     let rules = rowboat_api::push::checked_rules(rules)?;
     write_record(core, RecordKey::NotifyRules, Some(rules.encode())).await
+}
+
+/// `takeover_delay`.
+pub(crate) async fn takeover(core: &Core) -> Result<rowboat_api::TakeoverDelay, NodeError> {
+    ensure_loaded(core).await;
+    let m = core.group.membership()?;
+    let group = core.notifier.takeover(&m);
+    let timing = core.arbiter.follow_group_takeover(group);
+    Ok(rowboat_api::TakeoverDelay {
+        group_ms: group.map(|d| d.as_millis() as u64),
+        this_node_ms: timing.takeover.as_millis() as u64,
+    })
+}
+
+/// `set_takeover_delay`: at least [`rowboat_api::MIN_TAKEOVER_DELAY_MS`] outside the test
+/// profile.
+pub(crate) async fn set_takeover(core: &Core, delay_ms: u64) -> Result<(), NodeError> {
+    let min = match core.profile {
+        crate::Profile::Test(_) => records::TakeoverDelay::MIN.as_millis() as u64,
+        _ => rowboat_api::MIN_TAKEOVER_DELAY_MS,
+    };
+    if !(min..=rowboat_api::MAX_TAKEOVER_DELAY_MS).contains(&delay_ms) {
+        return Err(NodeError::InvalidInput);
+    }
+    let body = records::TakeoverDelay::new(Duration::from_millis(delay_ms))
+        .ok_or(NodeError::InvalidInput)?;
+    write_record(core, RecordKey::TakeoverDelay, Some(body.encode())).await?;
+    let m = core.group.membership()?;
+    core.arbiter
+        .follow_group_takeover(core.notifier.takeover(&m));
+    info!(takeover_ms = delay_ms, "set the group's takeover delay");
+    Ok(())
 }
 
 /// `push_secret`.

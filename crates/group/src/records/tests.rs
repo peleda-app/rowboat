@@ -564,3 +564,87 @@ async fn prune_drops_keys_of_nodes_that_never_were_members() {
     assert_eq!(set.prune(&w.a), 1);
     assert_eq!(set.all().len(), 1);
 }
+
+#[tokio::test]
+async fn the_takeover_delay_comes_from_a_counting_device_never_from_a_server_or_a_revoked_one() {
+    let w = world().await;
+    let body = TakeoverDelay::new(Duration::from_secs(120))
+        .unwrap()
+        .encode();
+    let by_desktop = record(
+        &w.a,
+        &w.a.keys().identity,
+        RecordKey::TakeoverDelay,
+        1,
+        Some(&body),
+    );
+    assert_eq!(by_desktop.check(&w.a), Ok(()));
+    let by_server = record(
+        &w.a,
+        &w.server.identity,
+        RecordKey::TakeoverDelay,
+        2,
+        Some(&body),
+    );
+    assert_eq!(by_server.check(&w.a), Err(RecordError::NotAllowed));
+    let mut set = RecordSet::new();
+    assert_eq!(set.merge(by_server, &w.a), Err(RecordError::NotAllowed));
+    let by_phone = record(
+        &w.a,
+        &w.phone.identity,
+        RecordKey::TakeoverDelay,
+        2,
+        Some(&body),
+    );
+    assert_eq!(set.merge(by_phone.clone(), &w.a), Ok(Merged::Taken));
+    w.a.revoke(&w.phone.identity.public()).await.unwrap();
+    assert!(
+        set.get(&RecordKey::TakeoverDelay, &w.a).is_none(),
+        "a revoked device's delay is never applied"
+    );
+    let late = record(
+        &w.a,
+        &w.phone.identity,
+        RecordKey::TakeoverDelay,
+        3,
+        Some(&body),
+    );
+    assert_eq!(set.merge(late, &w.a), Err(RecordError::NotAllowed));
+    assert_eq!(set.prune(&w.a), 1);
+}
+
+#[test]
+fn takeover_delays_are_bounded_and_have_one_encoding() {
+    assert!(TakeoverDelay::new(Duration::from_millis(999)).is_none());
+    assert!(TakeoverDelay::new(TakeoverDelay::MAX + Duration::from_millis(1)).is_none());
+    assert!(TakeoverDelay::new(Duration::from_micros(1_500_100)).is_none());
+    let d = TakeoverDelay::new(Duration::from_secs(300)).unwrap();
+    assert_eq!(TakeoverDelay::decode(&d.encode()), Ok(d));
+    assert_eq!(d.delay(), Duration::from_secs(300));
+    let low = wire::encode(&TakeoverDelay {
+        v: TakeoverDelay::VERSION,
+        takeover_ms: 10,
+    });
+    assert_eq!(TakeoverDelay::decode(&low), Err(RecordError::Malformed));
+    let other = wire::encode(&TakeoverDelay {
+        v: 2,
+        takeover_ms: 300_000,
+    });
+    assert_eq!(TakeoverDelay::decode(&other), Err(RecordError::Malformed));
+    let mut long = d.encode();
+    long.push(0);
+    assert_eq!(TakeoverDelay::decode(&long), Err(RecordError::Malformed));
+    assert_eq!(
+        TakeoverDelay::decode(&[0xff; 64]),
+        Err(RecordError::Malformed)
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn any_bytes_decode_as_a_takeover_delay_without_panicking(
+        bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..32)
+    ) {
+        fuzz_takeover(&bytes);
+    }
+}

@@ -10,6 +10,9 @@
 //! - [`Leaving`] is the server's signed notice on a graceful shutdown.
 //! - [`GapWatch`] is the server's memory of how long each device was silent to it, and [`admit`]
 //!   the rule by which a node follows a head whose fence a fallback arbiter granted.
+//! - In a group of devices only (question 47) the same device-hosted arbiter decides all the
+//!   time: [`device_lead`] says who may lead an account from its last writer, and a device that
+//!   goes to sleep sends the others a signed going-to-sleep notice ([`Leaving::sign_asleep`]).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -24,6 +27,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) const LEAVING_PROTOCOL: &str = "leaving";
 /// The signing context of a leaving notice.
 pub(crate) const LEAVING_CONTEXT: &str = "rowboat-leaving-v1";
+/// The signing context of a device's going-to-sleep notice (a group without a server).
+pub(crate) const ASLEEP_CONTEXT: &str = "rowboat-asleep-v1";
 /// The largest leaving notice, in bytes.
 pub(crate) const MAX_LEAVING: usize = 512;
 /// How far a leaving notice's time may lie from the receiver's clock, in milliseconds.
@@ -101,6 +106,11 @@ impl ServerWatch {
             returned_at: None,
             flaps: 0,
         }
+    }
+
+    /// Uses `timing` from now on (the group's takeover delay changed).
+    pub(crate) fn set_timing(&mut self, timing: FallbackTiming) {
+        self.timing = timing;
     }
 
     /// The server answered a call or a probe.
@@ -213,6 +223,82 @@ pub(crate) fn candidates(membership: &Membership) -> Vec<PublicKey> {
     nodes.into_iter().map(|(_, k)| k).collect()
 }
 
+/// Whether the group has a server node that counts.
+pub(crate) fn has_server(membership: &Membership) -> bool {
+    membership
+        .nodes()
+        .into_iter()
+        .any(|n| n.counts && n.class == NodeClass::Server)
+}
+
+/// Who may lead an account in a group of devices only (question 47), from the node that wrote
+/// its journal last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Lead {
+    /// Any node holding `lead` and state.
+    Any,
+    /// Only these nodes.
+    Only(Vec<PublicKey>),
+}
+
+/// What [`device_lead`] knows about the last writer of an account.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Writer {
+    /// The node whose attestation the newest head carries (`None`: nothing written yet).
+    pub node: Option<PublicKey>,
+    /// It counts in the group.
+    pub counts: bool,
+    /// `Some(can_run)` when the arbiter counts it alive, `None` when it does not; the whole
+    /// field is `None` in [`device_lead`] when the arbiter could not be asked.
+    pub alive: Option<bool>,
+    /// It released its accounts with a verified going-to-sleep notice, or this node took them
+    /// over from it by hand, and it has not run since.
+    pub released: bool,
+    /// The arbiter still records it as the holder of the account's lease: it let the lease run
+    /// out instead of releasing it.
+    pub holds: bool,
+}
+
+/// Who may lead an account in a group of devices only:
+///
+/// - nothing written yet, or written last by a node that no longer counts: any node with state;
+/// - the writer runs (alive and able to run), or the arbiter cannot be asked: the writer, and
+///   the account's `home` (the device that released it before it slept) to take it back;
+/// - the writer is alive but cannot run (it is handing back): any node with state once it
+///   released the lease; while the arbiter still records it as the holder (it is still handing
+///   back, or it slept with the lease run out mid-send) only the writer and its home, so its
+///   queue is never taken without a manual takeover;
+/// - the writer is gone: any node with state when it released its accounts (a going-to-sleep
+///   notice, or a manual takeover), else only the writer, so a device that merely lost sight of
+///   another never takes its accounts by itself.
+pub(crate) fn device_lead(writer: Writer, known: bool, home: Option<PublicKey>) -> Lead {
+    let Some(w) = writer.node else {
+        return Lead::Any;
+    };
+    if !writer.counts {
+        return Lead::Any;
+    }
+    let with_home = |w: PublicKey| {
+        let mut v = vec![w];
+        if let Some(h) = home
+            && h != w
+        {
+            v.push(h);
+        }
+        Lead::Only(v)
+    };
+    if !known {
+        return with_home(w);
+    }
+    match writer.alive {
+        Some(true) => with_home(w),
+        Some(false) if writer.holds => with_home(w),
+        Some(false) => Lead::Any,
+        None if writer.released => Lead::Any,
+        None => Lead::Only(vec![w]),
+    }
+}
+
 #[derive(Serialize)]
 struct LeavingSigned<'a> {
     v: u8,
@@ -243,22 +329,29 @@ impl Leaving {
     }
 
     pub(crate) fn sign(server: &Identity, group: &str, at_ms: i64) -> Vec<u8> {
+        Self::sign_in(LEAVING_CONTEXT, server, group, at_ms)
+    }
+
+    /// A device's notice that it released every account it led and goes to sleep, in a group
+    /// without a server.
+    pub(crate) fn sign_asleep(device: &Identity, group: &str, at_ms: i64) -> Vec<u8> {
+        Self::sign_in(ASLEEP_CONTEXT, device, group, at_ms)
+    }
+
+    fn sign_in(context: &str, signer: &Identity, group: &str, at_ms: i64) -> Vec<u8> {
         let mut n = Self {
             v: LEAVING_VERSION,
             group: group.to_owned(),
-            server: server.public(),
+            server: signer.public(),
             at_ms,
-            signature: server.sign(LEAVING_CONTEXT, b""),
+            signature: signer.sign(context, b""),
         };
-        n.signature = server.sign(LEAVING_CONTEXT, &n.message());
+        n.signature = signer.sign(context, &n.message());
         rowboat_group::wire::encode(&n)
     }
 
-    /// Decodes and verifies a notice from `sender` (the link-authenticated peer): well formed,
-    /// signed by `sender` itself, for `membership`'s group, from a node that counts there as a
-    /// server, and dated within [`LEAVING_SKEW_MS`] of `now_ms`. Whether the server really left
-    /// is the receiver's own probe; the notice only lets it skip the delay.
-    pub(crate) fn verify(
+    fn decode_checked(
+        context: &str,
         bytes: &[u8],
         sender: &PublicKey,
         membership: &Membership,
@@ -274,11 +367,40 @@ impl Leaving {
             && n.group == membership.group().as_str()
             && fresh
             && membership.counts(&n.server)
-            && membership.class_of(&n.server) == Some(NodeClass::Server)
-            && n.server
-                .verify(LEAVING_CONTEXT, &n.message(), &n.signature)
-                .is_ok();
+            && n.server.verify(context, &n.message(), &n.signature).is_ok();
         ok.then_some(n)
+    }
+
+    /// Decodes and verifies a going-to-sleep notice from `sender`: well formed, signed by
+    /// `sender` under its own context, for `membership`'s group, from a device (desktop or phone)
+    /// that counts there, in a group with no counting server, and dated within
+    /// [`LEAVING_SKEW_MS`] of `now_ms`.
+    pub(crate) fn verify_asleep(
+        bytes: &[u8],
+        sender: &PublicKey,
+        membership: &Membership,
+        now_ms: i64,
+    ) -> Option<Self> {
+        let n = Self::decode_checked(ASLEEP_CONTEXT, bytes, sender, membership, now_ms)?;
+        let device = matches!(
+            membership.class_of(&n.server),
+            Some(NodeClass::Desktop | NodeClass::Phone)
+        );
+        (device && !has_server(membership)).then_some(n)
+    }
+
+    /// Decodes and verifies a notice from `sender` (the link-authenticated peer): well formed,
+    /// signed by `sender` itself, for `membership`'s group, from a node that counts there as a
+    /// server, and dated within [`LEAVING_SKEW_MS`] of `now_ms`. Whether the server really left
+    /// is the receiver's own probe; the notice only lets it skip the delay.
+    pub(crate) fn verify(
+        bytes: &[u8],
+        sender: &PublicKey,
+        membership: &Membership,
+        now_ms: i64,
+    ) -> Option<Self> {
+        let n = Self::decode_checked(LEAVING_CONTEXT, bytes, sender, membership, now_ms)?;
+        (membership.class_of(&n.server) == Some(NodeClass::Server)).then_some(n)
     }
 }
 
@@ -303,6 +425,13 @@ impl GapWatch {
     /// The server started serving at `at`; gaps that began before count from `takeover` on.
     pub(crate) fn serving_since(&mut self, at: i64, takeover: i64) {
         self.serving.get_or_insert((at, takeover));
+    }
+
+    /// The takeover delay changed (the group's record): gaps from before serving count from it.
+    pub(crate) fn set_takeover(&mut self, takeover: i64) {
+        if let Some((_, t)) = self.serving.as_mut() {
+            *t = takeover;
+        }
     }
 
     fn need(&self, from: i64, min_gap: i64) -> i64 {
@@ -417,6 +546,7 @@ pub(crate) fn admit(
 #[derive(Debug, Default)]
 pub(crate) struct Yields {
     held: HashMap<String, (u64, u64, u64)>,
+    holders: HashMap<String, PublicKey>,
 }
 
 impl Yields {
@@ -428,9 +558,32 @@ impl Yields {
             .or_insert((fence, now_ms, now_ms));
         if fence > entry.0 {
             *entry = (fence, now_ms, now_ms);
+            self.holders.remove(account);
         } else if fence == entry.0 {
             entry.2 = now_ms;
         }
+    }
+
+    /// The node whose head showed the fence `account` is yielded at.
+    pub(crate) fn set_holder(&mut self, account: &str, fence: u64, holder: PublicKey) {
+        if self.fence(account) == Some(fence) {
+            self.holders.insert(account.to_owned(), holder);
+        }
+    }
+
+    /// Whether `peer`'s answer shows that it no longer holds `account` under a fallback grant
+    /// newer than the server's last grant (`last_grant`): it is the holder this node yields to,
+    /// and its newest head (`head`: fence and grant kind; `None` when it has none) is not one a
+    /// fallback arbiter granted above `last_grant` (question 84).
+    pub(crate) fn dropped(
+        &self,
+        account: &str,
+        peer: &PublicKey,
+        head: Option<(u64, Option<GrantKind>)>,
+        last_grant: u64,
+    ) -> bool {
+        self.holders.get(account) == Some(peer)
+            && !head.is_some_and(|(f, k)| k == Some(GrantKind::Fallback) && f > last_grant)
     }
 
     /// The fence `account` is yielded at.
@@ -460,6 +613,7 @@ impl Yields {
 
     pub(crate) fn end(&mut self, account: &str) {
         self.held.remove(account);
+        self.holders.remove(account);
     }
 }
 
