@@ -275,3 +275,20 @@ async fn system_proxies_never_see_a_loopback_endpoint() {
     assert!(status.success());
     assert!(seen.lock().unwrap().iter().any(|(p, _)| p == "/ok"));
 }
+
+#[test]
+fn timestamps_are_utc_and_strict() {
+    assert_eq!(timestamp("1970-01-01 00:00:00"), Some(0));
+    assert_eq!(
+        timestamp("2023-06-01T12:30:00.123456Z"),
+        Some(1_685_622_600_000)
+    );
+    for bad in [
+        "",
+        "2023-06-01",
+        "1969-12-31T23:59:59Z",
+        "2023-02-30x12:00:00",
+    ] {
+        assert_eq!(timestamp(bad), None);
+    }
+}

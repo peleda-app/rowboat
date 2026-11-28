@@ -2,7 +2,7 @@
 
 [PLAN.md](PLAN.md) item 4 and phase 5: email aliases from external services (SimpleLogin, addy.io, Firefox Relay, DuckDuckGo Email Protection). The person creates, lists, enables, disables and deletes aliases from the app; incoming mail is marked with the alias it came through; replies go out from the alias where the service supports it; the person's notification rules can mute an alias.
 
-Status: the contract (`rowboat-aliases`), the memory service (`rowboat-aliases-memory`) and the node's wiring were built on 2026-11-28; the SimpleLogin and addy.io providers (`aliases-simplelogin`, `aliases-addy`, with the shared `aliases-http`) on 2026-11-29. Firefox Relay and DuckDuckGo (`aliases-firefox`, `aliases-duck`) are next. Where this document and the code disagree, the crates' `docs/README.md` win.
+Status: the contract (`rowboat-aliases`), the memory service (`rowboat-aliases-memory`) and the node's wiring were built on 2026-11-28; the SimpleLogin and addy.io providers (`aliases-simplelogin`, `aliases-addy`, with the shared `aliases-http`) and the Firefox Relay and DuckDuckGo providers (`aliases-firefox`, `aliases-duck`) on 2026-11-29. Where this document and the code disagree, the crates' `docs/README.md` win.
 
 ## Crates
 
@@ -10,9 +10,11 @@ Status: the contract (`rowboat-aliases`), the memory service (`rowboat-aliases-m
 | --- | --- | --- | --- |
 | `crates/aliases` | `rowboat-aliases` | contract | `AliasConnector` and `AliasService`, the types in their signatures, `AliasError`, the checks of every answer, the recognition rules, the conformance suite |
 | `crates/aliases-memory` | `rowboat-aliases-memory` | implementation | one service in memory with failure and hostile-answer injection; the test profile's fakes reach it as kind `memory` |
-| `crates/aliases-http` | `rowboat-aliases-http` | library | the HTTP plumbing the providers share: no redirects, a timeout per request, HTTPS endpoints (HTTP on loopback), answers cut at 1 MiB, 401/429/5xx |
+| `crates/aliases-http` | `rowboat-aliases-http` | library | the HTTP plumbing the providers share: no redirects, a timeout per request, HTTPS endpoints (HTTP on loopback), answers cut at 1 MiB, 401/429/5xx, timestamps |
 | `crates/aliases-simplelogin` | `rowboat-aliases-simplelogin` | implementation | SimpleLogin over its public API, kind `simplelogin` |
 | `crates/aliases-addy` | `rowboat-aliases-addy` | implementation | addy.io over its public API, kind `addy` |
+| `crates/aliases-firefox` | `rowboat-aliases-firefox` | implementation | Firefox Relay over its public API, kind `firefox` |
+| `crates/aliases-duck` | `rowboat-aliases-duck` | implementation | DuckDuckGo Email Protection over the calls its extensions make, kind `duck` |
 
 The node takes its connectors from `NodeBuilder::alias_services(Vec<Arc<dyn AliasConnector>>)` (none by default; a connector whose description fails `check::info` or repeats a kind is left out).
 
@@ -79,19 +81,21 @@ The message is then sent like any other from the account's address; the service 
 
 Each provider uses only the service's documented public API, checks every answer against the contract before returning it, follows no redirect, bounds every request by a timeout (15 s by default) and every answer by 1 MiB, puts the credential only in its header, and keeps ids and page tokens from reaching a path unless they have the service's own form. Notes the person wrote on the service's website are cleaned into one line (`check::clean_note`). Details and every status mapping are in each crate's `docs/README.md`.
 
-| | SimpleLogin (`simplelogin`) | addy.io (`addy`) |
-| --- | --- | --- |
-| Credential | API key in `Authentication` | API key as `Authorization: Bearer` |
-| Endpoint | `https://app.simplelogin.io` or a self-hosted instance (`SimpleLoginConfig`) | `https://app.addy.io` or a self-hosted instance (`AddyConfig`) |
-| Page size | 20 today, not relied on: an empty page ends the listing (4,000 aliases within the node's 200 pages) | 100 (20,000) |
-| Plan limit | `max_alias_free_plan` on the free plan, none for premium or trial | the shared-domain alias limit, none when 0 |
-| Random aliases | the account's own mode | `random_characters` on the account's default domain |
-| Custom aliases | only on the person's own domains (an exact `@domain` suffix); SimpleLogin adds a word on its shared domains (question 110) | any domain; an address the service changed (a suffix) is deleted again and `Refused` |
-| Enable, disable | read, then toggle when the state differs | activate, or deactivate and read |
-| Delete | for good | soft delete: refused mail, restorable on the website (question 109) |
-| Replies | `ReverseLookup` through the alias's contacts, every plan; reverse aliases `ra+…`, `reply+…` or `…_at_…` under `simplelogin.co` | `ReverseLookup` built locally as `alias+recipient=domain@alias-domain`, paid plans only; only aliases under the reply domains, recipients without `=` |
-| Forwarding signer | `simplelogin.co` | `addy.io`, `anonaddy.com`, `anonaddy.me` (question 108) |
-| Rate limits | 429 is `Throttled` with `Retry-After` | 429 with `Retry-After` is `Throttled`; without it on a create, the alias limit (`LimitReached`) |
+| | SimpleLogin (`simplelogin`) | addy.io (`addy`) | Firefox Relay (`firefox`) | DuckDuckGo (`duck`) |
+| --- | --- | --- | --- | --- |
+| API | documented | documented | documented | none published: the two calls DuckDuckGo's extensions and the integrating password managers make (question 113) |
+| Credential | API key in `Authentication` | API key as `Authorization: Bearer` | API key as `Authorization: Token` | autofill token as `Authorization: Bearer` |
+| Endpoint | `https://app.simplelogin.io` or a self-hosted instance (`SimpleLoginConfig`) | `https://app.addy.io` or a self-hosted instance (`AddyConfig`) | `https://relay.firefox.com` (`FirefoxConfig`) | `https://quack.duckduckgo.com` (`DuckConfig`) |
+| List | 20 a page today, not relied on: an empty page ends the listing (4,000 aliases within the node's 200 pages) | 100 a page (20,000) | whole lists of random then custom masks, cut into pages of 500 by the connector; an answer over 1 MiB (about 1,500 masks per list) is `Malformed` | none: the node keeps only what it made |
+| Plan limit | `max_alias_free_plan` on the free plan, none for premium or trial | the shared-domain alias limit, none when 0 | five masks on the free plan, none on premium | none |
+| Random aliases | the account's own mode | `random_characters` on the account's default domain | a random mask | a private Duck Address |
+| Custom aliases | only on the person's own domains (an exact `@domain` suffix); SimpleLogin adds a word on its shared domains (question 110) | any domain; an address the service changed (a suffix) is deleted again and `Refused` | premium, on the person's `<subdomain>.mozmail.com`, `[a-z0-9.-]`; a mask Relay put elsewhere is deleted again and `Refused` | `Unsupported` |
+| Notes | yes | yes | yes, at most 64 characters | `Unsupported` |
+| Enable, disable | read, then toggle when the state differs | activate, or deactivate and read | `PATCH` with `enabled` | `Unsupported` (the person uses the link in a forward) |
+| Delete | for good | soft delete: refused mail, restorable on the website (question 109) | for good; the address can never be made again | `Unsupported` |
+| Replies | `ReverseLookup` through the alias's contacts, every plan; reverse aliases `ra+…`, `reply+…` or `…_at_…` under `simplelogin.co` | `ReverseLookup` built locally as `alias+recipient=domain@alias-domain`, paid plans only; only aliases under the reply domains, recipients without `=` | `ReverseAddress`, premium only: `replies@relay.firefox.com` in a forward's `Reply-To`, matched by Relay through `In-Reply-To`; the node sends none until the view keeps `Reply-To` (question 112) | `ReverseAddress`, every account: `recipient_at_domain_alias@duck.com` in a forward's `From`; no lookup, since the connector cannot tell the person's addresses without a list (question 113) |
+| Forwarding signer | `simplelogin.co` | `addy.io`, `anonaddy.com`, `anonaddy.me` (question 108) | `mozmail.com`, `relay.firefox.com` (question 111) | `duck.com` (question 113) |
+| Rate limits | 429 is `Throttled` with `Retry-After` | 429 with `Retry-After` is `Throttled`; without it on a create, the alias limit (`LimitReached`) | 429 is `Throttled` with `Retry-After`; the free limit is a 403 `free_tier_limit` (`LimitReached`) | 429 is `Throttled` with `Retry-After` |
 
 Since the node keeps one connector per kind, a node reaches either the hosted service or one self-hosted instance of each (question 107).
 
@@ -102,7 +106,7 @@ At most `MAX_KEPT_ALIASES` (10,000) aliases per connection (the rest marks it `t
 ## Tests
 
 - `rowboat-aliases-http`: statuses, redirects not followed, oversized answers, timeouts, closed ports, bad paths, endpoint and `Retry-After` rules against a loopback server.
-- `rowboat-aliases-simplelogin`, `rowboat-aliases-addy`: the conformance suite against loopback servers that answer as each service documents (with and without a plan limit), errors and rate limits, hostile answers (oversized, invalid, duplicate, too long, injected addresses, lying toggles, reverse addresses at the recipient or outside the reply domains), ids and tokens that never reach a path, the credential only in its header, redirects; property tests and the fuzz target `alias_answers` for their decoders.
+- `rowboat-aliases-simplelogin`, `rowboat-aliases-addy`, `rowboat-aliases-firefox`, `rowboat-aliases-duck`: the conformance suite against loopback servers that answer as each service documents (with and without a plan limit), errors and rate limits, hostile answers (oversized, invalid, duplicate, too long, injected addresses, lying toggles, reverse addresses at the recipient or outside the reply domains), ids and tokens that never reach a path, the credential only in its header, redirects; for Firefox Relay also the free plan's parts of the suite, both mask lists with colliding numbers, custom masks only on the person's subdomain, notes over Relay's 64 characters; for DuckDuckGo everything it lacks answered without a request and created addresses in the reverse form refused; property tests and the fuzz target `alias_answers` for their decoders.
 - `rowboat-aliases`: unit and property tests of every check (strict addresses and their injections, hostile pages, created and toggled answers, reverse addresses at the recipient or outside the reply domains, forwarding only from the receiver's own field, headers only under the service's signature, recognition that never invents an alias); the conformance suite `testing::service`.
 - `rowboat-aliases-memory`: the suite with every capability, with few, and without replies; hostile answers fail the callers' checks; injected failures.
 - `rowboat-api`: alias requests round trip and are checked on decode (custom addresses, notes, forged kinds and ids); error mapping without content.

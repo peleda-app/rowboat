@@ -30,6 +30,8 @@ rowboat-push-send-fcm = { path = "../crates/push-send-fcm" }
 rowboat-aliases = { path = "../crates/aliases" }
 rowboat-aliases-simplelogin = { path = "../crates/aliases-simplelogin" }
 rowboat-aliases-addy = { path = "../crates/aliases-addy" }
+rowboat-aliases-firefox = { path = "../crates/aliases-firefox" }
+rowboat-aliases-duck = { path = "../crates/aliases-duck" }
 baton-core = { path = "../baton/crates/core" }
 baton-group = { path = "../baton/crates/group" }
 baton-identity = { path = "../baton/crates/identity" }

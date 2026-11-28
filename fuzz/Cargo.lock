@@ -4104,6 +4104,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowboat-aliases-duck"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "rowboat-aliases",
+ "rowboat-aliases-http",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rowboat-aliases-firefox"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "rowboat-aliases",
+ "rowboat-aliases-http",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rowboat-aliases-http"
 version = "0.0.0"
 dependencies = [
@@ -4247,6 +4271,8 @@ dependencies = [
  "rowboat",
  "rowboat-aliases",
  "rowboat-aliases-addy",
+ "rowboat-aliases-duck",
+ "rowboat-aliases-firefox",
  "rowboat-aliases-simplelogin",
  "rowboat-api",
  "rowboat-discover",

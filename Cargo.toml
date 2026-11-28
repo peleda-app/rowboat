@@ -132,6 +132,8 @@ rowboat-aliases-memory = { path = "crates/aliases-memory" }
 rowboat-aliases-http = { path = "crates/aliases-http" }
 rowboat-aliases-simplelogin = { path = "crates/aliases-simplelogin" }
 rowboat-aliases-addy = { path = "crates/aliases-addy" }
+rowboat-aliases-firefox = { path = "crates/aliases-firefox" }
+rowboat-aliases-duck = { path = "crates/aliases-duck" }
 
 rinse-mail = { path = "../rinse/crates/mail" }
 rinse-mail-direct = { path = "../rinse/crates/mail-direct" }

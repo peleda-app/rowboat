@@ -30,4 +30,4 @@ Map the service's answers to the error kinds; refuse unsupported calls without r
 
 Feature `testing`: `testing::service(|| Fixture { connector, good, bad, limit, custom_domain })` with a fresh service per fixture. It checks: the description passes `check::info`; malformed credentials never connect and a refused one is `AuthFailed` everywhere, changing nothing; create, list, disable, enable and delete round trip with `NotFound` for unknown ids and a second delete; custom addresses exactly and `Taken` the second time; unsupported calls; the plan's limit (`LimitReached`); stable reverse addresses that pass `check::reverse` and `check::is_reverse`, created aliases and plain addresses at the service's domains that never do; hostile requests (an `@`, CR LF, empty, uppercase, a bad domain, a multi-line note) never leave; paging gives every alias once.
 
-Implementations: `aliases-memory`, `aliases-simplelogin`, `aliases-addy` (`aliases-firefox` and `aliases-duck` come next).
+Implementations: `aliases-memory`, `aliases-simplelogin`, `aliases-addy`, `aliases-firefox`, `aliases-duck`.
