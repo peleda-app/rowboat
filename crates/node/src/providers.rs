@@ -4,22 +4,28 @@ use rowboat_api::{AccountSetup, NodeError, Secret};
 use rowboat_discover::Security;
 use serde_json::json;
 use skein_accounts::{
-    AccountRecord, Auth, ProviderFactory, ProviderKind, SendSettings, SenderFactory, SenderKind,
+    AccountRecord, Auth, PimFactory, PimKind, PimSettings, ProviderFactory, ProviderKind,
+    SendSettings, SenderFactory, SenderKind,
 };
 use skein_core::{AccountId, Credentials, TenantId, TlsRoots};
 use skein_mail::{MailError, MailProvider};
+use skein_pim::{PimError, PimProvider};
 use skein_send::{SendError, Sender};
 
 use crate::errors;
 
-/// The provider and sender factories a profile runs with. Desktop: IMAP and SMTP; tests: Skein's
-/// fakes (`testing::FakeProviders`). Any account kind other than IMAP with SMTP is refused.
+/// The provider and sender factories a profile runs with. Desktop: IMAP and SMTP, CalDAV and
+/// CardDAV, JMAP for calendars and contacts; tests: Skein's fakes (`testing::FakeProviders`). Any
+/// mail account kind other than IMAP with SMTP is refused, and calendars and contacts that need
+/// OAuth (Google, Graph) too.
 #[derive(Clone)]
 pub struct Providers {
     /// Builds mail providers.
     pub mail: Arc<dyn ProviderFactory>,
     /// Builds senders.
     pub send: Arc<dyn SenderFactory>,
+    /// Builds calendars and contacts providers.
+    pub pim: Arc<dyn PimFactory>,
 }
 
 /// IMAP and SMTP from Skein's provider crates, TLS or STARTTLS verified against the web roots.
@@ -76,8 +82,63 @@ impl SenderFactory for ImapSmtp {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DavSettings {
+    #[serde(default)]
+    calendars: Option<String>,
+    #[serde(default)]
+    contacts: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+impl PimFactory for ImapSmtp {
+    fn build(
+        &self,
+        record: &AccountRecord,
+        settings: &PimSettings,
+        credentials: Credentials,
+    ) -> Result<Arc<dyn PimProvider>, PimError> {
+        let account_user = || {
+            record
+                .settings
+                .get("username")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        match settings.kind {
+            PimKind::Dav => {
+                let dav: DavSettings = serde_json::from_value(settings.settings.clone())
+                    .map_err(|_| PimError::Config("calendar settings".into()))?;
+                let username = dav.username.unwrap_or_else(account_user);
+                let mut config = skein_pim_dav::DavConfig::at("", &username, credentials);
+                config.calendars = dav.calendars;
+                config.contacts = dav.contacts;
+                config.roots = self.roots.clone();
+                Ok(Arc::new(skein_pim_dav::DavProvider::new(config)?))
+            }
+            PimKind::Jmap => {
+                let mut jmap = skein_pim_jmap::JmapPimSettings::from_json(&settings.settings)?;
+                if jmap.username.is_empty() {
+                    jmap.username = account_user();
+                }
+                jmap.roots = self.roots.clone();
+                Ok(Arc::new(skein_pim_jmap::JmapPimProvider::new(
+                    jmap,
+                    credentials,
+                )?))
+            }
+            PimKind::Google | PimKind::Graph => Err(PimError::Config(
+                "calendars that need OAuth are not supported".into(),
+            )),
+        }
+    }
+}
+
 impl Providers {
-    /// IMAP and SMTP.
+    /// IMAP and SMTP, CalDAV and CardDAV, JMAP calendars and contacts.
     pub fn imap_smtp() -> Self {
         Self::over(ImapSmtp::default())
     }
@@ -86,9 +147,63 @@ impl Providers {
         let factory = Arc::new(factory);
         Self {
             mail: factory.clone(),
-            send: factory,
+            send: factory.clone(),
+            pim: factory,
         }
     }
+}
+
+/// Skein's calendars and contacts settings for a setup: the provider crate's own settings, no
+/// secret.
+pub(crate) fn pim_settings(setup: &rowboat_api::PimSetup, own_password: bool) -> PimSettings {
+    let (kind, settings) = match setup.kind {
+        rowboat_api::PimKind::Dav => (
+            PimKind::Dav,
+            json!({
+                "calendars": setup.calendars,
+                "contacts": setup.contacts,
+                "username": setup.username,
+            }),
+        ),
+        rowboat_api::PimKind::Jmap => (
+            PimKind::Jmap,
+            json!({
+                "url": setup.calendars.clone().or_else(|| setup.contacts.clone()).unwrap_or_default(),
+                "username": setup.username.clone().unwrap_or_default(),
+            }),
+        ),
+        rowboat_api::PimKind::Google => (PimKind::Google, json!({})),
+        rowboat_api::PimKind::Graph => (PimKind::Graph, json!({})),
+    };
+    PimSettings {
+        kind,
+        settings,
+        auth: own_password.then_some(skein_accounts::PimAuth::Password),
+    }
+}
+
+/// Signs in to the account's calendars and contacts with `password` and lists the collections.
+/// Nothing is stored.
+pub(crate) async fn pim_sign_in(
+    providers: &Providers,
+    tenant: &TenantId,
+    record: &AccountRecord,
+    settings: &PimSettings,
+    password: String,
+) -> Result<usize, NodeError> {
+    let provider = providers
+        .pim
+        .build_in(
+            tenant,
+            record,
+            settings,
+            Credentials::Password { secret: password },
+        )
+        .map_err(|e| errors::pim(&e))?;
+    let mut session = provider.connect().await.map_err(|e| errors::pim(&e))?;
+    let found = session.collections().await.map_err(|e| errors::pim(&e));
+    let _ = session.logout().await;
+    Ok(found?.len())
 }
 
 fn security(s: Security) -> &'static str {

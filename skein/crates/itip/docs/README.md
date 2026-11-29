@@ -27,6 +27,7 @@ journal holds; Skein never decides whether to trust or apply an incoming message
 | `imip::may_carry_calendar(message)` | a byte scan: false means the message certainly has no calendar part |
 | `imip::find(message)` | the first `text/calendar` or `application/ics` part with a `METHOD` (forwarded messages not looked at), with `To`/`Cc`, `Message-ID` and `References` |
 | `imip::read(bytes)` | the same from a whole message or a bare iCalendar object |
+| `imip::is_calendar_object(bytes)` | whether the bytes start as an iCalendar object on its own (after white space and a byte order mark), looking at the first line only |
 | `imip::compose(&Outgoing)` | an RFC 6047 message: `multipart/alternative` with base64 text and `text/calendar; method=...` parts, `Message-ID` from a token, `In-Reply-To` and `References`, RFC 2047 subject; header values lose control characters |
 | `imip::describe(method, calendar, sender, answer)` | plain English subject and text such as `Accepted: Planning` |
 | `ItipError` | `Invalid`, `TooLarge` (over 4 MiB), `NoComponent`, `WrongMethod`, `NoOrganizer`, `AttendeeNotFound`, `NoCalendarPart`; `reason()` gives a short code; messages never carry content or addresses |

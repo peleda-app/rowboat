@@ -672,6 +672,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "bento-contacts"
+version = "0.0.0"
+dependencies = [
+ "bento-brands",
+ "bento-extract",
+ "bento-input",
+ "bento-insight-view",
+ "bento-people",
+ "bento-text",
+ "blake3",
+ "serde",
+]
+
+[[package]]
+name = "bento-events"
+version = "0.0.0"
+dependencies = [
+ "bento-brands",
+ "bento-extract",
+ "bento-input",
+ "bento-lexicon",
+ "bento-run",
+ "bento-taxonomy",
+ "bento-text",
+ "blake3",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "bento-extract"
 version = "0.0.0"
 dependencies = [
@@ -843,6 +874,15 @@ dependencies = [
  "bento-insight",
  "bento-insight-view",
  "bento-trust",
+ "serde",
+]
+
+[[package]]
+name = "bento-people"
+version = "0.0.0"
+dependencies = [
+ "bento-insight-view",
+ "blake3",
  "serde",
 ]
 
@@ -4356,6 +4396,9 @@ dependencies = [
  "baton-state-memory",
  "bento",
  "bento-category",
+ "bento-contacts",
+ "bento-events",
+ "bento-input",
  "bento-insight-view",
  "bento-notify",
  "bento-trust",
@@ -4365,6 +4408,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "rinse-mail",
+ "rinse-text",
  "rowboat-aliases",
  "rowboat-api",
  "rowboat-category",
@@ -4391,11 +4435,15 @@ dependencies = [
  "skein-accounts",
  "skein-core",
  "skein-engine",
+ "skein-itip",
  "skein-keyring",
  "skein-keyring-local",
  "skein-mail",
  "skein-mail-imap",
  "skein-oauth",
+ "skein-pim",
+ "skein-pim-dav",
+ "skein-pim-jmap",
  "skein-push",
  "skein-send",
  "skein-send-smtp",
@@ -5158,6 +5206,41 @@ dependencies = [
  "bytes",
  "skein-core",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "skein-pim-dav"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "quick-xml 0.42.0",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "skein-core",
+ "skein-itip",
+ "skein-pim",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "skein-pim-jmap"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "bytes",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "skein-core",
+ "skein-pim",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

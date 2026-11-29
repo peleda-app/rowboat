@@ -523,3 +523,108 @@ async fn a_desktop_wakes_and_leads_again_when_the_phone_answers_it_led_nothing()
     add_mail(&t.fakes, "ada", 3, 1).await;
     shows(&t.desktop, &t.account, 4).await;
 }
+
+async fn calendar_items(api: &dyn NodeApi, account: &AccountId) -> Vec<String> {
+    let collection = CollectionId::new(skein_pim::testing::CALENDAR).unwrap();
+    api.list_events(ObjectQuery {
+        account: account.clone(),
+        collection,
+        range: TimeRange::default(),
+        after: None,
+        limit: 100,
+    })
+    .await
+    .map(|p| {
+        p.items
+            .into_iter()
+            .map(|e| e.object.item.to_string())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn event_bytes(tag: &str) -> Vec<u8> {
+    skein_pim::testing::sample(skein_core::CollectionKind::Calendar, tag)
+}
+
+#[tokio::test(start_paused = true)]
+async fn calendars_follow_the_account_lease_between_devices() {
+    use skein_pim::testing::{CALENDAR, PimServerControl};
+    log();
+    let t = two().await;
+    let pim = t.fakes.pim("ada");
+    pim.put(CALENDAR, "one.ics", &event_bytes("one")).await;
+    let desktop = t.desktop.node.api();
+    let phone = t.phone.node.api();
+    let setup = PimSetup {
+        kind: PimKind::Dav,
+        calendars: Some("https://dav.example.com/".into()),
+        contacts: None,
+        username: None,
+    };
+    assert_eq!(
+        phone
+            .set_calendars(&t.account, Some(setup.clone()), None)
+            .await,
+        Err(NodeError::Unavailable),
+        "only the account's leader stores the setup"
+    );
+    desktop
+        .set_calendars(&t.account, Some(setup), None)
+        .await
+        .unwrap();
+    until("the phone to read the desktop's calendar", || async {
+        calendar_items(&*phone, &t.account).await.len() == 1
+    })
+    .await;
+
+    let written = phone
+        .put_object(
+            PutObject {
+                account: t.account.clone(),
+                collection: CollectionId::new(CALENDAR).unwrap(),
+                item: None,
+                if_version: None,
+                notify: false,
+            },
+            bytes::Bytes::from(event_bytes("from-phone")),
+        )
+        .await
+        .unwrap();
+    assert!(!written.as_str().is_empty());
+    until(
+        "the phone's write to reach the server through the desktop",
+        || async { pim.contents(CALENDAR).await.len() == 2 },
+    )
+    .await;
+    until("the phone to read its own write back", || async {
+        calendar_items(&*phone, &t.account).await.len() == 2
+    })
+    .await;
+    assert!(
+        phone
+            .list_collections(&t.account)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.kind == CollectionKind::Calendar)
+    );
+
+    assert!(t.desktop.node.prepare_sleep(HANG).await);
+    let hub = t.memory.hub();
+    hub.partition(&[&[key(&t.desktop)], &[key(&t.phone)]]);
+    leads(&t.phone, &t.account).await;
+    let before = pim.connects();
+    pim.put(CALENDAR, "three.ics", &event_bytes("three")).await;
+    phone.sync_now(Some(&t.account)).await.unwrap();
+    until(
+        "the phone to sync the calendar with the moved credentials",
+        || async { calendar_items(&*phone, &t.account).await.len() == 3 },
+    )
+    .await;
+    assert!(pim.connects() > before, "the phone itself asked the server");
+    let items = calendar_items(&*phone, &t.account).await;
+    let mut unique = items.clone();
+    unique.dedup();
+    assert_eq!(unique, items, "the moved cursor journals nothing twice");
+}

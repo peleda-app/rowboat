@@ -161,8 +161,10 @@ impl Engine {
     }
 
     /// Never parses message bytes: no iMIP detection during sync (no `itip_received`, no
-    /// calendar part stored) and `respond_invitation` fails with `unsupported`. For nodes that
-    /// keep untrusted bytes out of their own process and read messages through a separate parser.
+    /// calendar part stored) and `respond_invitation` takes only an iCalendar object on its own
+    /// (the calendar part the separate parser decoded), failing with `unsupported` for a whole
+    /// message. For nodes that keep untrusted message bytes out of their own process and read
+    /// messages through a separate parser.
     pub fn without_message_inspection(mut self) -> Self {
         self.inspect_messages = false;
         self

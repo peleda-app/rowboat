@@ -442,7 +442,21 @@ impl Accounts {
             .map(|plain| String::from_utf8_lossy(&plain).into_owned()))
     }
 
-    async fn password(
+    /// Deletes the sealed password of the account's calendars and contacts, if any. Idempotent.
+    pub async fn clear_pim_password(
+        &self,
+        tenant: &TenantId,
+        account: &AccountId,
+    ) -> Result<(), AccountError> {
+        self.control
+            .delete(tenant, &pim_password_path(account), Expect::Any)
+            .await?;
+        Ok(())
+    }
+
+    /// The account's password, opened, for a composition root that signs in to another service
+    /// of the same account with it before storing that service's settings. Never logged.
+    pub async fn password(
         &self,
         tenant: &TenantId,
         account: &AccountId,
@@ -868,7 +882,8 @@ impl MailProvider for LazyProvider {
     }
 }
 
-/// A calendars and contacts provider that resolves credentials each time it connects.
+/// A calendars and contacts provider that reads the account's current settings and resolves
+/// credentials each time it connects.
 struct LazyPim {
     tenant: TenantId,
     record: AccountRecord,
@@ -881,6 +896,26 @@ struct LazyPim {
 #[async_trait]
 impl PimProvider for LazyPim {
     async fn connect(&self) -> Result<Box<dyn skein_pim::PimSession>, PimError> {
+        let current = self
+            .accounts
+            .get(&self.tenant, &self.record.account)
+            .await
+            .map_err(|e| PimError::Network(e.to_string()))?
+            .ok_or_else(|| PimError::Config("the account is gone".into()))?;
+        let lazy = LazyPim {
+            tenant: self.tenant.clone(),
+            record: current,
+            accounts: self.accounts.clone(),
+            tokens: self.tokens.clone(),
+            clients: self.clients.clone(),
+            factory: self.factory.clone(),
+        };
+        lazy.open().await
+    }
+}
+
+impl LazyPim {
+    async fn open(&self) -> Result<Box<dyn skein_pim::PimSession>, PimError> {
         if let Some(PimSettings {
             auth: Some(PimAuth::Password),
             ..

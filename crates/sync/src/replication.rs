@@ -191,6 +191,19 @@ fn refusal(e: &CommandError) -> &'static str {
     }
 }
 
+/// The blob a command names that must reach the owner before it runs: a send's message, a
+/// written object's bytes, an answered invitation's calendar part.
+fn carried_blob(body: &CommandBody) -> Option<BlobHash> {
+    match body {
+        CommandBody::Send { blob, .. }
+        | CommandBody::PutObject { blob, .. }
+        | CommandBody::RespondInvitation {
+            invitation: blob, ..
+        } => Some(*blob),
+        _ => None,
+    }
+}
+
 /// Whether running `body` twice could do harm (a second send, a move or delete of what moved
 /// since); flag changes are idempotent.
 fn unrepeatable(body: &CommandBody) -> bool {
@@ -1039,10 +1052,7 @@ impl Replication {
         let me = self.membership.node().to_bytes();
         let queue =
             derive_queue_id(&me, resource.as_str(), key.as_str()).ok_or(SyncError::Malformed)?;
-        let blob = match &body {
-            CommandBody::Send { blob, .. } => Some(*blob.as_bytes()),
-            _ => None,
-        };
+        let blob = carried_blob(&body).map(|b| *b.as_bytes());
         let request = RemoteRequest::Submit {
             command: Box::new(Command {
                 id: queue.clone(),
@@ -1506,6 +1516,19 @@ impl Replication {
                 return Ok(failed("wrong_sender"));
             }
         }
+        if let CommandBody::RespondInvitation { attendee, .. } = &command.body {
+            let own = self.host.about(account).await;
+            let named = attendee.as_deref().map(|a| {
+                let a = a.trim();
+                a.get(..7)
+                    .filter(|p| p.eq_ignore_ascii_case("mailto:"))
+                    .map_or(a, |_| &a[7..])
+                    .to_owned()
+            });
+            if !own.is_some_and(|a| named.is_some_and(|n| a.address.eq_ignore_ascii_case(&n))) {
+                return Ok(failed("wrong_sender"));
+            }
+        }
         let issuer = checked.issuer.node_id().to_string();
         let path = format!("{CMDKEYS}/{account}/{}", command.id);
         let Some(running) = self.enter(&path) else {
@@ -1551,14 +1574,14 @@ impl Replication {
             info!(account = %account, command = %command.id, "a command the silent server may have run is uncertain");
             return Ok(Outcome::Uncertain);
         }
-        let missing = match &command.body {
-            CommandBody::Send { blob, .. } => !self
+        let missing = match carried_blob(&command.body) {
+            Some(blob) => !self
                 .local
                 .blobs
-                .contains(&self.tenant, blob)
+                .contains(&self.tenant, &blob)
                 .await
                 .map_err(|_| ())?,
-            _ => false,
+            None => false,
         };
         let key = |state| CmdKey {
             issuer: issuer.clone(),
@@ -1571,8 +1594,8 @@ impl Replication {
                     .await
                     .map_err(|_| ())?;
             }
-            let CommandBody::Send { blob, .. } = &command.body else {
-                unreachable!("only sends carry a blob")
+            let Some(blob) = carried_blob(&command.body) else {
+                return Err(());
             };
             let (Some(fetcher), Some(resource)) =
                 (self.peers.fetcher(), account_resource(account.as_str()))
@@ -1581,7 +1604,6 @@ impl Replication {
             };
             let mut peers = vec![checked.issuer];
             peers.extend(self.peers.readers(account));
-            let blob = *blob;
             let fetches = self.fetches.clone();
             fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let claim = key(CmdState::Claimed);

@@ -423,6 +423,50 @@ async fn without_message_inspection_mail_is_stored_but_never_parsed() {
 }
 
 #[tokio::test]
+async fn without_message_inspection_a_decoded_calendar_part_is_answered() {
+    let sender = FakeSender::new();
+    let (engine, storage) = build(Some(sender.clone()));
+    let engine = engine.without_message_inspection();
+    let fake = FakeMail::new();
+    fake.create_mailbox("INBOX").await;
+    let message = include_bytes!("../../itip/tests/fixtures/invitation.eml");
+    let calendar = skein_itip::imip::find(message).unwrap().calendar;
+    let part = storage.blobs.put(&tenant(), calendar).await.unwrap();
+    let unnamed = submit(
+        &storage,
+        CommandBody::RespondInvitation {
+            invitation: part,
+            answer: PartStat::Accepted,
+            attendee: None,
+            comment: None,
+            save_to_sent: None,
+        },
+    )
+    .await;
+    let named = submit(
+        &storage,
+        CommandBody::RespondInvitation {
+            invitation: part,
+            answer: PartStat::Declined,
+            attendee: Some("mailto:ada@example.com".into()),
+            comment: None,
+            save_to_sent: None,
+        },
+    )
+    .await;
+    engine.run_commands(&config(), &fake).await.unwrap();
+    engine.run_commands(&config(), &fake).await.unwrap();
+    let all = events(&storage).await;
+    assert!(all.iter().any(|e| matches!(&e.body,
+        EventBody::WriteFailed { command, reason } if command == &unnamed && reason == "attendee_required")));
+    assert!(applied(&all, &named));
+    let sent = sender.deliveries();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].recipients, vec!["bob@example.org"]);
+    assert!(calendar_of(&sent[0].bytes).contains("PARTSTAT=DECLINED"));
+}
+
+#[tokio::test]
 async fn answering_an_invitation_from_mail_sends_one_reply_with_threading() {
     let sender = FakeSender::new();
     let (engine, storage) = build(Some(sender.clone()));

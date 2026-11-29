@@ -36,6 +36,8 @@ const CLASSES: &[&str] = &[
     "mail-send-cancel",
     "mail-sync",
     "mail-draft",
+    "pim-write",
+    "pim-respond",
 ];
 
 #[derive(Clone)]
@@ -1060,6 +1062,82 @@ async fn a_send_carries_its_blob_and_must_come_from_the_account() {
         )]
     );
     assert!(!w.b.r.outbox_holds(&w.account, &blob));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calendar_writes_carry_their_blobs_and_invitations_answer_only_as_the_account() {
+    let w = world().await;
+    write(&w.a, &w.account, 1, 2, 2, 1).await;
+    w.b.r.round().await;
+    let object = Bytes::from_static(
+        b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+    );
+    let blob =
+        w.b.local
+            .blobs
+            .put(&tenant(), object.clone())
+            .await
+            .unwrap();
+    let put =
+        w.b.r
+            .submit(
+                &w.account,
+                CommandBody::PutObject {
+                    collection: "/cal/".into(),
+                    item: None,
+                    blob,
+                    if_version: None,
+                    notify: false,
+                },
+            )
+            .await
+            .unwrap();
+    let answer = |attendee: Option<&str>| CommandBody::RespondInvitation {
+        invitation: blob,
+        answer: skein_core::PartStat::Accepted,
+        attendee: attendee.map(str::to_owned),
+        comment: None,
+        save_to_sent: None,
+    };
+    let spoofed =
+        w.b.r
+            .submit(&w.account, answer(Some("mailto:eve@example.net")))
+            .await
+            .unwrap();
+    let unnamed = w.b.r.submit(&w.account, answer(None)).await.unwrap();
+    let own =
+        w.b.r
+            .submit(&w.account, answer(Some("MAILTO:ada@example.com")))
+            .await
+            .unwrap();
+    eventually("the outbox to drain", || async {
+        w.b.r.flush().await;
+        w.b.r.outbox_len() == 0
+    })
+    .await;
+    let mut queued: Vec<_> = pending(&w.a, &w.account)
+        .await
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    queued.sort();
+    let mut want = vec![put, own];
+    want.sort();
+    assert_eq!(queued, want);
+    assert_eq!(
+        w.a.local.blobs.get(&tenant(), &blob).await.unwrap(),
+        Some(object),
+        "the owner fetched the object from the issuer"
+    );
+    let settled = w.b.host.settled.lock().unwrap().clone();
+    for refused in [spoofed, unnamed] {
+        assert!(settled.contains(&(
+            refused.to_string(),
+            Settled::Failed {
+                reason: "wrong_sender".into()
+            }
+        )));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

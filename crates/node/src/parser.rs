@@ -14,7 +14,7 @@ use tokio::sync::Semaphore;
 use tracing::debug;
 
 /// The adapter's own version; bump on any change to the mapping below.
-const ADAPTER: &str = "rowboat-parser-1";
+const ADAPTER: &str = "rowboat-parser-2";
 
 /// The domains whose servers receive mail for an account (see
 /// `rowboat_spam_signals::receivers_for`).
@@ -92,6 +92,7 @@ pub(crate) struct ContentParser {
     category: Arc<dyn Categorizer>,
     receivers: Arc<dyn Receivers>,
     forwarders: Vec<rowboat_aliases::ServiceInfo>,
+    proposer: Option<Arc<crate::proposals::Proposer>>,
     permits: Semaphore,
     version: String,
 }
@@ -103,9 +104,13 @@ impl ContentParser {
         category: Arc<dyn Categorizer>,
         receivers: Arc<dyn Receivers>,
         forwarders: Vec<rowboat_aliases::ServiceInfo>,
+        proposer: Option<Arc<crate::proposals::Proposer>>,
         workers: usize,
     ) -> Self {
         let mut version = format!("{ADAPTER}+{}+{}", spam.version(), category.version());
+        if let Some(p) = &proposer {
+            version.push_str(&format!("+{}", p.version()));
+        }
         if !forwarders.is_empty() {
             let services: Vec<String> = forwarders
                 .iter()
@@ -119,6 +124,7 @@ impl ContentParser {
             category,
             receivers,
             forwarders,
+            proposer,
             permits: Semaphore::new(workers.max(1)),
             version,
         }
@@ -245,6 +251,17 @@ impl MessageParser for ContentParser {
         if !self.forwarders.is_empty() {
             let auth = crate::aliases::receiver_auth(&rendered, &receivers);
             tags.extend(crate::aliases::via_tags(&self.forwarders, &auth));
+        }
+        let trust = crate::proposals::sender_trust(&rendered, &receivers);
+        if matches!(trust, bento_input::Trust::Aligned { .. }) {
+            tags.push(crate::proposals::ALIGNED_TAG.to_owned());
+        }
+        if let Some(proposer) = &self.proposer
+            && proposer
+                .run(raw, &rendered, &context.account, &trust, verdict)
+                .await
+        {
+            tags.push(crate::proposals::EVENTS_TAG.to_owned());
         }
         Ok(map(&rendered, tags))
     }

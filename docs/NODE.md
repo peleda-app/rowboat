@@ -13,7 +13,7 @@ Status: built on 2026-11-26, including (later the same day) Skein change 9 (the 
 - An event stream the app subscribes to; ids, counts and kinds only.
 - Hooks for spam and categories, minimal: spam from the provider's Junk placement and rinse's authentication facts, categories from bento. Pellet joins later inside the sandbox (question 41).
 
-Not in phase 1: OAuth providers (Gmail and Graph APIs, XOAUTH2), JMAP accounts (the provider exists in Skein, its setup flow does not), calendars and contacts, a second node, Baton commands over the link, push, S3, aliases, remote content, the Original view, IMAP drafts sync.
+Not in phase 1: OAuth providers (Gmail and Graph APIs, XOAUTH2), JMAP accounts (the provider exists in Skein, its setup flow does not), calendars and contacts (phase 6, PIM.md), a second node, Baton commands over the link, push, S3, aliases, remote content, the Original view, IMAP drafts sync.
 
 ## Crates
 
@@ -146,7 +146,7 @@ The account status (`skein_core::AccountStatus`, one control record per account)
 
 ## The content contract and the parser adapter
 
-The node never parses message bytes. The engine it runs is built with `without_message_inspection`, so sync does no iMIP detection (no `itip_received`, no calendar part stored) and `respond_invitation` fails with `unsupported`; the end-to-end test `a_calendar_part_is_never_parsed_in_the_node_process` holds this. It receives `Arc<dyn rinse_mail::Content>`, which the app implements with rinse's sandboxed workers (`rinse-mail-process` and the shell's `rinse-worker` sidecar on macOS and Linux) and tests with `rinse-mail-direct`.
+The node never parses message bytes. The engine it runs is built with `without_message_inspection`, so sync does no iMIP detection (no `itip_received`, no calendar part stored) and the engine's `respond_invitation` takes only an iCalendar object on its own, never a whole message; the end-to-end test `a_calendar_part_is_never_parsed_in_the_node_process` holds this. Since phase 6 the node answers a mail invitation by having rinse decode its calendar part (PIM.md, "Invitations"). It receives `Arc<dyn rinse_mail::Content>`, which the app implements with rinse's sandboxed workers (`rinse-mail-process` and the shell's `rinse-worker` sidecar on macOS and Linux) and tests with `rinse-mail-direct`.
 
 The node implements `skein_view::MessageParser` over it:
 

@@ -87,15 +87,21 @@ pub fn find(message: &[u8]) -> Option<Invitation> {
     })
 }
 
-/// An invitation from bytes that are either a whole message or an iCalendar object on its own.
-pub fn read(bytes: &[u8]) -> Result<Invitation, ItipError> {
+/// Whether `bytes` start as an iCalendar object on its own (after white space and a byte order
+/// mark), not as a message. Looks at the first line only.
+pub fn is_calendar_object(bytes: &[u8]) -> bool {
     let head = bytes
         .iter()
         .position(|b| !b.is_ascii_whitespace())
         .map(|i| &bytes[i..])
         .unwrap_or_default();
     let head = head.strip_prefix("\u{feff}".as_bytes()).unwrap_or(head);
-    if head.len() >= 15 && head[..15].eq_ignore_ascii_case(b"BEGIN:VCALENDAR") {
+    head.len() >= 15 && head[..15].eq_ignore_ascii_case(b"BEGIN:VCALENDAR")
+}
+
+/// An invitation from bytes that are either a whole message or an iCalendar object on its own.
+pub fn read(bytes: &[u8]) -> Result<Invitation, ItipError> {
+    if is_calendar_object(bytes) {
         crate::summary(bytes)?;
         return Ok(Invitation {
             calendar: Bytes::copy_from_slice(bytes),

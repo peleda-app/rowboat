@@ -40,7 +40,8 @@ const QUEUE_CONTEXT: &str = "rowboat-command-id-v1";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RemoteRequest {
-    /// Queue a Skein command (flags, move, delete, send, a refetch pinned to its hash).
+    /// Queue a Skein command (flags, move, delete, send, a refetch pinned to its hash, a calendar
+    /// or contacts write, an answer to an invitation).
     Submit {
         /// The command; its id must be [`derive_queue_id`] of the issuer, the resource and the
         /// idempotency key.
@@ -77,6 +78,10 @@ impl RemoteRequest {
                     } => C::DeleteForever,
                     CommandBody::Send { .. } => C::Send,
                     CommandBody::Refetch { blob: Some(_), .. } => C::Sync,
+                    CommandBody::PutObject { .. } | CommandBody::DeleteObject { .. } => C::PimWrite,
+                    CommandBody::RespondObject { .. } | CommandBody::RespondInvitation { .. } => {
+                        C::PimRespond
+                    }
                     _ => return None,
                 },
                 Self::Cancel { .. } => C::SendCancel,
@@ -269,6 +274,67 @@ mod tests {
             None,
             "a refetch not pinned to a hash never travels"
         );
+        let submit = |body| RemoteRequest::Submit {
+            command: Box::new(Command {
+                id: CommandId::generate(),
+                account: skein_core::AccountId::new("a").unwrap(),
+                created_at: skein_core::Timestamp(0),
+                trace: None,
+                body,
+            }),
+        };
+        let item = skein_core::ItemRef {
+            id: "/c/e.ics".into(),
+            uid: None,
+        };
+        let blob = skein_core::BlobHash::of(b"BEGIN:VCALENDAR");
+        for (body, class) in [
+            (
+                CommandBody::PutObject {
+                    collection: "/c/".into(),
+                    item: None,
+                    blob,
+                    if_version: None,
+                    notify: false,
+                },
+                "pim-write",
+            ),
+            (
+                CommandBody::DeleteObject {
+                    collection: "/c/".into(),
+                    item: item.clone(),
+                    if_version: None,
+                    notify: false,
+                },
+                "pim-write",
+            ),
+            (
+                CommandBody::RespondObject {
+                    collection: "/c/".into(),
+                    item,
+                    answer: skein_core::PartStat::Accepted,
+                    attendee: None,
+                    comment: None,
+                    if_version: None,
+                    notify: true,
+                },
+                "pim-respond",
+            ),
+            (
+                CommandBody::RespondInvitation {
+                    invitation: blob,
+                    answer: skein_core::PartStat::Declined,
+                    attendee: Some("ada@example.com".into()),
+                    comment: None,
+                    save_to_sent: None,
+                },
+                "pim-respond",
+            ),
+        ] {
+            let request = submit(body);
+            assert_eq!(request.class(), Some(class));
+            assert_eq!(decode_request(&request.encode()).unwrap(), request);
+        }
     }
 
     #[test]
