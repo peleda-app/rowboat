@@ -287,6 +287,21 @@ fn push_requests_round_trip_and_are_checked() {
     );
     assert_eq!(register.class(), CommandClass::PushRegister);
     assert_eq!(Request::UnregisterPush.class().as_str(), "push-register");
+    let challenge = Request::PushGatewayChallenge {
+        payload: vec![2; 41],
+    };
+    assert_eq!(
+        decode_request(&encode_request(&challenge)).unwrap(),
+        challenge
+    );
+    assert_eq!(challenge.class().as_str(), "push-register");
+    for bad in [vec![], vec![2; crate::push::MAX_GATEWAY_CHALLENGE + 1]] {
+        let r = Request::PushGatewayChallenge { payload: bad };
+        assert_eq!(
+            decode_request(&encode_request(&r)),
+            Err(NodeError::InvalidInput)
+        );
+    }
     let forged =
         br#"{"op":"register_push","registration":{"platform":"fcm","token":"a\nb","topic":null}}"#;
     assert_eq!(decode_request(forged), Err(NodeError::InvalidInput));

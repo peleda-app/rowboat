@@ -1,0 +1,5 @@
+# rowboat-push-gateway-mock
+
+Test crate. A loopback copy of the push gateway's HTTP API for `rowboat-push-send-gateway`'s and the node's tests: `POST /v1/register`, `/v1/confirm`, `/v1/push`, `/v1/revoke` with the gateway's statuses and bodies (`202 challenge sent`, `200` with the receipt, `202 accepted`, `409 replay`, `403 revoked`, `410 gone`, `429 rate-limited` with `Retry-After`, `400`/`401`/`403`/`413` with the wire error's kind), running every check of `rowboat-push-gateway` under a manual clock (`set_now`).
+
+State: revocations per device, the replay memory of delivered push ids per capability, gone targets (marked by `Scripted::gone()`, refused for receipts issued before), an optional per-capability rate limit (`limit(max, window_ms)`). `script(Scripted)` answers the next push that passes every check with a given status instead of delivering it. Nothing is handed to a push service: `delivered()` lists what would have been, challenges included, so a test plays the device by reading the challenge back. `start_with(.., lenient_shape = true)` accepts pushes whose only fault is the content's shape, for the conformance suite's arbitrary payloads.

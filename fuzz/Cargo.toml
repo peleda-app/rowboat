@@ -23,6 +23,7 @@ rowboat-group = { path = "../crates/group" }
 rowboat-sync = { path = "../crates/sync" }
 rowboat = { path = "../apps/rowboat" }
 rowboat-push = { path = "../crates/push" }
+rowboat-push-gateway = { path = "../crates/push-gateway" }
 rowboat-rules = { path = "../crates/rules" }
 rowboat-remote = { path = "../crates/remote" }
 rowboat-push-send-link = { path = "../crates/push-send-link" }
@@ -167,6 +168,13 @@ bench = false
 [[bin]]
 name = "remote_senders"
 path = "fuzz_targets/remote_senders.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "push_gateway_wire"
+path = "fuzz_targets/push_gateway_wire.rs"
 test = false
 doc = false
 bench = false

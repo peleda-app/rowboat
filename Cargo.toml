@@ -127,6 +127,9 @@ rowboat-push-send-apns = { path = "crates/push-send-apns" }
 rowboat-push-send-fcm = { path = "crates/push-send-fcm" }
 rowboat-push-send-unifiedpush = { path = "crates/push-send-unifiedpush" }
 rowboat-push-mock = { path = "crates/push-mock" }
+rowboat-push-gateway = { path = "crates/push-gateway" }
+rowboat-push-gateway-mock = { path = "crates/push-gateway-mock" }
+rowboat-push-send-gateway = { path = "crates/push-send-gateway" }
 rowboat-aliases = { path = "crates/aliases" }
 rowboat-aliases-memory = { path = "crates/aliases-memory" }
 rowboat-aliases-http = { path = "crates/aliases-http" }

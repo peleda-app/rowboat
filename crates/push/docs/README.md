@@ -20,7 +20,9 @@ Library. What a push carries and where it goes ([PUSH.md](../../../docs/PUSH.md)
 
 ## Registration
 
-`Registration { v, platform, token, topic, key, created_ms }`, `Platform` one of `Apns`, `ApnsSandbox`, `Fcm`, `UnifiedPush`, `Link`. `Registration::new` checks the token's form per platform (APNs: 64 to 200 lowercase hex characters and a topic; FCM: up to 4,096 bytes of `[A-Za-z0-9_:.-]`; UnifiedPush: an `http(s)://` URL of printable ASCII up to 2,048 bytes; link: no token) and the push key. `encode`/`decode` are canonical postcard (`decode` refuses a second encoding, over 8 KiB, or a value that fails `check`). `Debug` hides the token.
+`Registration { v, platform, token, topic, key, created_ms, gateway }` (version 2 since 2026-11-29; version 1 had no `gateway` and is refused), `Platform` one of `Apns`, `ApnsSandbox`, `Fcm`, `UnifiedPush`, `Link`. `Registration::new` checks the token's form per platform (APNs: 64 to 200 lowercase hex characters and a topic; FCM: up to 4,096 bytes of `[A-Za-z0-9_:.-]`; UnifiedPush: an `http(s)://` URL of printable ASCII up to 2,048 bytes; link: no token) and the push key. `encode`/`decode` are canonical postcard (`decode` refuses a second encoding, over 60 KiB, or a value that fails `check`). `Debug` hides the token.
+
+`gateway: Option<GatewayGrant>` is the device's push gateway grant (PUSH.md "Push gateway"), set with `with_gateway`, never on a link registration: `GatewayGrant { audience, url, capability, senders, revoke_before_ms }` with a gateway name of `[a-z0-9.-]` up to 253 bytes, an `http(s)://` URL up to 2,048 bytes, the signed capability up to 4 KiB, at most 32 `SealedSender { node, enc, ct }` in strictly increasing node order (`sender_for(node)` finds one), a revoke time that is not negative. `Debug` shows only how many senders.
 
 ## Limits
 

@@ -88,7 +88,14 @@ pub struct PushDevice {
     pub registered_at: i64,
     /// It is this node.
     pub own: bool,
+    /// Its registration carries a capability for a push gateway, so nodes without push services
+    /// of their own reach it through the gateway.
+    #[serde(default)]
+    pub via_gateway: bool,
 }
+
+/// Most bytes of a push gateway challenge handed to `push_gateway_challenge`.
+pub const MAX_GATEWAY_CHALLENGE: usize = 64;
 
 /// A notification the node opened for the app: what may be shown, no subject and no body.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

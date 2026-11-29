@@ -4201,6 +4201,7 @@ dependencies = [
  "rowboat-push-send",
  "rowboat-push-send-apns",
  "rowboat-push-send-fcm",
+ "rowboat-push-send-gateway",
  "rowboat-push-send-unifiedpush",
  "serde",
  "serde_json",
@@ -4420,6 +4421,7 @@ dependencies = [
  "rowboat-group",
  "rowboat-node",
  "rowboat-push",
+ "rowboat-push-gateway",
  "rowboat-push-send-apns",
  "rowboat-push-send-fcm",
  "rowboat-push-send-link",
@@ -4505,8 +4507,10 @@ dependencies = [
  "blake3",
  "bytes",
  "data-encoding",
+ "ed25519-dalek 2.2.0",
  "futures",
  "getrandom 0.4.3",
+ "postcard",
  "rinse-mail",
  "rinse-text",
  "rowboat-aliases",
@@ -4524,7 +4528,9 @@ dependencies = [
  "rowboat-group",
  "rowboat-keystore",
  "rowboat-push",
+ "rowboat-push-gateway",
  "rowboat-push-send",
+ "rowboat-push-send-gateway",
  "rowboat-push-send-link",
  "rowboat-remote",
  "rowboat-remote-http",
@@ -4574,6 +4580,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowboat-push-gateway"
+version = "0.0.0"
+dependencies = [
+ "baton-identity",
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "postcard",
+ "rowboat-push",
+ "rowboat-push-send",
+ "serde",
+ "subtle",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "rowboat-push-send"
 version = "0.0.0"
 dependencies = [
@@ -4609,6 +4631,22 @@ dependencies = [
  "rowboat-push-send",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rowboat-push-send-gateway"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "ed25519-dalek 2.2.0",
+ "futures",
+ "getrandom 0.4.3",
+ "reqwest",
+ "rowboat-push-gateway",
+ "rowboat-push-send",
  "thiserror 2.0.21",
  "tokio",
  "url",

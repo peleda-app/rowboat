@@ -443,6 +443,17 @@ pub trait NodeApi: Send + Sync {
     /// [`NodeError::InvalidInput`] for anything that does not open with this device's key.
     async fn open_notification(&self, sealed: &[u8]) -> Result<PushNotification, NodeError>;
 
+    /// Hands the node a push gateway challenge this device received (a push payload whose first
+    /// byte is `0x02`, at most [`push::MAX_GATEWAY_CHALLENGE`] bytes): the node confirms it with
+    /// the gateway and publishes a capability in this device's push registration, so the
+    /// group's nodes without push services of their own can reach it through the gateway.
+    /// [`NodeError::Unsupported`] when the node has no gateway, [`NodeError::NotFound`] before
+    /// [`NodeApi::register_push`], [`NodeError::InvalidInput`] for anything that is not a
+    /// challenge, [`NodeError::ServerRefused`] when the gateway refuses the code (expired or for
+    /// another target), [`NodeError::Throttled`] or [`NodeError::PeerUnreachable`] when it is
+    /// busy or unreachable. Idempotent per challenge: a second call publishes a fresh capability.
+    async fn push_gateway_challenge(&self, payload: &[u8]) -> Result<(), NodeError>;
+
     /// Publishes what this device shows to the group's other desktops and phones ("Continue on
     /// another device", GROUP.md): stamped with this node's clock and sealed to each receiving
     /// node, sent once over the link to every one that answers within a short limit, never queued

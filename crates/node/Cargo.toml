@@ -84,6 +84,10 @@ rowboat-push.workspace = true
 rowboat-rules.workspace = true
 rowboat-push-send.workspace = true
 rowboat-push-send-link.workspace = true
+rowboat-push-gateway.workspace = true
+rowboat-push-send-gateway.workspace = true
+ed25519-dalek.workspace = true
+postcard.workspace = true
 skein-storage-tiered.workspace = true
 rowboat-endpoint.workspace = true
 rowboat-endpoint-iroh.workspace = true
@@ -126,6 +130,7 @@ skein-send = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 rowboat-push-send = { workspace = true, features = ["testing"] }
 rowboat-push-send-null.workspace = true
+rowboat-push-gateway-mock.workspace = true
 rowboat-aliases-memory.workspace = true
 tempfile.workspace = true
 skein-storage-memory.workspace = true
@@ -154,6 +159,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "push"
+required-features = ["testing"]
+
+[[test]]
+name = "gateway"
 required-features = ["testing"]
 
 [[test]]

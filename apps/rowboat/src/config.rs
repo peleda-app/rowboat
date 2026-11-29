@@ -108,6 +108,37 @@ pub struct NotifyConfig {
     /// UnifiedPush and ntfy endpoints.
     #[serde(default)]
     pub unifiedpush: UnifiedPushSection,
+    /// A push gateway for devices this server holds no push service keys for (PUSH.md "Push
+    /// gateway"); off unless the section is present.
+    #[serde(default)]
+    pub gateway: Option<GatewaySection>,
+}
+
+/// The push gateway pushes go through when the server has no APNs or FCM key of its own.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySection {
+    /// The gateway's base URL, `https://`; Peleda's by default.
+    #[serde(default = "gateway_url")]
+    pub url: String,
+    /// The gateway's name, the audience of the capabilities devices sign; Peleda's by default.
+    #[serde(default = "gateway_audience")]
+    pub audience: String,
+}
+
+fn gateway_url() -> String {
+    rowboat_push_send_gateway::DEFAULT_URL.to_owned()
+}
+
+fn gateway_audience() -> String {
+    rowboat_push_send_gateway::DEFAULT_AUDIENCE.to_owned()
+}
+
+impl GatewaySection {
+    /// The client settings for this section.
+    pub fn config(&self) -> rowboat_push_send_gateway::GatewayConfig {
+        rowboat_push_send_gateway::GatewayConfig::new(&self.url, &self.audience)
+    }
 }
 
 /// Where the APNs key is and whose it is.
@@ -671,6 +702,13 @@ impl Config {
                 "notify.fcm.service_account_path must be an absolute path",
             ));
         }
+        if let Some(g) = &self.notify.gateway
+            && g.config().check().is_err()
+        {
+            return Err(invalid(
+                "notify.gateway needs an https url without a path and a name of [a-z0-9.-]",
+            ));
+        }
         tracing_subscriber_filter_ok(&self.logs.filter)?;
         if self.shutdown.handback_secs > 600 {
             return Err(invalid("shutdown.handback_secs is at most 600"));
@@ -782,6 +820,32 @@ mod tests {
     }
 
     #[test]
+    fn notify_gateway_is_off_by_default_and_checked() {
+        assert!(Config::parse(MINIMAL).unwrap().notify.gateway.is_none());
+        let with = |extra: &str| Config::parse(&format!("{MINIMAL}{extra}"));
+        let g = with("[notify.gateway]\n").unwrap().notify.gateway.unwrap();
+        assert_eq!(g.url, "https://alerts.page");
+        assert_eq!(g.audience, "alerts.page");
+        let own = with("[notify.gateway]\nurl = \"https://push.example.org\"\naudience = \"push.example.org\"\n")
+            .unwrap()
+            .notify
+            .gateway
+            .unwrap();
+        assert_eq!(own.config().url, "https://push.example.org");
+        for bad in [
+            "url = \"http://push.example.org\"",
+            "url = \"https://push.example.org/v1\"",
+            "audience = \"Push\"",
+            "token = \"inline\"",
+        ] {
+            assert!(
+                with(&format!("[notify.gateway]\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn notify_names_key_files_and_checks_them() {
         let c = Config::parse(MINIMAL).unwrap();
         assert!(c.notify.apns.is_none() && c.notify.fcm.is_none());
@@ -832,6 +896,19 @@ mod tests {
             c.blobs,
             BlobsConfig::default(),
             "the example shows the defaults"
+        );
+        assert!(c.notify.gateway.is_none());
+        let uncommented = text
+            .replace("# [notify.gateway]", "[notify.gateway]")
+            .replace(
+                "# url = \"https://alerts.page\"",
+                "url = \"https://alerts.page\"",
+            )
+            .replace("# audience = \"alerts.page\"", "audience = \"alerts.page\"");
+        let g = Config::parse(&uncommented).unwrap().notify.gateway.unwrap();
+        assert_eq!(
+            g.config(),
+            rowboat_push_send_gateway::GatewayConfig::default()
         );
     }
 

@@ -1,0 +1,31 @@
+[package]
+name = "rowboat-push-gateway"
+description = "The push gateway's signed wire formats: registration, challenge, receipt, device capability, push request and revoke, with their offline checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "library"
+
+[dependencies]
+baton-identity.workspace = true
+rowboat-push.workspace = true
+rowboat-push-send.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+postcard.workspace = true
+serde.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
