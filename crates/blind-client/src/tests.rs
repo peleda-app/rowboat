@@ -24,6 +24,7 @@ use crate::pairing::{CodeInvite, CodeJoin, CodeParams, InviteStep};
 use crate::snapshots::{Snapshots, Written};
 use crate::{BlindClient, ClientError, Clock, InProcess, Random, Sealer, Transport};
 
+mod blobs;
 mod outbox;
 mod pairing;
 mod snapshots;

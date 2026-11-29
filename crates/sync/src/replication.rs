@@ -30,6 +30,8 @@ use crate::tier::{Peers, Served};
 use crate::{Host, Settled, SyncError, verify_remote};
 
 mod drafts;
+mod parking;
+mod snapshots;
 
 const OUTBOX: &str = "rowboat/outbox";
 const STAGED: &str = "rowboat/handover";
@@ -100,6 +102,9 @@ pub struct Replication {
     attempted: Mutex<BTreeSet<String>>,
     drafting: tokio::sync::Mutex<()>,
     pulling: Arc<std::sync::atomic::AtomicBool>,
+    parking: RwLock<Option<(Arc<dyn crate::Parking>, Duration)>>,
+    parked: Mutex<BTreeMap<String, parking::ParkState>>,
+    parking_now: tokio::sync::Mutex<()>,
     #[cfg(feature = "testing")]
     mute: std::sync::atomic::AtomicBool,
     #[cfg(feature = "testing")]
@@ -262,6 +267,9 @@ impl Replication {
             attempted: Mutex::new(BTreeSet::new()),
             drafting: tokio::sync::Mutex::new(()),
             pulling: Arc::default(),
+            parking: RwLock::new(None),
+            parked: Mutex::new(BTreeMap::new()),
+            parking_now: tokio::sync::Mutex::new(()),
             #[cfg(feature = "testing")]
             mute: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "testing")]
@@ -300,6 +308,7 @@ impl Replication {
             after = page.last().cloned();
         }
         self.load_attempted().await?;
+        self.load_parked().await?;
         let forks = self
             .local
             .control
@@ -738,6 +747,8 @@ impl Replication {
             through: &self.through,
             host: &*self.host,
             signal: &*self.signal,
+            segments: None,
+            prefetch: true,
         };
         let r = replica.catch_up(signed, attempts).await;
         {
@@ -1165,49 +1176,55 @@ impl Replication {
                 Delivery::Done => None,
                 Delivery::Settled(s) => Some(s),
             };
+            self.finish(&entry, settled).await;
+        }
+    }
+
+    /// Takes a command that settled out of the outbox and tells whoever waits for it.
+    async fn finish(&self, entry: &OutboxEntry, settled: Option<Settled>) {
+        let _ = self
+            .local
+            .control
+            .delete(
+                &self.tenant,
+                &format!("{OUTBOX}/{}", entry.queue),
+                Expect::Any,
+            )
+            .await;
+        self.outbox
+            .lock()
+            .expect("outbox lock")
+            .remove(&entry.queue);
+        let was = self
+            .attempted
+            .lock()
+            .expect("attempted lock")
+            .remove(&entry.queue);
+        if was {
             let _ = self
                 .local
                 .control
                 .delete(
                     &self.tenant,
-                    &format!("{OUTBOX}/{}", entry.queue),
+                    &format!("{ATTEMPTED}/{}", entry.queue),
                     Expect::Any,
                 )
                 .await;
-            self.outbox
-                .lock()
-                .expect("outbox lock")
-                .remove(&entry.queue);
-            let was = self
-                .attempted
-                .lock()
-                .expect("attempted lock")
-                .remove(&entry.queue);
-            if was {
-                let _ = self
-                    .local
-                    .control
-                    .delete(
-                        &self.tenant,
-                        &format!("{ATTEMPTED}/{}", entry.queue),
-                        Expect::Any,
-                    )
-                    .await;
+        }
+        self.forget_parked(&entry.queue).await;
+        if self.draft_settled(&entry.queue, settled.as_ref()).await {
+            return;
+        }
+        if let Some(send) = self.take_cancel(&entry.queue).await {
+            match (&settled, AccountId::new(entry.account.clone())) {
+                (None, Ok(account)) => self.host.cancelled(&account, &send),
+                (Some(s), _) => info!(outcome = ?s, "the owner did not cancel a send"),
+                _ => {}
             }
-            if self.draft_settled(&entry.queue, settled.as_ref()).await {
-                continue;
-            }
-            if let Some(send) = self.take_cancel(&entry.queue).await {
-                match (&settled, AccountId::new(entry.account.clone())) {
-                    (None, Ok(account)) => self.host.cancelled(&account, &send),
-                    (Some(s), _) => info!(outcome = ?s, "the owner did not cancel a send"),
-                    _ => {}
-                }
-                continue;
-            }
-            if let (Some(s), Ok(account)) = (settled, AccountId::new(entry.account.clone())) {
-                self.host.settled(&account, &entry.queue, s);
-            }
+            return;
+        }
+        if let (Some(s), Ok(account)) = (settled, AccountId::new(entry.account.clone())) {
+            self.host.settled(&account, &entry.queue, s);
         }
     }
 
@@ -1627,11 +1644,14 @@ impl Replication {
             let Some(blob) = carried_blob(&command.body) else {
                 return Err(());
             };
-            let (Some(fetcher), Some(resource)) =
-                (self.peers.fetcher(), account_resource(account.as_str()))
-            else {
+            let parking = self.parking_hook().map(|(p, _)| p);
+            let fetcher = self.peers.fetcher();
+            let Some(resource) = account_resource(account.as_str()) else {
                 return Err(());
             };
+            if fetcher.is_none() && parking.is_none() {
+                return Err(());
+            }
             let mut peers = vec![checked.issuer];
             peers.extend(self.peers.readers(account));
             let fetches = self.fetches.clone();
@@ -1640,21 +1660,35 @@ impl Replication {
             let refused = key(CmdState::Refused {
                 reason: "invalid_object".to_owned(),
             });
+            let owner_of = account.clone();
             tokio::spawn(async move {
                 let _running = running;
-                let got = fetcher
-                    .fetch(&resource, &ContentId(*blob.as_bytes()), &peers)
-                    .await;
+                let mut got = match fetcher {
+                    Some(f) => f
+                        .fetch(&resource, &ContentId(*blob.as_bytes()), &peers)
+                        .await
+                        .ok()
+                        .map(|(b, _)| b),
+                    None => None,
+                };
+                if got.is_none()
+                    && let Some(p) = &parking
+                {
+                    got = p
+                        .parked_blob(&owner_of, &blob)
+                        .await
+                        .filter(|b| blob.matches(b));
+                }
                 let got = match (got, kind) {
-                    (Ok((bytes, _)), Some(kind))
+                    (Some(bytes), Some(kind))
                         if rowboat_api::pim::check_object(kind, &bytes).is_err() =>
                     {
                         let _ = q.put(&path, &refused, Expect::Any).await;
                         None
                     }
-                    (got, _) => got.ok(),
+                    (got, _) => got,
                 };
-                if let Some((bytes, _)) = got
+                if let Some(bytes) = got
                     && q.local.blobs.put(&q.tenant, bytes).await.is_ok()
                     && q.put(&path, &claim, Expect::Any).await.is_ok()
                 {

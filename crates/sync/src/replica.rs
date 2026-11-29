@@ -49,6 +49,11 @@ pub(crate) struct Replica<'a> {
     pub through: &'a Storage,
     pub host: &'a dyn Host,
     pub signal: &'a dyn Signal,
+    /// Segments at hand by hash (a snapshot's), read before `through`.
+    pub segments: Option<&'a std::collections::BTreeMap<[u8; 32], Bytes>>,
+    /// Whether blobs are fetched before the head is installed; without, it is installed with
+    /// them missing and they come when read.
+    pub prefetch: bool,
 }
 
 fn storage(e: StorageError) -> SyncError {
@@ -137,6 +142,9 @@ impl Replica<'_> {
                 Err(e) => return Err(e),
             }
         }
+        if !self.prefetch {
+            blobs.clear();
+        }
         let missing = futures::stream::iter(blobs.into_iter().collect::<Vec<_>>())
             .map(|blob| async move {
                 if self
@@ -197,13 +205,17 @@ impl Replica<'_> {
         let account = &remote.account;
         let mut want = remote.tip.clone().ok_or(SyncError::Malformed)?;
         loop {
-            let bytes = self
-                .through
-                .log
-                .segment(self.tenant, account, &want)
-                .await
-                .map_err(storage)?
-                .ok_or(SyncError::Unreachable)?;
+            let held = self.segments.and_then(|m| m.get(&want.hash.0)).cloned();
+            let bytes = match held {
+                Some(b) => b,
+                None => self
+                    .through
+                    .log
+                    .segment(self.tenant, account, &want)
+                    .await
+                    .map_err(storage)?
+                    .ok_or(SyncError::Unreachable)?,
+            };
             let segment = verify_segment(self.tenant, account, &want, &bytes)
                 .map_err(|_| SyncError::Unreachable)?;
             if segment.segment.start <= local.seq {

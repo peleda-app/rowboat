@@ -251,6 +251,16 @@ pub trait NodeApi: Send + Sync {
     /// Sends waiting in the queue.
     async fn outbox(&self) -> Result<Vec<OutboxItem>, NodeError>;
 
+    /// Commands this node issued for accounts another node leads that wait for that node (app
+    /// question 76), oldest first: sends among them, and since when each waits on the group's
+    /// blind sync instance (`parked_at`), where the account's next owner runs it once even
+    /// while this device is away. A command leaves the list once the owner's answer settled it
+    /// or it expired. [`NodeError::Unavailable`] on an implementation without commands through
+    /// an owner.
+    async fn outbox_holds(&self) -> Result<Vec<OutboxHold>, NodeError> {
+        Err(NodeError::Unavailable)
+    }
+
     /// Full-text search over one or every account, best first within an account and newest
     /// first across accounts.
     async fn search(&self, query: SearchQuery) -> Result<Vec<Envelope>, NodeError>;
@@ -274,7 +284,9 @@ pub trait NodeApi: Send + Sync {
     /// valid 10 minutes, usable once. When a device answers it, [`GroupEvent::PairingCheck`] asks
     /// the person to compare fingerprints and [`NodeApi::confirm_pairing`] answers. Needs a node
     /// that holds the member key ([`NodeError::Forbidden`] otherwise) and the network
-    /// ([`NodeError::PeerUnreachable`] without one).
+    /// ([`NodeError::PeerUnreachable`] without one). When the group uses a blind sync instance,
+    /// the invite also carries a short code ([`PairingInvite::short_code`], no address) a new
+    /// device types instead of scanning: one attempt per code, a wrong one uses it up.
     async fn create_invite(&self) -> Result<PairingInvite, NodeError>;
 
     /// Withdraws an invite this node made; [`NodeError::NotFound`] when it is not pending.
@@ -289,8 +301,10 @@ pub trait NodeApi: Send + Sync {
         address: Option<&str>,
     ) -> Result<InviteInfo, NodeError>;
 
-    /// Pairs with a scanned QR payload, or with a typed short code and the pairing address shown
-    /// next to it. A device invite makes this node join the inviter's group (only a node with no
+    /// Pairs with a scanned QR payload, with a typed short code and the pairing address shown
+    /// next to it, or with a device invite's short code typed alone (it reaches the inviter
+    /// through the blind sync instance this node is configured with and brings the QR payload,
+    /// which then pairs as scanned). A device invite makes this node join the inviter's group (only a node with no
     /// accounts and no other nodes may: [`NodeError::Busy`] otherwise), after which
     /// [`PairingResult::restart_required`] is set and the data this node kept for its old group
     /// is deleted. A server invite makes this node adopt the server into its group, granting it

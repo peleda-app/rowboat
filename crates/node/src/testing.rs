@@ -493,7 +493,42 @@ pub async fn reopen_as_with_push(
     spec: &Spec,
     senders: crate::PushSenders,
 ) -> Result<Node, BuildError> {
-    reopen_as_built(dir, keystore, spec, senders, None, None).await
+    reopen_as_built(dir, keystore, spec, senders, None, None, None).await
+}
+
+/// [`reopen_as`] with a blind sync instance ([`crate::NodeBuilder::blind_sync`]).
+pub async fn reopen_as_with_blind(
+    dir: &tempfile::TempDir,
+    keystore: &MemoryKeystore,
+    spec: &Spec,
+    blind: crate::BlindSync,
+) -> Result<Node, BuildError> {
+    reopen_as_built(
+        dir,
+        keystore,
+        spec,
+        crate::PushSenders::default(),
+        None,
+        None,
+        Some(blind),
+    )
+    .await
+}
+
+/// [`test_node_as`] with a blind sync instance.
+pub async fn test_node_as_with_blind(
+    spec: &Spec,
+    blind: crate::BlindSync,
+) -> Result<TestNode, BuildError> {
+    let dir = Arc::new(tempfile::tempdir().map_err(|_| BuildError::DataDir)?);
+    let keystore = MemoryKeystore::new();
+    let node = reopen_as_with_blind(&dir, &keystore, spec, blind).await?;
+    Ok(TestNode {
+        node,
+        fakes: spec.fakes.clone(),
+        keystore,
+        dir,
+    })
 }
 
 /// [`reopen_as_with_push`] with a push gateway.
@@ -504,7 +539,7 @@ pub async fn reopen_as_with_gateway(
     senders: crate::PushSenders,
     gateway: rowboat_push_send_gateway::GatewayConfig,
 ) -> Result<Node, BuildError> {
-    reopen_as_built(dir, keystore, spec, senders, None, Some(gateway)).await
+    reopen_as_built(dir, keystore, spec, senders, None, Some(gateway), None).await
 }
 
 /// [`test_node_as_with_push`] with a push gateway.
@@ -538,6 +573,7 @@ pub async fn reopen_as_with_blobs(
         crate::PushSenders::default(),
         Some(cache),
         None,
+        None,
     )
     .await
 }
@@ -549,6 +585,7 @@ async fn reopen_as_built(
     senders: crate::PushSenders,
     cache: Option<crate::BlobCache>,
     gateway: Option<rowboat_push_send_gateway::GatewayConfig>,
+    blind: Option<crate::BlindSync>,
 ) -> Result<Node, BuildError> {
     let content: Arc<dyn Content> = Arc::new(rinse_mail_direct::DirectContent::new());
     let ks: Arc<dyn Keystore> = Arc::new(keystore.clone());
@@ -576,6 +613,9 @@ async fn reopen_as_built(
     }
     if let Some(g) = gateway {
         builder = builder.push_gateway(g);
+    }
+    if let Some(b) = blind {
+        builder = builder.blind_sync(b);
     }
     let node = builder.build().await?;
     node.start().await;
@@ -1117,6 +1157,16 @@ impl Node {
         let offer = self.core.replication.get()?.staged(&id).await?;
         let h = offer.signed(&self.core.tenant).ok()?;
         Some((h.head.seq.0, h.head.fence.0))
+    }
+
+    /// The revision of draft `id` this node gave the blind sync instance, if it did.
+    pub fn mirrored_for_tests(&self, id: &str) -> Option<u64> {
+        self.core.blind.flows.mirrored_revision(id)
+    }
+
+    /// The sequence number of the last journal snapshot of `account` this node wrote.
+    pub fn snapshot_for_tests(&self, account: &rowboat_api::AccountId) -> Option<u64> {
+        self.core.blind.flows.snapshot_of(account.as_str())
     }
 
     /// Whether this node holds an offer of `account`'s state from the node that leads it.

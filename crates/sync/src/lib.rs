@@ -31,6 +31,7 @@ pub mod handover;
 pub mod heads;
 mod replica;
 mod replication;
+pub mod snapshot;
 mod tier;
 
 use async_trait::async_trait;
@@ -109,6 +110,44 @@ pub enum Settled {
     },
     /// It may or may not have run (the owner was interrupted between claiming and queueing it).
     Uncertain,
+}
+
+/// A command waiting in this node's outbox ([`Replication::pending`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// The account.
+    pub account: AccountId,
+    /// The queue id the owner runs it under (the Skein command id of a submitted command).
+    pub queue: String,
+    /// When it was issued, Unix milliseconds of this node's clock.
+    pub issued_at: i64,
+    /// When it expires.
+    pub expires_at: i64,
+    /// Since when it waits in the blind sync instance's outbox ([`Parking`]), if it does.
+    pub parked_at: Option<i64>,
+}
+
+/// Where a command goes when no node that leads its account answers: the outbox of the group's
+/// blind sync instance (docs/BLIND.md), drained by whichever node leads the account next.
+///
+/// Guarantees an implementation must give: `park` returns `Ok` only once the command (and its
+/// blob, when it carries one) is stored where every node that may lead the account finds it,
+/// sealed so nobody else opens it; parking the same command again is harmless (the owner runs
+/// it once per queue id). `parked_blob` returns only bytes whose hash is `hash`.
+#[async_trait]
+pub trait Parking: Send + Sync {
+    /// Parks `command` (the signed, sealed `baton-command` this node issued with the queue id
+    /// `queue` for `account`) with the blob it carries.
+    async fn park(
+        &self,
+        account: &AccountId,
+        queue: &str,
+        command: &[u8],
+        blob: Option<bytes::Bytes>,
+    ) -> Result<(), SyncError>;
+
+    /// The blob `hash` an issuer parked with a command of `account`, when the instance holds it.
+    async fn parked_blob(&self, account: &AccountId, hash: &BlobHash) -> Option<bytes::Bytes>;
 }
 
 /// What the node tells replication about itself. Every method is cheap and never blocks on the

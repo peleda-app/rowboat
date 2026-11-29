@@ -21,8 +21,10 @@ pub struct PairingInvite {
     /// The QR payload (`peleda-pair:` and base32). It is a secret until it expires: show it, never
     /// send it anywhere.
     pub qr: String,
-    /// The short code a person may type instead (`XX-XXXX-XXXX`), when the invite has one; a
-    /// secret like `qr`. Device invites have none yet: a typed code needs a rendezvous.
+    /// The short code a person may type instead, when the invite has one; a secret like `qr`.
+    /// A server invite's (`XX-XXXX-XXXX`) is typed with `address`; a device invite's comes from
+    /// the group's blind sync instance (`XXXXXXXX-XXXX-XXXX`, no `address`) and exists only while
+    /// the group uses one.
     pub short_code: Option<String>,
     /// The pairing address typed with `short_code` (`peleda-addr:...`); holds no secret.
     pub address: Option<String>,

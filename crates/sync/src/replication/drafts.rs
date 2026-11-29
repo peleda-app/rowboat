@@ -376,6 +376,56 @@ impl Replication {
         }
     }
 
+    /// Merges a draft revision restored from the blind sync instance into the index of
+    /// `account`, which this node leads: `entry` with its sealed `body` (none for a tombstone).
+    /// The owner's rules decide as for a save from another node: a revision at or below the
+    /// index's is stale, a draft the index deleted stays deleted (the tombstone wins), a body that
+    /// does not open under the account's key or does not match its entry is refused, and a
+    /// tombstone of a draft the index does not hold is skipped. Returns whether the index
+    /// changed. [`SyncError::NotHere`] on a node that does not lead the account.
+    pub async fn merge_mirrored(
+        &self,
+        account: &AccountId,
+        entry: DraftEntry,
+        body: Option<Bytes>,
+    ) -> Result<bool, SyncError> {
+        if !self.host.leads(account) {
+            return Err(SyncError::NotHere);
+        }
+        if !entry.well_formed() {
+            return Err(SyncError::Malformed);
+        }
+        let held = self
+            .draft_entries(account)
+            .await?
+            .into_iter()
+            .find(|e| e.id == entry.id);
+        if held.as_ref().is_some_and(|h| h.revision >= entry.revision) {
+            return Ok(false);
+        }
+        if entry.deleted && held.as_ref().is_none_or(|h| h.deleted) {
+            return Ok(false);
+        }
+        if !entry.deleted {
+            let (Some(body), Some(hash)) = (body, entry.body_hash()) else {
+                return Err(SyncError::Malformed);
+            };
+            if body.len() as u64 != entry.size || !hash.matches(&body) {
+                return Err(SyncError::Unverified);
+            }
+            self.store_body(account, body).await?;
+        }
+        let body = entry.body;
+        match self.apply_draft(account, entry, None).await {
+            Apply::Applied => Ok(true),
+            Apply::Refused(_) => {
+                self.forget_body(account, body).await;
+                Ok(false)
+            }
+            Apply::Later => Err(SyncError::Storage),
+        }
+    }
+
     async fn issue_draft(self: &Arc<Self>, mut local: LocalDraft) -> Result<(), SyncError> {
         let account = AccountId::new(local.account.clone()).map_err(|_| SyncError::Malformed)?;
         let key = crate::commands::draft_key(&local.entry.id, local.entry.revision)

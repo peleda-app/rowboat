@@ -17,6 +17,10 @@ use rowboat_blind_client::{BlindClient, ClientError, Clock, Random, Transport};
 
 use crate::boot::Core;
 
+pub mod flows;
+
+pub use flows::BlindTiming;
+
 /// How long a blind node certificate the node appends is valid.
 pub const BLIND_CERT_MS: i64 = 365 * 24 * 60 * 60 * 1000;
 
@@ -44,13 +48,15 @@ impl std::fmt::Debug for BlindSync {
 pub(crate) struct Blind {
     pub config: Option<BlindSync>,
     client: tokio::sync::Mutex<Option<Arc<BlindClient>>>,
+    pub flows: flows::Flows,
 }
 
 impl Blind {
-    pub fn new(config: Option<BlindSync>) -> Self {
+    pub fn new(config: Option<BlindSync>, timing: BlindTiming) -> Self {
         Self {
             config,
             client: tokio::sync::Mutex::new(None),
+            flows: flows::Flows::new(timing),
         }
     }
 }

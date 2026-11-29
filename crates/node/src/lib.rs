@@ -55,7 +55,8 @@ mod tasks;
 pub mod testing;
 mod withdraw;
 
-pub use blind::{BLIND_CERT_MS, BlindSync};
+pub use blind::flows::fuzz_mirror;
+pub use blind::{BLIND_CERT_MS, BlindSync, BlindTiming};
 pub use blobs::{BlobCache, BlobCacheReport};
 pub use boot::{BuildError, KEY_NAMES, Node, NodeBuilder, Profile, Push, TestTiming};
 pub use clock::{Clock, ManualClock, MonotonicClock, SystemClock};

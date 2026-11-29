@@ -1,0 +1,533 @@
+//! The node's own flows through the blind sync instance (docs/BLIND.md, "The node's side"), on
+//! tokio's paused clock: a send parked while its owner is offline runs once when the owner is
+//! back, a draft typed while the owner is away reaches its index, a new device catches up from a
+//! journal snapshot without a peer, and a device joins by a short code while wrong codes burn it.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use baton_core::Timestamp;
+use baton_drop::admission::{AdmissionConfig, BoxGate};
+use baton_drop::{DropConfig, DropService, MemoryDropStore};
+use baton_identity::{Identity, PublicKey};
+use baton_keys::KemSecret;
+use baton_lease::NodeClass;
+use baton_mailbox::{BoxId, Mailbox};
+use baton_mailbox_memory::MemoryMailbox;
+use futures::StreamExt;
+use rowboat_api::*;
+use rowboat_blind::{BlindConfig, BlindService, Instance, MemoryStore, TicketPolicy};
+use rowboat_blind_client::{InProcess, Transport};
+use rowboat_endpoint::Endpoints;
+use rowboat_endpoint_memory::MemoryEndpoints;
+use rowboat_node::BlindSync;
+use rowboat_node::testing::{
+    FakeProviders, Spec, TestNode, group_timing, phone_timing, reopen_as_with_blind,
+    test_node_as_with_blind,
+};
+
+use common::{add, seed, until, within};
+
+const REALM: &str = "sync.example.com";
+
+fn log() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+}
+
+struct Gate(Arc<BlindService>);
+
+impl BoxGate for Gate {
+    fn admits(&self, id: &BoxId, reader: &PublicKey, _: Timestamp) -> bool {
+        self.0.box_admits(id.as_bytes(), reader)
+    }
+}
+
+async fn instance() -> (Arc<BlindService>, BlindSync) {
+    let clock: rowboat_blind::Clock = Arc::new(Timestamp::now);
+    let service = Arc::new(
+        BlindService::new(
+            Arc::new(MemoryStore::new()),
+            BlindConfig::new(REALM),
+            Instance::new(Identity::generate(), KemSecret::generate().public()),
+            TicketPolicy::Open,
+            clock.clone(),
+            Arc::new(|b: &mut [u8]| getrandom::fill(b).unwrap()),
+        )
+        .unwrap(),
+    );
+    let drop = Arc::new(
+        DropService::new(
+            Arc::new(MemoryDropStore::new()),
+            DropConfig::new(
+                REALM,
+                AdmissionConfig::closed().with_gate(Arc::new(Gate(service.clone()))),
+            ),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let mailbox: Arc<dyn Mailbox> = Arc::new(MemoryMailbox::over(drop, clock).await.unwrap());
+    let transport: Arc<dyn Transport> = Arc::new(InProcess(service.clone()));
+    (
+        service,
+        BlindSync {
+            transport,
+            mailbox,
+            realm: REALM.into(),
+        },
+    )
+}
+
+fn spec(class: NodeClass, fakes: &FakeProviders, endpoints: &Arc<dyn Endpoints>) -> Spec {
+    Spec {
+        class,
+        fakes: fakes.clone(),
+        endpoints: endpoints.clone(),
+        timing: if class == NodeClass::Phone {
+            phone_timing()
+        } else {
+            group_timing()
+        },
+        on_wipe: None,
+        lock: None,
+    }
+}
+
+fn confirm_next(on: &TestNode) -> tokio::task::JoinHandle<bool> {
+    let api = on.node.api();
+    let mut events = api.group_events();
+    tokio::spawn(async move {
+        while let Some(e) = events.next().await {
+            if let GroupEvent::PairingCheck {
+                pairing,
+                confirm: true,
+                ..
+            } = e
+            {
+                return api.confirm_pairing(&pairing, true).await.is_ok();
+            }
+        }
+        false
+    })
+}
+
+async fn rebuilt(t: &mut TestNode, spec: &Spec, blind: &BlindSync) {
+    t.node.shutdown().await;
+    let node = reopen_as_with_blind(&t.dir, &t.keystore, spec, blind.clone())
+        .await
+        .unwrap();
+    let old = std::mem::replace(&mut t.node, node);
+    drop(old);
+}
+
+async fn join(inviter: &TestNode, joiner: &mut TestNode, spec: &Spec, blind: &BlindSync) {
+    let answer = confirm_next(inviter);
+    let invite = inviter.node.api().create_invite().await.unwrap();
+    joiner
+        .node
+        .api()
+        .accept_invite(&invite.qr, None)
+        .await
+        .unwrap();
+    assert!(answer.await.unwrap());
+    rebuilt(joiner, spec, blind).await;
+}
+
+fn key(t: &TestNode) -> PublicKey {
+    PublicKey::from_node_id(&baton_core::NodeId::new(t.node.node_id()).unwrap()).unwrap()
+}
+
+async fn count(api: &dyn NodeApi, account: &AccountId) -> usize {
+    api.list_messages(ListQuery {
+        scope: Scope::All {
+            account: Some(account.clone()),
+        },
+        unread_only: false,
+        cursor: None,
+        limit: 200,
+    })
+    .await
+    .map(|p| p.items.len())
+    .unwrap_or_default()
+}
+
+async fn shows(t: &TestNode, account: &AccountId, n: usize) {
+    let api = t.node.api();
+    let what = format!("{n} messages to show on {}", t.node.node_id());
+    until(&what, || async { count(&*api, account).await >= n }).await;
+}
+
+fn draft(account: &AccountId, subject: &str, text: &str) -> Draft {
+    Draft {
+        id: None,
+        account: account.clone(),
+        to: vec![Recipient {
+            name: None,
+            address: EmailAddress::new("sam@example.org").unwrap(),
+        }],
+        cc: vec![],
+        bcc: vec![],
+        subject: subject.into(),
+        text: text.into(),
+        reply: None,
+        attachments: vec![],
+        cursor: None,
+        revision: 0,
+    }
+}
+
+struct Two {
+    memory: MemoryEndpoints,
+    fakes: FakeProviders,
+    blind: BlindSync,
+    desktop_spec: Spec,
+    desktop: TestNode,
+    phone: TestNode,
+    account: AccountId,
+}
+
+/// A desktop that leads an account and a phone in its group, both with the instance, blind sync
+/// turned on by the desktop.
+async fn two() -> Two {
+    let memory = MemoryEndpoints::new();
+    let endpoints: Arc<dyn Endpoints> = Arc::new(memory.clone());
+    let fakes = FakeProviders::new();
+    let (_, blind) = instance().await;
+    let desktop_spec = spec(NodeClass::Desktop, &fakes, &endpoints);
+    let phone_spec = spec(NodeClass::Phone, &fakes, &endpoints);
+    let desktop = test_node_as_with_blind(&desktop_spec, blind.clone())
+        .await
+        .unwrap();
+    seed(&desktop, "ada", "INBOX", 3).await;
+    let account = add(&desktop, "ada").await;
+    shows(&desktop, &account, 3).await;
+    let mut phone = test_node_as_with_blind(&phone_spec, blind.clone())
+        .await
+        .unwrap();
+    join(&desktop, &mut phone, &phone_spec, &blind).await;
+    shows(&phone, &account, 3).await;
+    until("the desktop to lead", || async {
+        desktop.node.leads(&account)
+    })
+    .await;
+    let on = desktop.node.api().enable_blind_sync(None).await.unwrap();
+    assert_eq!(on.state, BlindState::Active);
+    let phone_api = phone.node.api();
+    until("the phone to learn of the instance", || async {
+        phone_api
+            .blind_sync_status()
+            .await
+            .is_ok_and(|s| s.state == BlindState::Active)
+    })
+    .await;
+    Two {
+        memory,
+        fakes,
+        blind,
+        desktop_spec,
+        desktop,
+        phone,
+        account,
+    }
+}
+
+async fn sent_mailbox(t: &TestNode, account: &AccountId) {
+    let api = t.node.api();
+    until("the Sent mailbox", || async {
+        api.list_mailboxes(account)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|m| m.role == Some(MailboxRole::Sent))
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_parked_while_the_owner_is_offline_runs_once_when_it_is_back() {
+    log();
+    let mut t = two().await;
+    sent_mailbox(&t.phone, &t.account).await;
+    let (desktop, phone) = (key(&t.desktop), key(&t.phone));
+    t.memory.hub().partition(&[&[desktop], &[phone]]);
+    t.desktop.node.kill_for_tests().await;
+
+    let phone_api = t.phone.node.api();
+    let mut events = phone_api.events();
+    let sent = phone_api
+        .send(draft(&t.account, "Parked", "Sent once from the phone."))
+        .await
+        .unwrap();
+    let sends = || async {
+        phone_api
+            .outbox_holds()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|h| h.send)
+            .collect::<Vec<_>>()
+    };
+    let holds = sends().await;
+    assert_eq!(holds.len(), 1);
+    assert!(holds[0].send && holds[0].command == sent.command);
+    assert_eq!(holds[0].parked_at, None, "it waits on the phone first");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(
+        sends().await[0].parked_at,
+        None,
+        "not parked before the takeover delay"
+    );
+    until("the phone to park the send", || async {
+        sends().await.first().is_some_and(|h| h.parked_at.is_some())
+    })
+    .await;
+    assert!(t.fakes.sender().deliveries().is_empty());
+
+    let desktop = reopen_as_with_blind(
+        &t.desktop.dir,
+        &t.desktop.keystore,
+        &t.desktop_spec,
+        t.blind.clone(),
+    )
+    .await
+    .unwrap();
+    let old = std::mem::replace(&mut t.desktop.node, desktop);
+    drop(old);
+    until("the owner back to run the parked send", || async {
+        !t.fakes.sender().deliveries().is_empty()
+    })
+    .await;
+    t.memory.hub().heal();
+    let outcome = within("the send to settle on the phone", async {
+        while let Some(e) = events.next().await {
+            if let NodeEvent::SendSettled {
+                command, outcome, ..
+            } = e
+                && command == sent.command
+                && !matches!(outcome, SendOutcome::Waiting { .. })
+            {
+                return outcome;
+            }
+        }
+        panic!("events ended");
+    })
+    .await;
+    assert_eq!(outcome, SendOutcome::Sent { refused: 0 });
+    until("the phone's outbox to empty", || async {
+        sends().await.is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        t.fakes.sender().deliveries().len(),
+        1,
+        "parked, delivered again on heal, sent once"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_draft_typed_while_the_owner_is_away_reaches_its_index() {
+    log();
+    let mut t = two().await;
+    t.memory
+        .hub()
+        .partition(&[&[key(&t.desktop)], &[key(&t.phone)]]);
+    t.desktop.node.kill_for_tests().await;
+    let phone_api = t.phone.node.api();
+    let id = phone_api
+        .save_draft(draft(
+            &t.account,
+            "Harbour lunch",
+            "Friday at noon, by the boats.",
+        ))
+        .await
+        .unwrap();
+    until("the phone to mirror the draft", || async {
+        t.phone.node.mirrored_for_tests(id.as_str()).is_some()
+    })
+    .await;
+    t.phone.node.shutdown().await;
+
+    let desktop = reopen_as_with_blind(
+        &t.desktop.dir,
+        &t.desktop.keystore,
+        &t.desktop_spec,
+        t.blind.clone(),
+    )
+    .await
+    .unwrap();
+    let old = std::mem::replace(&mut t.desktop.node, desktop);
+    drop(old);
+    let api = t.desktop.node.api();
+    until("the owner to merge the draft from the instance", || async {
+        api.list_drafts()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|d| d.id == id)
+    })
+    .await;
+    let back = api.get_draft(&id).await.unwrap();
+    assert_eq!(back.subject, "Harbour lunch");
+    assert_eq!(back.text, "Friday at noon, by the boats.");
+
+    assert!(api.delete_draft(&id).await.unwrap());
+    until("the tombstone to reach the instance", || async {
+        t.desktop
+            .node
+            .mirrored_for_tests(id.as_str())
+            .is_some_and(|r| r > back.revision)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(
+        api.list_drafts().await.unwrap().iter().all(|d| d.id != id),
+        "the merge never brings a deleted draft back"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_device_catches_up_from_a_snapshot_without_a_peer() {
+    let memory = MemoryEndpoints::new();
+    let endpoints: Arc<dyn Endpoints> = Arc::new(memory.clone());
+    let fakes = FakeProviders::new();
+    let (_, blind) = instance().await;
+    let desktop_spec = spec(NodeClass::Desktop, &fakes, &endpoints);
+    let phone_spec = spec(NodeClass::Phone, &fakes, &endpoints);
+    let desktop = test_node_as_with_blind(&desktop_spec, blind.clone())
+        .await
+        .unwrap();
+    seed(&desktop, "ada", "INBOX", 12).await;
+    let account = add(&desktop, "ada").await;
+    shows(&desktop, &account, 12).await;
+    desktop.node.api().enable_blind_sync(None).await.unwrap();
+    let (seq, _, _) = desktop.node.head_for_tests(&account).await;
+    until("the leader to write a snapshot", || async {
+        desktop.node.snapshot_for_tests(&account) == Some(seq)
+    })
+    .await;
+
+    let mut phone = test_node_as_with_blind(&phone_spec, blind.clone())
+        .await
+        .unwrap();
+    let answer = confirm_next(&desktop);
+    let invite = desktop.node.api().create_invite().await.unwrap();
+    phone
+        .node
+        .api()
+        .accept_invite(&invite.qr, None)
+        .await
+        .unwrap();
+    assert!(answer.await.unwrap());
+    phone.node.shutdown().await;
+    memory.hub().partition(&[&[key(&desktop)], &[key(&phone)]]);
+    rebuilt(&mut phone, &phone_spec, &blind).await;
+    until("the new device to install the snapshot", || async {
+        phone.node.head_for_tests(&account).await.0 == seq
+    })
+    .await;
+    assert_eq!(
+        phone.node.head_for_tests(&account).await,
+        desktop.node.head_for_tests(&account).await,
+        "the same journal, from the instance alone"
+    );
+    assert!(!phone.node.leads(&account));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_joins_by_a_short_code_and_wrong_codes_burn_it() {
+    let memory = MemoryEndpoints::new();
+    let endpoints: Arc<dyn Endpoints> = Arc::new(memory.clone());
+    let fakes = FakeProviders::new();
+    let (_, blind) = instance().await;
+    let desktop_spec = spec(NodeClass::Desktop, &fakes, &endpoints);
+    let phone_spec = spec(NodeClass::Phone, &fakes, &endpoints);
+    let desktop = test_node_as_with_blind(&desktop_spec, blind.clone())
+        .await
+        .unwrap();
+    let api = desktop.node.api();
+    let plain = api.create_invite().await.unwrap();
+    assert_eq!(
+        plain.short_code, None,
+        "no code before the group uses the instance"
+    );
+    api.cancel_invite(&plain.invite).await.unwrap();
+    api.enable_blind_sync(None).await.unwrap();
+
+    let invite = api.create_invite().await.unwrap();
+    let code = invite.short_code.clone().expect("a short code");
+    assert_eq!(invite.address, None);
+    let mut phone = test_node_as_with_blind(&phone_spec, blind.clone())
+        .await
+        .unwrap();
+    let phone_api = phone.node.api();
+    assert_eq!(
+        phone_api.inspect_invite(&code, None).await.unwrap().kind,
+        InviteKind::Device
+    );
+    let last = code.chars().last().unwrap();
+    let wrong = format!(
+        "{}{}",
+        &code[..code.len() - 1],
+        if last == '0' { '1' } else { '0' }
+    );
+    let stranger = test_node_as_with_blind(&phone_spec, blind.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        stranger
+            .node
+            .api()
+            .accept_invite(&wrong, None)
+            .await
+            .unwrap_err(),
+        NodeError::PairingCodeRejected
+    );
+    assert_eq!(
+        phone_api.accept_invite(&code, None).await.unwrap_err(),
+        NodeError::PairingCodeRejected,
+        "one wrong guess used the code up"
+    );
+    for guess in [
+        "00000000-0000-0000",
+        "ZZZZZZZZ-ZZZZ-ZZZZ",
+        "7K3P9QRW-XM4T-2HDN",
+    ] {
+        assert_eq!(
+            phone_api.accept_invite(guess, None).await.unwrap_err(),
+            NodeError::PairingCodeRejected
+        );
+    }
+    assert_eq!(devices(&*api).await, 1, "nobody joined");
+
+    let invite = api.create_invite().await.unwrap();
+    let code = invite.short_code.clone().expect("a fresh code");
+    let answer = confirm_next(&desktop);
+    let joined = phone_api.accept_invite(&code, None).await.unwrap();
+    assert!(joined.restart_required);
+    assert!(answer.await.unwrap(), "the fingerprints were compared");
+    rebuilt(&mut phone, &phone_spec, &blind).await;
+    let phone_id = phone.node.node_id().to_string();
+    until("the group to hold both devices", || async {
+        api.list_nodes()
+            .await
+            .is_ok_and(|n| n.iter().any(|n| n.node_id == phone_id))
+    })
+    .await;
+    assert_eq!(devices(&*api).await, 2);
+    assert_eq!(devices(&*phone.node.api()).await, 2);
+}
+
+async fn devices(api: &dyn NodeApi) -> usize {
+    api.list_nodes()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|n| n.class != "blind")
+        .count()
+}

@@ -818,6 +818,11 @@ impl NodeGroup {
         });
     }
 
+    /// Whether the invite named `invite` still waits for a device.
+    pub(crate) fn invite_pending(&self, invite: &str) -> bool {
+        u64::from_str_radix(invite, 16).is_ok_and(|id| self.inviter.is_pending(id))
+    }
+
     pub(crate) fn cancel_invite(&self, invite: &str) -> Result<(), NodeError> {
         let id = u64::from_str_radix(invite, 16).map_err(|_| NodeError::InvalidInput)?;
         if !self.inviter.is_pending(id) {

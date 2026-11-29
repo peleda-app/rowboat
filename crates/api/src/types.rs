@@ -616,6 +616,24 @@ pub struct OutboxItem {
     pub created_at: i64,
 }
 
+/// A command this node issued for an account another node leads, waiting for that node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxHold {
+    /// The account.
+    pub account: AccountId,
+    /// The command, as the owner queues it and `SendSettled` or `CommandSettled` name it.
+    pub command: CommandId,
+    /// Whether it is a send.
+    pub send: bool,
+    /// When it was issued, milliseconds since the epoch.
+    pub issued_at: i64,
+    /// When it expires unsettled.
+    pub expires_at: i64,
+    /// Since when it waits on the group's blind sync instance for the account's owner, when it
+    /// does; `None` while it waits on this device.
+    pub parked_at: Option<i64>,
+}
+
 /// Narrows a search.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchFilter {

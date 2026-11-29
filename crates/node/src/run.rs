@@ -271,6 +271,12 @@ impl Node {
             rounds,
             self.stop.subscribe(),
         )));
+        if core.blind.config.is_some() {
+            tasks.push(tokio::spawn(crate::blind::flows::run(
+                core.clone(),
+                self.stop.subscribe(),
+            )));
+        }
         if let Some(blobs) = core.blobs.clone() {
             let weak = Arc::downgrade(&core);
             let mut stop = self.stop.subscribe();

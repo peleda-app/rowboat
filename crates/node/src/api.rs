@@ -187,14 +187,18 @@ async fn put_sealed(core: &Core, draft: &Draft, sending: Option<String>) -> Resu
     core.replication()?
         .save_draft(&account, entry, Some(Bytes::from(body)))
         .await
-        .map_err(draft_err)
+        .map_err(draft_err)?;
+    core.blind.flows.wake.notify_one();
+    Ok(())
 }
 
 async fn put_entry(core: &Core, account: &AccountId, entry: DraftEntry) -> Result<(), NodeError> {
     core.replication()?
         .save_draft(&skein_id(account)?, entry, None)
         .await
-        .map_err(draft_err)
+        .map_err(draft_err)?;
+    core.blind.flows.wake.notify_one();
+    Ok(())
 }
 
 /// Drafts a phase 1 build kept in the node's own objects go through the owner once.
@@ -426,6 +430,19 @@ impl Api {
     ) -> Result<PairingResult, NodeError> {
         let core = self.core();
         let may_join = self.live_metas().await?.is_empty();
+        let typed;
+        let code = if crate::blind::flows::is_code(code, address) {
+            if grants.is_some() {
+                return Err(NodeError::InvalidInput);
+            }
+            if !may_join {
+                return Err(NodeError::Busy);
+            }
+            typed = crate::blind::flows::join_by_code(core, code).await?;
+            typed.as_str()
+        } else {
+            code
+        };
         let (result, joined) = core.group.accept(code, address, may_join, grants).await?;
         if let Some(joined) = joined {
             crate::boot::switch_group(core, joined).await?;
@@ -1673,6 +1690,25 @@ impl NodeApi for Api {
         Ok(out)
     }
 
+    async fn outbox_holds(&self) -> Result<Vec<OutboxHold>, NodeError> {
+        self.unlocked()?;
+        let core = self.core();
+        let r = core.replication()?;
+        Ok(r.pending()
+            .into_iter()
+            .filter_map(|p| {
+                Some(OutboxHold {
+                    account: AccountId::new(p.account.to_string()).ok()?,
+                    command: CommandId::new(p.queue.clone()).ok()?,
+                    send: core.sends.contains(&p.queue),
+                    issued_at: p.issued_at,
+                    expires_at: p.expires_at,
+                    parked_at: p.parked_at,
+                })
+            })
+            .collect())
+    }
+
     async fn search(&self, query: SearchQuery) -> Result<Vec<Envelope>, NodeError> {
         self.unlocked()?;
         check::search(&query)?;
@@ -1784,7 +1820,21 @@ impl NodeApi for Api {
 
     async fn create_invite(&self) -> Result<PairingInvite, NodeError> {
         self.unlocked()?;
-        self.core().group.create_invite().await
+        let core = &self.0;
+        let mut invite = core.group.create_invite().await?;
+        if invite.short_code.is_none()
+            && let Some(code) = crate::blind::flows::code_invite(
+                core,
+                &invite.invite,
+                &invite.qr,
+                invite.expires_at,
+            )
+            .await
+        {
+            invite.short_code = Some(code);
+            invite.address = None;
+        }
+        Ok(invite)
     }
 
     async fn cancel_invite(&self, invite: &str) -> Result<(), NodeError> {
@@ -1799,6 +1849,12 @@ impl NodeApi for Api {
         address: Option<&str>,
     ) -> Result<InviteInfo, NodeError> {
         self.unlocked()?;
+        if crate::blind::flows::is_code(code, address) {
+            return Ok(InviteInfo {
+                kind: rowboat_api::InviteKind::Device,
+                expires_at: None,
+            });
+        }
         self.core().group.inspect(code, address)
     }
 

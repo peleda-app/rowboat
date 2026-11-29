@@ -10,6 +10,8 @@
 //! - [`drafts`]: drafts mirrored as sealed revisions, so a draft typed while its owner is away is
 //!   not lost; the highest revision wins and an older one never comes back.
 //! - [`snapshots`]: journal snapshots sealed in chunks under a manifest, for a fast catch-up.
+//! - [`blobs`]: the blobs parked commands carry, so the owner runs a send while its issuer is
+//!   away.
 //! - [`outbox`]: commands parked in a drop box reserved by the tenant, sealed so only nodes of the
 //!   group open them, run by the owner through a handler that answers a repeat from its record,
 //!   and settled back to the issuer's own reply box ([`outbox::Replies`]).
@@ -19,6 +21,7 @@
 //! A library: time and randomness come in as [`Clock`] and [`Random`], storage stays with the
 //! caller, and nothing here holds a key the instance could use.
 
+pub mod blobs;
 mod client;
 pub mod drafts;
 pub mod enroll;
@@ -93,6 +96,7 @@ pub fn fuzz_decoders(bytes: &[u8]) {
     drafts::fuzz(bytes);
     snapshots::fuzz(bytes);
     outbox::fuzz(bytes);
+    blobs::fuzz(bytes);
     pairing::fuzz_message(bytes);
 }
 

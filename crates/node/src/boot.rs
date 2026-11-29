@@ -254,6 +254,7 @@ pub struct NodeBuilder {
     advertise: Vec<std::net::SocketAddr>,
     relay_tickets: Option<crate::RelayTickets>,
     blind: Option<crate::BlindSync>,
+    blind_timing: Option<crate::BlindTiming>,
     #[cfg(feature = "testing")]
     flush: bool,
 }
@@ -444,6 +445,7 @@ impl Node {
             advertise: Vec::new(),
             relay_tickets: None,
             blind: None,
+            blind_timing: None,
         }
     }
 
@@ -658,6 +660,15 @@ impl NodeBuilder {
     /// blind sync calls answer `Off` or `Unavailable`.
     pub fn blind_sync(mut self, blind: crate::BlindSync) -> Self {
         self.blind = Some(blind);
+        self
+    }
+
+    /// How often the node works through the blind sync instance, how long a command waits for
+    /// its owner before it is parked there and how often the leader writes a journal snapshot
+    /// ([`crate::BlindTiming`]; its defaults, with the heartbeat as the tick in the test
+    /// profile).
+    pub fn blind_timing(mut self, timing: crate::BlindTiming) -> Self {
+        self.blind_timing = Some(timing);
         self
     }
 
@@ -1188,7 +1199,16 @@ impl NodeBuilder {
                 self.profile.view_cache_bytes(),
             ),
             relay: crate::relay::Relay::new(self.relay_tickets),
-            blind: crate::blind::Blind::new(self.blind),
+            blind: crate::blind::Blind::new(
+                self.blind,
+                self.blind_timing.unwrap_or_else(|| match self.profile {
+                    Profile::Test(t) => crate::BlindTiming {
+                        tick: t.heartbeat,
+                        ..crate::BlindTiming::default()
+                    },
+                    _ => crate::BlindTiming::default(),
+                }),
+            ),
         });
         crate::activity::load(&core).await;
         if let Some(g) = core.notifier.gateway.as_ref() {
