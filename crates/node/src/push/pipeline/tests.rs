@@ -23,6 +23,7 @@ fn arrival(n: u8) -> Arrival {
         sender_name: Some(format!("Sender {n}")),
         recipients: vec!["ada@example.com".into()],
         alias: None,
+        original_missing: false,
     }
 }
 
@@ -266,6 +267,52 @@ fn the_ledger_and_device_buckets_are_bounded() {
 }
 
 #[test]
+fn mail_still_missing_its_original_is_never_pushed() {
+    let rules = NotifyRules {
+        muted_senders: vec!["sender1@example.org".into()],
+        ..NotifyRules::default()
+    };
+    let mut missing = arrival(3);
+    missing.available = false;
+    missing.original_missing = true;
+    missing.tags.clear();
+    missing.sender_domain = None;
+    missing.sender_address = None;
+    missing.sender_name = None;
+    missing.recipients.clear();
+    let got = run(&[missing, arrival(2)], &rules);
+    assert_eq!(
+        got.len(),
+        2,
+        "both are decided, so neither is decided again"
+    );
+    assert!(got[0].1.is_none());
+    assert_eq!(alerts(&got), 1);
+}
+
+#[test]
+fn pages_put_back_wait_in_order_and_stay_bounded() {
+    let page = |checkpoint| Page {
+        checkpoint,
+        added: Vec::new(),
+        kept_ms: NOW,
+    };
+    let mut s = State::default();
+    s.keep(ACCOUNT, page(9));
+    s.requeue(ACCOUNT, vec![page(5), page(7)]);
+    let order: Vec<u64> = s.pending[ACCOUNT].iter().map(|p| p.checkpoint).collect();
+    assert_eq!(order, [5, 7, 9]);
+    s.requeue(
+        ACCOUNT,
+        (100..100 + PENDING_PAGES as u64).map(page).collect(),
+    );
+    assert_eq!(s.pending[ACCOUNT].len(), PENDING_PAGES);
+    assert_eq!(s.pending[ACCOUNT].front().unwrap().checkpoint, 100);
+    s.requeue(ACCOUNT, Vec::new());
+    assert_eq!(s.pending[ACCOUNT].len(), PENDING_PAGES);
+}
+
+#[test]
 fn pages_kept_for_a_later_lead_are_bounded() {
     let mut s = State::default();
     for i in 0..(PENDING_PAGES as u64 + 7) {
@@ -273,7 +320,8 @@ fn pages_kept_for_a_later_lead_are_bounded() {
             ACCOUNT,
             Page {
                 checkpoint: i,
-                arrivals: Vec::new(),
+                added: Vec::new(),
+                kept_ms: NOW,
             },
         );
     }

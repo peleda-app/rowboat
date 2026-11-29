@@ -1206,7 +1206,21 @@ impl Node {
     /// Runs one round of the push task now (records exchange and the pipeline's tick).
     pub async fn push_round_for_tests(&self) {
         crate::push::exchange_all(&self.core).await;
+        crate::notify::release(&self.core).await;
         crate::push::pipeline::tick(&self.core).await;
+    }
+
+    /// Stops this node's push pipeline for `account` as before an offer: its pages are kept, not
+    /// decided, until it leads the account again.
+    pub async fn stop_pushing_for_tests(&self, account: &rowboat_api::AccountId) {
+        crate::push::pipeline::stop(&self.core, account.as_str()).await;
+    }
+
+    /// While `on`, this node serves journal segments to its peers but no message originals.
+    pub fn withhold_blobs_for_tests(&self, on: bool) {
+        if let Some(r) = self.core.replication.get() {
+            r.withhold_blobs(on);
+        }
     }
 
     /// This node's own signed head of `account`: `(seq, fence, digest)`.

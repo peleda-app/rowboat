@@ -644,6 +644,7 @@ async fn housekeeping(
                 Some(Chore::Arrived { account, checkpoint, added }) => {
                     crate::notify::arrived(&core, account, checkpoint, added).await;
                 }
+                Some(Chore::Filled { .. }) => crate::notify::release(&core).await,
                 None => break,
             },
             _ = tick.tick() => {

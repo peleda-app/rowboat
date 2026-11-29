@@ -505,6 +505,7 @@ pub(crate) async fn run(
                 exchange_all(&core).await;
             }
         }
+        crate::notify::release(&core).await;
         pipeline::tick(&core).await;
         crate::lost::renew(&core).await;
         ticks = ticks.wrapping_add(1);

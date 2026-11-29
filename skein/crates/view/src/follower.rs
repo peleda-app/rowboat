@@ -13,7 +13,9 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::observe::{Added, CommandOutcome, OutcomeKind, PageReport, Touched, ViewObserver};
+use crate::observe::{
+    Added, CommandOutcome, FillReport, OutcomeKind, PageReport, Touched, ViewObserver,
+};
 use crate::parse::{MailParser, MessageParser, ParseContext, ParseError, Parsed};
 use crate::pim::parse_object;
 use crate::store::{Store, StoreError};
@@ -667,16 +669,15 @@ impl Follower {
                     let filled = match self.parser.parse(&bytes, &context).await {
                         Ok(mut parsed) => {
                             parsed.available = true;
-                            blocking(move || {
-                                store.fill_missing(&m.account, &m.blob, &parsed, &version)
-                            })
-                            .await?
+                            let (account, blob) = (m.account.clone(), m.blob);
+                            blocking(move || store.fill_missing(&account, &blob, &parsed, &version))
+                                .await?
                         }
                         Err(ParseError::Refused) => {
                             warn!(account = %account, blob = %m.blob, "the parser refused a message");
                             blocking(move || store.mark_parsed(&m.account, &m.blob, &version))
                                 .await?;
-                            false
+                            None
                         }
                         Err(ParseError::Unavailable) => return Err(FollowError::Parser),
                     };
@@ -688,18 +689,40 @@ impl Follower {
             .await;
         let mut filled = 0;
         let mut failed = None;
+        let mut reports: BTreeMap<String, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
         let mut missing = self.missing.lock().unwrap_or_else(|e| e.into_inner());
         for r in results {
             match r {
                 Ok((key, None)) => missing.missed(key, now),
                 Ok((key, Some(done))) => {
                     missing.waits.remove(&key);
-                    filled += usize::from(done);
+                    if let Some(mailboxes) = done {
+                        filled += 1;
+                        let (messages, touched) = reports.entry(key.0).or_default();
+                        if messages.len() < crate::observe::MAX_ADDED {
+                            messages.push(key.1.to_hex());
+                        }
+                        touched.extend(mailboxes);
+                    }
                 }
                 Err(e) => failed = Some(e),
             }
         }
         drop(missing);
+        if let Some(observer) = &self.observer {
+            for (account, (messages, touched)) in reports {
+                let mailboxes = if touched.len() > crate::observe::MAX_TOUCHED {
+                    Touched::Many
+                } else {
+                    Touched::Some(touched.into_iter().collect())
+                };
+                observer.messages_filled(&FillReport {
+                    account,
+                    messages,
+                    mailboxes,
+                });
+            }
+        }
         if filled > 0 {
             info!(
                 messages = filled,
@@ -741,7 +764,16 @@ impl Follower {
     /// `timing.poll`. With one, each account is subscribed to its `heads/{account}` hints and
     /// read as soon as one arrives; hints carry no delivery guarantee, so every account is
     /// still synced every `timing.safety`, and new accounts are looked for every `timing.poll`.
-    pub async fn run(self, timing: Timing, mut stop: watch::Receiver<bool>) {
+    /// Originals that were missing are read again every `timing.poll` on a task of their own
+    /// ([`Follower::fill_missing`]), so peers slow to answer never hold up a sync.
+    pub async fn run(self, timing: Timing, stop: watch::Receiver<bool>) {
+        let this = Arc::new(self);
+        let filling = tokio::spawn(fill_rounds(this.clone(), timing.poll, stop.clone()));
+        this.follow(timing, stop).await;
+        filling.abort();
+    }
+
+    async fn follow(&self, timing: Timing, mut stop: watch::Receiver<bool>) {
         let hints = Arc::new(Hints::default());
         let mut subscribed: BTreeMap<AccountId, JoinHandle<()>> = BTreeMap::new();
         let mut poll = tokio::time::interval(timing.poll);
@@ -798,9 +830,6 @@ impl Follower {
             if let Err(e) = self.reparse_stale(REPARSE_PER_ROUND).await {
                 warn!(error = %e, "parsing again failed");
             }
-            if let Err(e) = self.fill_missing(MISSING_PER_ROUND).await {
-                warn!(error = %e, "reading missing originals again failed");
-            }
         }
         for (_, task) in subscribed {
             task.abort();
@@ -847,6 +876,27 @@ impl Follower {
                     }
                 }),
             );
+        }
+    }
+}
+
+async fn fill_rounds(follower: Arc<Follower>, every: Duration, mut stop: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            changed = stop.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+        if *stop.borrow() {
+            return;
+        }
+        if let Err(e) = follower.fill_missing(MISSING_PER_ROUND).await {
+            warn!(error = %e, "reading missing originals again failed");
         }
     }
 }

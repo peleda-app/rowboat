@@ -17,11 +17,12 @@ mod threads;
 mod e2e;
 
 pub use follower::{
-    DEFAULT_MAX_BLOB, DEFAULT_PAGE, FollowError, Follower, REPARSE_PER_ROUND, Timing,
+    DEFAULT_MAX_BLOB, DEFAULT_PAGE, FollowError, Follower, MISSING_FIRST_WAIT, MISSING_MAX_WAIT,
+    MISSING_PER_ROUND, REPARSE_PER_ROUND, Timing,
 };
 pub use observe::{
-    Added, CommandOutcome, MAX_ADDED, MAX_OUTCOMES, MAX_TOUCHED, OutcomeKind, PageReport, Touched,
-    ViewObserver,
+    Added, CommandOutcome, FillReport, MAX_ADDED, MAX_OUTCOMES, MAX_TOUCHED, OutcomeKind,
+    PageReport, Touched, ViewObserver,
 };
 pub use parse::{
     Addr, Attachment, HTML_CAP, MAX_TAGS, MailParser, MessageParser, ParseContext, ParseError,

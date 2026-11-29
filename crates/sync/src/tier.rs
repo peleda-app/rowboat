@@ -207,6 +207,8 @@ pub struct Served {
     tenant: TenantId,
     local: std::sync::Weak<Storage>,
     host: Arc<dyn Host>,
+    #[cfg(feature = "testing")]
+    withhold: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Served {
@@ -217,7 +219,16 @@ impl Served {
             tenant,
             local: Arc::downgrade(local),
             host,
+            #[cfg(feature = "testing")]
+            withhold: Arc::default(),
         }
+    }
+
+    /// Serves no message originals while `withhold` is set (tests only).
+    #[cfg(feature = "testing")]
+    pub fn withholding(mut self, withhold: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.withhold = withhold;
+        self
     }
 }
 
@@ -247,6 +258,10 @@ impl LocalObjects for Served {
                 .await
                 .ok()??;
             return (SegmentHash::of(&bytes) == segment.hash).then_some(bytes);
+        }
+        #[cfg(feature = "testing")]
+        if self.withhold.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
         }
         let blob = BlobHash::from_bytes(id.0);
         let draft = format!("{}/{account}/{}", crate::drafts::DRAFT_BYTES, blob.to_hex());

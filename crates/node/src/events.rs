@@ -6,7 +6,7 @@ use rowboat_api::{
     AccountId, CommandId, CommandOutcome, EVENT_BUFFER, EventStream, MailboxId, NodeEvent,
     SendOutcome,
 };
-use skein_view::{OutcomeKind, PageReport, Touched, ViewObserver};
+use skein_view::{FillReport, OutcomeKind, PageReport, Touched, ViewObserver};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::overlay::Overlay;
@@ -142,6 +142,8 @@ pub(crate) enum Chore {
         checkpoint: u64,
         added: Vec<skein_view::Added>,
     },
+    /// Messages whose originals came late were filled: decide the arrivals held for them.
+    Filled { account: AccountId },
 }
 
 /// Turns committed pages into events and settles the overlay.
@@ -156,6 +158,28 @@ pub(crate) struct Observer {
 }
 
 impl ViewObserver for Observer {
+    fn messages_filled(&self, report: &FillReport) {
+        let Ok(account) = AccountId::new(report.account.clone()) else {
+            return;
+        };
+        let mailboxes = match &report.mailboxes {
+            Touched::Many => Some(Vec::new()),
+            Touched::Some(list) if list.is_empty() => None,
+            Touched::Some(list) => Some(
+                list.iter()
+                    .filter_map(|m| MailboxId::new(m.clone()).ok())
+                    .collect(),
+            ),
+        };
+        if let Some(mailboxes) = mailboxes {
+            self.hub.send(NodeEvent::MessagesChanged {
+                account: account.clone(),
+                mailboxes,
+            });
+        }
+        let _ = self.chores.try_send(Chore::Filled { account });
+    }
+
     fn page_applied(&self, report: &PageReport) {
         let Ok(account) = AccountId::new(report.account.clone()) else {
             return;
@@ -451,6 +475,60 @@ mod tests {
             }
         );
         assert!(!sends.contains(send_id));
+    }
+
+    #[test]
+    fn a_fill_changes_the_lists_of_its_mailboxes_and_decides_what_waited_for_it() {
+        let hub = Hub::new();
+        let mut rx = hub.tx.subscribe();
+        let (tx, mut chores) = mpsc::channel(8);
+        let obs = Observer {
+            hub: hub.clone(),
+            overlay: Arc::new(Overlay::default()),
+            sends: Arc::new(Sends::default()),
+            accepts: Arc::default(),
+            chores: tx,
+            synced: Arc::default(),
+        };
+        let account = AccountId::new(format!("a{}", "b".repeat(26))).unwrap();
+        obs.messages_filled(&FillReport {
+            account: account.to_string(),
+            messages: vec!["01".repeat(32)],
+            mailboxes: Touched::Some(vec!["INBOX".into(), "bad\u{1}".into()]),
+        });
+        let mut got = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            got.push(e);
+        }
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            matches!(&got[0], NodeEvent::MessagesChanged { account: a, mailboxes }
+                if *a == account && mailboxes.len() == 1 && mailboxes[0].as_str() == "INBOX"),
+            "{got:?}"
+        );
+        assert_eq!(
+            chores.try_recv().unwrap(),
+            Chore::Filled {
+                account: account.clone()
+            }
+        );
+        assert!(chores.try_recv().is_err(), "a fill is never an arrival");
+
+        obs.messages_filled(&FillReport {
+            account: account.to_string(),
+            messages: Vec::new(),
+            mailboxes: Touched::Many,
+        });
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            NodeEvent::MessagesChanged { mailboxes, .. } if mailboxes.is_empty()
+        ));
+        obs.messages_filled(&FillReport {
+            account: "../evil".into(),
+            messages: Vec::new(),
+            mailboxes: Touched::Many,
+        });
+        assert!(rx.try_recv().is_err(), "a forged account is dropped");
     }
 
     fn added(n: u8, seen: bool) -> skein_view::Added {

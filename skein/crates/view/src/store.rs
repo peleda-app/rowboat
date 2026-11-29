@@ -845,14 +845,15 @@ impl Store {
     /// not be read, with `parsed` from parser `version`, as if it had been parsed when it was
     /// added: its thread is picked again from its ids, its sort date takes the message's date
     /// when the server gave no arrival time, and its addresses join the address book. Returns
-    /// whether a message was filled; one already parsed is left as it is.
+    /// the mailboxes holding the message when it was filled, `None` when nothing was (one
+    /// already parsed is left as it is).
     pub fn fill_missing(
         &self,
         account: &str,
         blob: &BlobHash,
         parsed: &Parsed,
         version: &str,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<Vec<String>>, StoreError> {
         let mut conn = lock(&self.write);
         let tx = conn.transaction()?;
         let Some((id, old, received_at, sort_date)) = tx
@@ -871,7 +872,7 @@ impl Store {
             )
             .optional()?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let thread = threads::assign(&tx, account, parsed)?;
         let sort_date = received_at.or(parsed.date).unwrap_or(sort_date);
@@ -891,8 +892,30 @@ impl Store {
         if parsed.available {
             note_addresses(&tx, account, parsed, sort_date)?;
         }
+        let mailboxes = tx
+            .prepare(
+                "SELECT DISTINCT mailbox FROM memberships WHERE message = ?1 ORDER BY mailbox",
+            )?
+            .query_map(params![id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(mailboxes))
+    }
+
+    /// Whether the account's message `id` is stored without its original because it could not
+    /// be read when the message was added, and has not been filled since. A message the parser
+    /// refused, or one not stored, is not.
+    pub fn original_missing(&self, account: &str, id: &str) -> Result<bool, StoreError> {
+        let conn = self.reader();
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM messages
+                 WHERE account = ?1 AND blob = ?2 AND available = 0 AND parser IS NULL",
+                params![account, id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     /// Records `version` for the account's message `blob` without changing its content: for a
@@ -2062,8 +2085,14 @@ pub(crate) mod tests {
         assert!(store.missing_originals(i64::MAX, 10).unwrap().is_empty());
         assert!(store.suggest_addresses(None, "pa", 10).unwrap().is_empty());
 
+        assert!(store.original_missing("box", &blob.to_string()).unwrap());
+        assert!(!store.original_missing("other", &blob.to_string()).unwrap());
         let parsed = parse(&plain);
-        assert!(store.fill_missing("box", &blob, &parsed, "v1").unwrap());
+        assert_eq!(
+            store.fill_missing("box", &blob, &parsed, "v1").unwrap(),
+            Some(vec!["INBOX".to_owned()])
+        );
+        assert!(!store.original_missing("box", &blob.to_string()).unwrap());
         let m = store.message("box", &blob.to_string()).unwrap().unwrap();
         assert!(m.envelope.available);
         assert_eq!(m.envelope.sort_date, parsed.date.unwrap());
@@ -2072,10 +2101,11 @@ pub(crate) mod tests {
             "pat@example.com"
         );
         assert!(store.missing_originals(0, 10).unwrap().is_empty());
-        assert!(
-            !store
+        assert_eq!(
+            store
                 .fill_missing("box", &blob, &Parsed::unavailable(), "v2")
                 .unwrap(),
+            None,
             "a parsed message is never overwritten"
         );
         assert!(
@@ -2086,10 +2116,27 @@ pub(crate) mod tests {
                 .envelope
                 .available
         );
-        assert!(
-            !store
+        assert_eq!(
+            store
                 .fill_missing("box", &BlobHash::of(b"other"), &parsed, "v1")
-                .unwrap()
+                .unwrap(),
+            None
+        );
+        let refused = BlobHash::of(b"refused");
+        store
+            .insert_parsed(
+                "box",
+                &refused,
+                7,
+                None,
+                7,
+                &Parsed::unavailable(),
+                Some("v1"),
+            )
+            .unwrap();
+        assert!(
+            !store.original_missing("box", &refused.to_string()).unwrap(),
+            "a refused original is not missing"
         );
     }
 

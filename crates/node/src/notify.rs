@@ -48,6 +48,22 @@ pub(crate) struct Arrival {
     pub recipients: Vec<String>,
     /// The address of the alias it came through, when the node recognizes one.
     pub alias: Option<String>,
+    /// Its original could not be read yet (a replica installed the head without it), so
+    /// nothing above about its sender, recipients and tags is known.
+    pub original_missing: bool,
+}
+
+/// How long an arrival whose original is missing waits for it before it is decided without it.
+pub(crate) const HOLD_MS: i64 = 60_000;
+/// Arrivals a node holds for their originals; the oldest go first.
+pub(crate) const HELD: usize = 1024;
+
+/// An arrival waiting for its original before the node's own notification is decided.
+#[derive(Debug, Clone)]
+pub(crate) struct Held {
+    account: AccountId,
+    added: Added,
+    since_ms: i64,
 }
 
 fn folder(role: Option<&str>) -> FolderRole {
@@ -184,7 +200,7 @@ pub(crate) fn decide(
     let presence = PresenceSnapshot::default();
     let mut out = Vec::new();
     for a in arrivals {
-        if is_muted(account.as_str(), a, rules) {
+        if a.original_missing || is_muted(account.as_str(), a, rules) {
             continue;
         }
         let message = notice(account.as_str(), a, now_ms);
@@ -227,32 +243,15 @@ pub(crate) fn decide(
     out
 }
 
-/// Reads the added messages of one page (committed at journal `checkpoint`), decides and
-/// publishes [`NodeEvent::NewMail`], and hands the page to the push pipeline. Unread arrivals
-/// only; a message the database does not hold (yet) is left out.
-pub(crate) async fn arrived(core: &Core, account: AccountId, checkpoint: u64, added: Vec<Added>) {
-    let Ok(meta) = crate::api::all_metas(core).await.map(|all| {
-        all.into_iter()
-            .find(|m| m.account == account && !m.removing)
-    }) else {
-        return;
-    };
-    let Some(meta) = meta else {
-        return;
-    };
-    let skipped = match skein_core::AccountId::new(account.as_str()) {
-        Ok(id) => core
-            .accounts
-            .get(&core.tenant, &id)
-            .await
-            .ok()
-            .flatten()
-            .map(|r| r.exclude)
-            .unwrap_or_default(),
-        Err(_) => return,
-    };
+/// Reads the added messages from the database as the policy sees them, in order; a message the
+/// database does not hold (any more) is left out.
+pub(crate) async fn resolve(core: &Core, account: &AccountId, added: &[Added]) -> Vec<Arrival> {
+    if added.is_empty() {
+        return Vec::new();
+    }
     let store = core.store.clone();
     let id = account.to_string();
+    let added = added.to_vec();
     let arrivals = tokio::task::spawn_blocking(move || {
         let roles: BTreeMap<String, Option<String>> = store
             .mailboxes(&id)
@@ -260,10 +259,12 @@ pub(crate) async fn arrived(core: &Core, account: AccountId, checkpoint: u64, ad
             .unwrap_or_default();
         added
             .into_iter()
-            .filter(|a| !a.seen)
             .filter_map(|a| {
+                let missing = store.original_missing(&id, &a.message).unwrap_or(false);
                 let detail = store.message(&id, &a.message).ok().flatten()?;
                 let e = detail.envelope;
+                let original_missing =
+                    missing && !e.available && e.size <= skein_view::DEFAULT_MAX_BLOB;
                 let (sender_address, sender_name) = match e.from.as_slice() {
                     [one] => (
                         one.address.as_deref().map(str::to_ascii_lowercase),
@@ -295,6 +296,7 @@ pub(crate) async fn arrived(core: &Core, account: AccountId, checkpoint: u64, ad
                     sender_domain,
                     sender_address,
                     sender_name,
+                    original_missing,
                 })
             })
             .collect::<Vec<_>>()
@@ -302,31 +304,61 @@ pub(crate) async fn arrived(core: &Core, account: AccountId, checkpoint: u64, ad
     .await
     .unwrap_or_default();
     if arrivals.is_empty() {
-        return;
+        return arrivals;
     }
-    let connections = crate::aliases::connections(core, &account)
+    let connections = crate::aliases::connections(core, account)
         .await
         .unwrap_or_default();
-    let arrivals: Vec<Arrival> = arrivals
+    arrivals
         .into_iter()
         .map(|mut a| {
             a.alias = crate::aliases::recognize(&connections, &a.recipients, &a.tags)
                 .map(|m| m.address.as_str().to_owned());
             a
         })
-        .collect();
+        .collect()
+}
+
+async fn notify_settings(core: &Core, account: &AccountId) -> Option<(bool, Vec<String>)> {
+    let meta = crate::api::all_metas(core)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|m| m.account == *account && !m.removing)?;
+    let id = skein_core::AccountId::new(account.as_str()).ok()?;
+    let skipped = core
+        .accounts
+        .get(&core.tenant, &id)
+        .await
+        .ok()
+        .flatten()
+        .map(|r| r.exclude)
+        .unwrap_or_default();
+    Some((meta.notify, skipped))
+}
+
+async fn publish(
+    core: &Core,
+    account: &AccountId,
+    notify: bool,
+    skipped: &[String],
+    arrivals: &[Arrival],
+) {
+    if arrivals.is_empty() {
+        return;
+    }
     crate::push::ensure_loaded(core).await;
     let rules = core
         .group
         .membership()
         .map(|m| core.notifier.rules(&m))
         .unwrap_or_default();
-    let mut settings = settings(account.as_str(), meta.notify, &skipped);
+    let mut settings = settings(account.as_str(), notify, skipped);
     apply_rules(&mut settings, &rules);
     let now = core.clock.now_ms();
     let items = {
         let mut rate = core.notify_rate.lock().unwrap_or_else(|e| e.into_inner());
-        decide(&account, &arrivals, &settings, &rules, &mut rate, now)
+        decide(account, arrivals, &settings, &rules, &mut rate, now)
     };
     if !items.is_empty() {
         core.hub.send(NodeEvent::NewMail {
@@ -334,7 +366,80 @@ pub(crate) async fn arrived(core: &Core, account: AccountId, checkpoint: u64, ad
             items,
         });
     }
-    crate::push::pipeline::arrived(core, &account, checkpoint, arrivals).await;
+}
+
+fn hold(core: &Core, held: impl IntoIterator<Item = Held>) {
+    let mut queue = core.notify_held.lock().unwrap_or_else(|e| e.into_inner());
+    queue.extend(held);
+    if queue.len() > HELD {
+        let drop = queue.len() - HELD;
+        queue.sort_by_key(|h| h.since_ms);
+        queue.drain(..drop);
+    }
+}
+
+/// Reads the added messages of one page (committed at journal `checkpoint`), decides and
+/// publishes [`NodeEvent::NewMail`], and hands the page to the push pipeline. Unread arrivals
+/// only; a message the database does not hold (yet) is left out. An arrival whose original is
+/// still missing waits for it (at most [`HOLD_MS`]), since its sender, alias and tags, which the
+/// person's mutes and the spam check need, are not known without it.
+pub(crate) async fn arrived(core: &Core, account: AccountId, checkpoint: u64, added: Vec<Added>) {
+    let Some((notify, skipped)) = notify_settings(core, &account).await else {
+        return;
+    };
+    let added: Vec<Added> = added.into_iter().filter(|a| !a.seen).collect();
+    let arrivals = resolve(core, &account, &added).await;
+    if arrivals.is_empty() {
+        return;
+    }
+    let now = core.clock.now_ms();
+    let (missing, ready): (Vec<Arrival>, Vec<Arrival>) =
+        arrivals.into_iter().partition(|a| a.original_missing);
+    hold(
+        core,
+        missing.iter().filter_map(|a| {
+            added.iter().find(|x| x.message == a.message).map(|x| Held {
+                account: account.clone(),
+                added: x.clone(),
+                since_ms: now,
+            })
+        }),
+    );
+    publish(core, &account, notify, &skipped, &ready).await;
+    crate::push::pipeline::arrived(core, &account, checkpoint, added).await;
+}
+
+/// Decides the arrivals held for their originals whose originals came, or that waited
+/// [`HOLD_MS`]; those still missing then never notify. Then lets the push pipeline decide
+/// what it held.
+pub(crate) async fn release(core: &Core) {
+    let taken = std::mem::take(&mut *core.notify_held.lock().unwrap_or_else(|e| e.into_inner()));
+    let now = core.clock.now_ms();
+    let mut by_account: BTreeMap<AccountId, Vec<Held>> = BTreeMap::new();
+    for h in taken {
+        by_account.entry(h.account.clone()).or_default().push(h);
+    }
+    for (account, held) in by_account {
+        let added: Vec<Added> = held.iter().map(|h| h.added.clone()).collect();
+        let arrivals = resolve(core, &account, &added).await;
+        let mut again = Vec::new();
+        let mut ready = Vec::new();
+        for a in arrivals {
+            let Some(h) = held.iter().find(|h| h.added.message == a.message) else {
+                continue;
+            };
+            if a.original_missing && now.saturating_sub(h.since_ms) < HOLD_MS {
+                again.push(h.clone());
+            } else {
+                ready.push(a);
+            }
+        }
+        hold(core, again);
+        if let Some((notify, skipped)) = notify_settings(core, &account).await {
+            publish(core, &account, notify, &skipped, &ready).await;
+        }
+    }
+    crate::push::pipeline::decide_held(core).await;
 }
 
 #[cfg(test)]
@@ -363,6 +468,7 @@ mod tests {
             sender_name: Some(format!("Sender {n}")),
             recipients: vec!["ada@example.com".into()],
             alias: None,
+            original_missing: false,
         }
     }
 
@@ -438,6 +544,22 @@ mod tests {
         let mut future_from_server = arrival(3);
         future_from_server.received_at = NOW + FRESH_MS;
         assert!(run(&[future, no_server_time, future_from_server], true).is_empty());
+    }
+
+    #[test]
+    fn mail_still_missing_its_original_never_notifies_locally() {
+        let mut missing = arrival(1);
+        missing.available = false;
+        missing.original_missing = true;
+        missing.tags.clear();
+        missing.sender_domain = None;
+        missing.sender_address = None;
+        missing.sender_name = None;
+        missing.recipients.clear();
+        assert!(
+            run(&[missing], true).is_empty(),
+            "its sender, alias and tags are unknown, so the mutes cannot be checked"
+        );
     }
 
     #[test]

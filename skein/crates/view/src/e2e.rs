@@ -672,6 +672,8 @@ async fn an_original_that_arrives_late_fills_its_message_and_joins_its_thread() 
     .await;
     let dir = tempfile::tempdir().unwrap();
     let (store, follower) = j.view(&dir, "view.sqlite");
+    let recorder = Arc::new(Recorder::default());
+    let follower = follower.with_observer(recorder.clone());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let run = tokio::spawn(follower.run(
         Timing {
@@ -682,6 +684,7 @@ async fn an_original_that_arrives_late_fills_its_message_and_joins_its_thread() 
     ));
     eventually("the first round", || store.checkpoint("box").unwrap() == 3).await;
     let id = BlobHash::of(&reply).to_string();
+    assert!(recorder.fills.lock().unwrap().is_empty());
     let parent_thread = store
         .message("box", &BlobHash::of(&parent).to_string())
         .unwrap()
@@ -710,6 +713,28 @@ async fn an_original_that_arrives_late_fills_its_message_and_joins_its_thread() 
     );
     assert_eq!(filled.envelope.thread, parent_thread, "it joins its thread");
     assert_eq!(filled.in_reply_to, ["root@example.com"]);
+    eventually("the fill reported", || {
+        !recorder.fills.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        *recorder.fills.lock().unwrap(),
+        [crate::observe::FillReport {
+            account: "box".into(),
+            messages: vec![id.clone()],
+            mailboxes: crate::observe::Touched::Some(vec!["INBOX".into()]),
+        }],
+        "the app hears of the fill once, for the mailbox holding it"
+    );
+    assert!(
+        recorder.pages.lock().unwrap().iter().all(|p| p
+            .added
+            .iter()
+            .filter(|a| a.message == id)
+            .count()
+            <= 1),
+        "a fill never reports the message as added again"
+    );
     let q = crate::fts_query("noon").unwrap();
     assert_eq!(store.search("box", &q, 10).unwrap().len(), 1);
 
@@ -1030,11 +1055,18 @@ impl crate::parse::MessageParser for Tagging {
 }
 
 #[derive(Default)]
-struct Recorder(std::sync::Mutex<Vec<crate::observe::PageReport>>);
+struct Recorder {
+    pages: std::sync::Mutex<Vec<crate::observe::PageReport>>,
+    fills: std::sync::Mutex<Vec<crate::observe::FillReport>>,
+}
 
 impl crate::observe::ViewObserver for Recorder {
     fn page_applied(&self, report: &crate::observe::PageReport) {
-        self.0.lock().unwrap().push(report.clone());
+        self.pages.lock().unwrap().push(report.clone());
+    }
+
+    fn messages_filled(&self, report: &crate::observe::FillReport) {
+        self.fills.lock().unwrap().push(report.clone());
     }
 }
 
@@ -1098,7 +1130,7 @@ async fn a_parser_hook_tags_messages_and_an_observer_sees_every_page() {
     assert!(hostile.envelope.tags.is_empty());
     assert!(hostile.html.is_none());
 
-    let reports = recorder.0.lock().unwrap().clone();
+    let reports = recorder.pages.lock().unwrap().clone();
     assert_eq!(reports.len(), 1);
     let r = &reports[0];
     assert_eq!((r.checkpoint, r.head, r.messages_added), (8, 8, 3));
@@ -1334,4 +1366,111 @@ async fn missing_originals_are_read_in_bounded_rounds_that_go_round_all_of_them(
     assert_eq!(threads.len(), 6);
     let q = crate::fts_query("late").unwrap();
     assert_eq!(store.search("box", &q, 10).unwrap().len(), 6);
+}
+
+struct Stalling {
+    inner: Arc<dyn Objects>,
+    blob: String,
+    on: std::sync::atomic::AtomicBool,
+    stalled: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Objects for Stalling {
+    async fn get(
+        &self,
+        key: &ObjectKey,
+    ) -> Result<Option<(Bytes, skein_storage::Version)>, StorageError> {
+        use std::sync::atomic::Ordering;
+        if self.on.load(Ordering::SeqCst) && key.last() == self.blob {
+            self.stalled.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+        self.inner.get(key).await
+    }
+
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        value: Bytes,
+        expect: Expect,
+    ) -> Result<skein_storage::Version, StorageError> {
+        self.inner.put(key, value, expect).await
+    }
+
+    async fn delete(&self, key: &ObjectKey, expect: Expect) -> Result<(), StorageError> {
+        self.inner.delete(key, expect).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &ObjectKey,
+        start_after: Option<&ObjectKey>,
+        limit: usize,
+    ) -> Result<Vec<ObjectKey>, StorageError> {
+        self.inner.list(prefix, start_after, limit).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_original_that_never_answers_holds_up_no_hinted_sync() {
+    use std::sync::atomic::Ordering;
+    let j = Journal::new();
+    let plain = fixture("plain.eml");
+    let multi = fixture("multipart.eml");
+    j.append(vec![
+        mailbox("INBOX", None),
+        added_without_bytes("INBOX", "1", &plain, 1_000),
+    ])
+    .await;
+    let stalling = Arc::new(Stalling {
+        inner: j.objects.clone(),
+        blob: BlobHash::of(&plain).to_hex(),
+        on: false.into(),
+        stalled: 0.into(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("view.sqlite")).unwrap());
+    let follower = Follower::new(Storage::over(stalling.clone()), t(), store.clone())
+        .with_signal(j.signal.clone());
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let poll = Duration::from_millis(50);
+    let run = tokio::spawn(follower.run(
+        Timing {
+            poll,
+            safety: Duration::from_secs(3600),
+        },
+        stop_rx,
+    ));
+    eventually("the first round", || store.checkpoint("box").unwrap() == 2).await;
+    stalling.on.store(true, Ordering::SeqCst);
+    eventually("a read of the missing original that never answers", || {
+        stalling.stalled.load(Ordering::SeqCst) > 0
+    })
+    .await;
+
+    j.append(vec![j.added("INBOX", "2", &multi, 2_000).await])
+        .await;
+    j.hint().await;
+    tokio::time::timeout(poll * 20, async {
+        while store.checkpoint("box").unwrap() != 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the hinted sync is applied while the read still waits");
+    assert!(
+        store
+            .message("box", &BlobHash::of(&multi).to_string())
+            .unwrap()
+            .unwrap()
+            .envelope
+            .available
+    );
+
+    stop_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("stopping never waits for the read")
+        .unwrap();
 }

@@ -102,6 +102,8 @@ pub struct Replication {
     pulling: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "testing")]
     mute: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "testing")]
+    withhold: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct Running {
@@ -262,6 +264,8 @@ impl Replication {
             pulling: Arc::default(),
             #[cfg(feature = "testing")]
             mute: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "testing")]
+            withhold: Arc::default(),
         }
     }
 
@@ -378,6 +382,13 @@ impl Replication {
         self.mute.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// While `on`, journal segments are served to peers but message originals are not (tests
+    /// only).
+    #[cfg(feature = "testing")]
+    pub fn withhold_blobs(&self, on: bool) {
+        self.withhold.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Who to ask, and the fetcher.
     pub fn peers(&self) -> &Arc<Peers> {
         &self.peers
@@ -400,11 +411,10 @@ impl Replication {
         let m = self.membership.clone();
         let authorize: baton_fetch::Authorize =
             Arc::new(move |peer, resource| m.node_may(peer, resource, &Capability::Read));
-        let served = Arc::new(Served::new(
-            self.tenant.clone(),
-            &self.served,
-            self.host.clone(),
-        ));
+        let served = Served::new(self.tenant.clone(), &self.served, self.host.clone());
+        #[cfg(feature = "testing")]
+        let served = served.withholding(self.withhold.clone());
+        let served = Arc::new(served);
         let fetch = baton_fetch::serve(link.clone(), served, authorize, self.config.fetch.clone())
             .await
             .map_err(|_| SyncError::Unreachable)?;

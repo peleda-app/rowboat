@@ -6,6 +6,11 @@
 //! and each message only once by its notification key, so the same arrival is never decided
 //! twice by one ledger. The ledger is written before anything is delivered (what was decided and
 //! not yet delivered waits in its outbox) and moves with the account's state at a handover.
+//!
+//! A page keeps the ids of its arrivals, not what they looked like when it was committed: they
+//! are read from the database when the page is decided. A page with an arrival whose original
+//! is still missing (a replica installed the head without it) waits for it, and the pages after
+//! it wait behind it, at most [`crate::notify::HOLD_MS`]; past that, such an arrival never pushes.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
@@ -22,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use crate::boot::Core;
-use crate::notify::Arrival;
+use crate::notify::{Arrival, HOLD_MS};
+use skein_view::Added;
 
 /// Notification keys a ledger remembers.
 pub(crate) const RECENT: usize = 1024;
@@ -135,11 +141,12 @@ async fn save(core: &Core, account: &str, ledger: &mut Ledger) {
     core.notifier.generation.fetch_add(1, Ordering::SeqCst);
 }
 
-/// A page of arrivals and the checkpoint it was committed at.
+/// A page of arrivals, the checkpoint it was committed at and when this node saw it.
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
     pub checkpoint: u64,
-    pub arrivals: Vec<Arrival>,
+    pub added: Vec<Added>,
+    pub kept_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -214,6 +221,18 @@ impl State {
         }
     }
 
+    fn requeue(&mut self, account: &str, pages: Vec<Page>) {
+        if pages.is_empty() {
+            return;
+        }
+        let q = self.pending.entry(account.to_owned()).or_default();
+        q.extend(pages);
+        q.make_contiguous().sort_by_key(|p| p.checkpoint);
+        while q.len() > PENDING_PAGES {
+            q.pop_front();
+        }
+    }
+
     pub(crate) fn forget(&mut self, account: &str) {
         self.pending.remove(account);
         self.stopped.remove(account);
@@ -255,32 +274,52 @@ pub(crate) fn resume(core: &Core, account: &str) {
     state.owed.insert(account.to_owned());
 }
 
-/// A committed page of arrivals: decided now when this node leads the account, kept otherwise.
-pub(crate) async fn arrived(
-    core: &Core,
-    account: &AccountId,
-    checkpoint: u64,
-    arrivals: Vec<Arrival>,
-) {
+/// A committed page of arrivals: decided now, after the pages waiting before it, when this node
+/// leads the account; kept otherwise.
+pub(crate) async fn arrived(core: &Core, account: &AccountId, checkpoint: u64, added: Vec<Added>) {
     let _gate = core.notifier.gate.lock().await;
     let page = Page {
         checkpoint,
-        arrivals,
+        added,
+        kept_ms: core.clock.now_ms(),
     };
-    if !may_push(core, account.as_str()) {
-        core.notifier
+    let leads = may_push(core, account.as_str());
+    let pages = {
+        let mut state = core
+            .notifier
             .state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keep(account.as_str(), page);
-        return;
-    }
-    process(core, account.as_str(), vec![page]).await;
+            .unwrap_or_else(|e| e.into_inner());
+        if !leads {
+            state.keep(account.as_str(), page);
+            return;
+        }
+        let mut pages: Vec<Page> = state
+            .pending
+            .remove(account.as_str())
+            .map(Vec::from)
+            .unwrap_or_default();
+        pages.push(page);
+        pages
+    };
+    process(core, account.as_str(), pages).await;
 }
 
 /// One round: pages kept for accounts this node leads now are decided, outboxes delivered.
 pub(crate) async fn tick(core: &Core) {
     let _gate = core.notifier.gate.lock().await;
+    decide_kept(core).await;
+    deliver_owed(core).await;
+}
+
+/// Decides the pages kept for accounts this node leads now, those waiting for originals among
+/// them.
+pub(crate) async fn decide_held(core: &Core) {
+    let _gate = core.notifier.gate.lock().await;
+    decide_kept(core).await;
+}
+
+async fn decide_kept(core: &Core) {
     let waiting: Vec<String> = core
         .notifier
         .state
@@ -305,6 +344,9 @@ pub(crate) async fn tick(core: &Core) {
             .unwrap_or_default();
         process(core, &account, pages).await;
     }
+}
+
+async fn deliver_owed(core: &Core) {
     let (scanned, owed) = {
         let mut state = core
             .notifier
@@ -373,8 +415,22 @@ async fn process(core: &Core, account: &str, mut pages: Vec<Page>) {
     let mut ledger = load(core, account).await;
     pages.sort_by_key(|p| p.checkpoint);
     let mut changed = false;
+    let mut waiting = Vec::new();
+    let Ok(id) = AccountId::new(account.to_owned()) else {
+        return;
+    };
     for page in pages {
+        if !waiting.is_empty() {
+            waiting.push(page);
+            continue;
+        }
         if page.checkpoint <= ledger.cursor {
+            continue;
+        }
+        let arrivals = crate::notify::resolve(core, &id, &page.added).await;
+        if arrivals.iter().any(|a| a.original_missing) && now.saturating_sub(page.kept_ms) < HOLD_MS
+        {
+            waiting.push(page);
             continue;
         }
         let decided = {
@@ -385,7 +441,7 @@ async fn process(core: &Core, account: &str, mut pages: Vec<Page>) {
                 .unwrap_or_else(|e| e.into_inner());
             decide(
                 account,
-                &page.arrivals,
+                &arrivals,
                 &rules,
                 on,
                 &skipped,
@@ -422,6 +478,17 @@ async fn process(core: &Core, account: &str, mut pages: Vec<Page>) {
         ledger.cursor = page.checkpoint;
         changed = true;
     }
+    if !waiting.is_empty() {
+        debug!(
+            pages = waiting.len(),
+            "pages wait for originals before they are decided"
+        );
+        core.notifier
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requeue(account, waiting);
+    }
     if !changed {
         return;
     }
@@ -437,8 +504,9 @@ fn category(tags: &[String]) -> Option<&str> {
 
 /// What the person's rules and bento's policy say about each arrival of a page, as one device
 /// (a phone) would be notified: `(key, Some(notification))` for an alert, `(key, None)` for
-/// mail that does not push. Arrivals whose key is in `recent` or earlier in the page are left
-/// out. Pure apart from `rate`.
+/// mail that does not push (mail still missing its original among it: its sender, alias and
+/// tags are unknown). Arrivals whose key is in `recent` or earlier in the page are left out.
+/// Pure apart from `rate`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide(
     account: &str,
@@ -467,7 +535,7 @@ pub(crate) fn decide(
             continue;
         }
         let class = category(&a.tags);
-        if crate::notify::is_muted(account, a, rules) {
+        if a.original_missing || crate::notify::is_muted(account, a, rules) {
             out.push((key, None));
             continue;
         }

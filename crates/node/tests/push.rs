@@ -422,6 +422,147 @@ async fn exactly_one_node_pushes_and_a_handover_neither_repeats_nor_drops_run() 
     }
 }
 
+async fn listed(t: &TestNode, account: &AccountId) -> Vec<Envelope> {
+    t.node
+        .api()
+        .list_messages(ListQuery {
+            scope: Scope::All {
+                account: Some(account.clone()),
+            },
+            unread_only: false,
+            cursor: None,
+            limit: 200,
+        })
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default()
+}
+
+/// A replica that installed a head without its originals keeps the pages of mail it cannot
+/// read yet. After it takes the account over, it decides them once the originals come, from
+/// what they say: the muted sender's mail never pushes, the other mail pushes once.
+#[tokio::test(start_paused = true)]
+async fn after_a_handover_mail_whose_original_came_late_is_decided_when_it_comes() {
+    let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
+    let fakes = FakeProviders::new();
+    let desktop_spec = spec(NodeClass::Desktop, &fakes, &endpoints);
+    let phone_spec = spec(NodeClass::Phone, &fakes, &endpoints);
+    let server_spec = spec(NodeClass::Server, &fakes, &endpoints);
+    let at_desktop = Arc::new(Capture::default());
+    let at_server = Arc::new(Capture::default());
+    let desktop = test_node_as_with_push(&desktop_spec, senders(&at_desktop))
+        .await
+        .unwrap();
+    let mut phone = test_node_as(&phone_spec).await.unwrap();
+    join(&desktop, &mut phone, &phone_spec).await;
+    register_fcm(&phone).await;
+    knows_device(&desktop, phone.node.node_id()).await;
+    let inbox = inbox(&phone);
+    desktop
+        .node
+        .api()
+        .set_notify_rules(NotifyRules {
+            muted_senders: vec!["sender20@example.org".into()],
+            ..NotifyRules::default()
+        })
+        .await
+        .unwrap();
+
+    seed(&desktop, "ada", "INBOX", 2).await;
+    let account = add(&desktop, "ada").await;
+    until("the first sync", || async {
+        desktop
+            .node
+            .api()
+            .list_accounts()
+            .await
+            .is_ok_and(|a| a.iter().any(|a| a.first_sync_completed))
+    })
+    .await;
+    let mut server = test_node_as_with_push(&server_spec, senders(&at_server))
+        .await
+        .unwrap();
+    adopt(&desktop, &mut server, &server_spec, senders(&at_server)).await;
+    until("the server's lease", || async {
+        server.node.leads(&account)
+    })
+    .await;
+    knows_device(&server, phone.node.node_id()).await;
+    let server_api = server.node.api();
+    until("the rules on the server", || async {
+        server_api
+            .notify_rules()
+            .await
+            .is_ok_and(|r| r.muted_senders == ["sender20@example.org"])
+    })
+    .await;
+    let before = all_received(&phone, &inbox, &[&at_desktop, &at_server])
+        .await
+        .len();
+
+    server.node.stop_pushing_for_tests(&account).await;
+    server.node.withhold_blobs_for_tests(true);
+    for n in [20, 21] {
+        fresh_mail(&fakes, "ada", n).await;
+    }
+    until(
+        "the desktop's replica without the new originals",
+        || async {
+            let all = listed(&desktop, &account).await;
+            all.len() == 4 && all.iter().filter(|e| e.subject.is_none()).count() == 2
+        },
+    )
+    .await;
+    server.node.set_can_run(false);
+    until("the desktop's lease", || async {
+        desktop.node.leads(&account)
+    })
+    .await;
+    server.node.withhold_blobs_for_tests(false);
+
+    until("the desktop's view filled", || async {
+        let all = listed(&desktop, &account).await;
+        all.len() == 4 && all.iter().all(|e| e.subject.is_some())
+    })
+    .await;
+    until("the push of the mail that came late", || async {
+        all_received(&phone, &inbox, &[&at_desktop, &at_server])
+            .await
+            .len()
+            > before
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let id = |subject: &str| {
+        let subject = subject.to_owned();
+        let desktop = &desktop;
+        let account = &account;
+        async move {
+            listed(desktop, account)
+                .await
+                .into_iter()
+                .find(|e| e.subject.as_deref() == Some(subject.as_str()))
+                .map(|e| e.id.to_string())
+                .unwrap()
+        }
+    };
+    let muted = id("Secret subject 20").await;
+    let wanted = id("Secret subject 21").await;
+    let got = all_received(&phone, &inbox, &[&at_desktop, &at_server]).await;
+    assert_eq!(got.len(), before + 1, "{got:?}");
+    assert_eq!(got.iter().filter(|m| **m == wanted).count(), 1);
+    assert!(
+        !got.contains(&muted),
+        "the muted sender's mail never pushes"
+    );
+    let (_, recent, outbox) = desktop.node.push_ledger_for_tests(&account).await;
+    assert!(recent >= 2 && outbox == 0, "{recent} {outbox}");
+    for t in [&desktop, &server, &phone] {
+        t.node.shutdown().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_removed_device_gets_nothing() {
     let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());

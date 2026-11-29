@@ -85,11 +85,28 @@ pub struct PageReport {
     pub outcomes: Vec<CommandOutcome>,
 }
 
+/// Messages of one account that were stored without their original and are now filled
+/// ([`crate::Follower::fill_missing`]): their subjects, senders, snippets and threads changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FillReport {
+    /// The account.
+    pub account: String,
+    /// The messages filled, at most [`MAX_ADDED`].
+    pub messages: Vec<String>,
+    /// The mailboxes holding them.
+    pub mailboxes: Touched,
+}
+
 /// Told about every committed page. Called from the follower's task after the commit, in
 /// commit order; it must return quickly and never block on the follower.
 pub trait ViewObserver: Send + Sync {
     /// A page (or a rebuild) was committed.
     fn page_applied(&self, report: &PageReport);
+
+    /// Messages whose originals came late were filled.
+    fn messages_filled(&self, report: &FillReport) {
+        let _ = report;
+    }
 }
 
 pub(crate) fn reason_word(reason: &str) -> String {
