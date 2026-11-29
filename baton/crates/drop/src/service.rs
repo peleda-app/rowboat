@@ -304,7 +304,7 @@ impl DropService {
         if self.get(&head.box_id, now).await?.is_some() {
             return Err(DropError::Exists);
         }
-        let admitted = self.admit(&head.box_id, admission).await?;
+        let admitted = self.admit(head, admission, now).await?;
         if admitted.untrusted() && !self.within(policy, &self.config.untrusted) {
             return Err(DropError::InvalidPolicy);
         }
@@ -330,11 +330,20 @@ impl DropService {
             && policy.ttl_ms <= limits.max_ttl_ms
     }
 
-    async fn admit(&self, id: &BoxId, admission: &WireAdmission) -> Result<Admitted, DropError> {
+    async fn admit(
+        &self,
+        head: &Head,
+        admission: &WireAdmission,
+        now: Timestamp,
+    ) -> Result<Admitted, DropError> {
         let a = &self.config.admission;
+        let id = &head.box_id;
         if let WireAdmission::Token(t) = admission
             && a.accepts_token(t)
         {
+            return Ok(Admitted::Token);
+        }
+        if a.gate_admits(id, &head.key, now) {
             return Ok(Admitted::Token);
         }
         if a.is_open() {

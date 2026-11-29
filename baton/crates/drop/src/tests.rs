@@ -1099,3 +1099,65 @@ fn wait_ms_peeks_takes_only() {
     assert_eq!(wire::wait_ms(&p), None);
     assert_eq!(wire::wait_ms(&take[..take.len() - 1]), None);
 }
+
+struct OneBox(BoxId, std::sync::atomic::AtomicUsize);
+
+impl crate::admission::BoxGate for OneBox {
+    fn admits(&self, id: &BoxId, _: &baton_identity::PublicKey, _: Timestamp) -> bool {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        *id == self.0
+    }
+}
+
+#[tokio::test]
+async fn a_gate_admits_only_its_boxes_and_runs_after_the_signature() {
+    let reader = BoxKey::generate();
+    let id = BoxId::of_reader(&reader.public());
+    let gate = Arc::new(OneBox(id, std::sync::atomic::AtomicUsize::new(0)));
+    let e = env_with(|c| c.admission = AdmissionConfig::closed().with_gate(gate.clone()));
+    let other = BoxKey::generate();
+    let other_id = BoxId::of_reader(&other.public());
+    assert_eq!(
+        e.run(
+            &other,
+            &other_id,
+            Body::Create {
+                policy: small_policy(other.public(), vec![]),
+                admission: WireAdmission::None,
+            },
+        )
+        .await,
+        Err(DropError::Admission)
+    );
+    let stranger = BoxKey::generate();
+    assert_eq!(
+        e.run(
+            &stranger,
+            &id,
+            Body::Create {
+                policy: small_policy(reader.public(), vec![]),
+                admission: WireAdmission::None,
+            },
+        )
+        .await,
+        Err(DropError::Denied),
+        "a stranger cannot use a gated box id"
+    );
+    let calls = gate.1.load(Ordering::SeqCst);
+    assert_eq!(
+        calls, 1,
+        "the gate is not asked for refused signatures or keys"
+    );
+    e.run(
+        &reader,
+        &id,
+        Body::Create {
+            policy: small_policy(reader.public(), vec![]),
+            admission: WireAdmission::None,
+        },
+    )
+    .await
+    .unwrap();
+    let info = e.store.get(&id, e.at()).await.unwrap().unwrap();
+    assert_eq!(info.admitted, crate::Admitted::Token);
+}

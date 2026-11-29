@@ -103,6 +103,8 @@ skein-throttle = { path = "skein/crates/throttle", version = "0.0.0" }
 
 rowboat-api = { path = "crates/api" }
 rowboat-edge = { path = "crates/edge" }
+rowboat-blind = { path = "crates/blind" }
+rowboat-blind-server = { path = "apps/blind" }
 rowboat-relay = { path = "crates/relay" }
 rowboat-relay-memory = { path = "crates/relay-memory" }
 rowboat-keystore = { path = "crates/keystore" }

@@ -23,6 +23,8 @@ The crate is its own workspace outside the root one, on the nightly pinned in `r
 | `pim_objects` | calendar objects and contact cards the app writes, framing only (`rowboat_api::pim::check_object` for both collection kinds) |
 | `alias_answers` | answers of SimpleLogin, addy.io, Firefox Relay and DuckDuckGo as their connectors decode them (aliases, masks, pages, lists, plans, profiles, options, contacts, created addresses, dashboards, validation errors and error codes; `fuzz_answers`), and notes cleaned for the contract (`rowboat_aliases::check::clean_note`) |
 | `push_gateway_wire` | the push gateway's signed objects as the gateway checks them and a node reads them (`rowboat_push_gateway`: `verify_register`, `verify_confirm`, `verify_capability`, `verify_push`, `verify_revoke`, `open_capability`), receipts and challenges (each accepted one round-trips), sealed payload shapes, and push targets with their canonical digests |
+| `blind_wire` | blind sync requests as the service opens them (`rowboat_blind::wire::open`: size, version, envelope, body, freshness, signature), its replies, instance info and proof requests (each accepted one round-trips), and pairing codes as typed (`rowboat_blind::code::parse_code`) |
+| `blind_records` | what the blind sync store keeps (`rowboat_blind::record`: tenants, gone markers, records, rendezvous slots, counters); each accepted one round-trips |
 | `discover_dns` | DNS answers to an SRV question (`rowboat_discover_net::dns::parse_answer`); the id and question are taken from the input so the reader gets past the header; at most 32 records |
 
 Seeds are hand-written files in `corpus/<target>/`. Runs write to `work/<target>/` and crashes to `artifacts/<target>/`; both are ignored by git.
