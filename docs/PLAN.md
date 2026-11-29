@@ -120,7 +120,7 @@ Hallway's L3, L4, L6 and L7 (issuer, Small Team, Organization, Commercial) run o
 
 - **Disposable inboxes** (mail.tm and similar): a short-lived mailbox as a Skein provider reading through the service's API, removed with its messages when it expires.
 - Teams and shared mailboxes on Baton's shared resources.
-- The blind node.
+- The blind node. Its storage side, the blind sync service, is built ([BLIND.md](BLIND.md), 2026-11-29), and the node's client library and switch (`rowboat-blind-client`, `enable_blind_sync`, 2026-11-29); the node's flows do not call the library yet, and the app does not use it.
 - The own mail server.
 
 ## Open questions

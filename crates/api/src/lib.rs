@@ -8,6 +8,7 @@
 
 pub mod activity;
 pub mod aliases;
+pub mod blind;
 pub mod check;
 pub mod cursor;
 mod error;
@@ -34,6 +35,7 @@ pub use aliases::{
     AliasMode, CreateAlias, Limits as AliasLimits, ReplyMode, ServiceInfo as AliasServiceInfo,
     ServiceKind,
 };
+pub use blind::{BlindState, BlindSyncStatus, MAX_BLIND_TICKET};
 pub use error::NodeError;
 pub use events::{
     Attention, CommandOutcome, EVENT_BUFFER, EventStream, GroupEvent, GroupEventStream,
@@ -405,6 +407,36 @@ pub trait NodeApi: Send + Sync {
     /// relay or not at all right now. Answers at once from the node's state, locked or not; a
     /// node without a network reports no relay and idle peers.
     async fn link_status(&self) -> Result<LinkStatus, NodeError>;
+
+    /// The group's blind sync (docs/BLIND.md): the configured instance's state and usage.
+    /// [`BlindState::Off`] when the node has no instance or the group's log does not certify it;
+    /// asks the instance for its usage otherwise ([`BlindState::Unreachable`] when it does not
+    /// answer), renews its certificate within 30 days of the expiry on a device of the member
+    /// who certified it ([`BlindState::Suspended`] once expired), and sends a revoked instance
+    /// the log again until it confirms ([`BlindState::Revoking`], then [`BlindState::Gone`]).
+    async fn blind_sync_status(&self) -> Result<BlindSyncStatus, NodeError> {
+        Err(NodeError::Unavailable)
+    }
+
+    /// Turns blind sync on for the group with the node's configured instance: the instance's
+    /// blind node certificate is appended to the group's log (signed by this device's member
+    /// key; [`NodeError::Forbidden`] on a node without one), the group is enrolled with
+    /// `ticket` (at most [`MAX_BLIND_TICKET`] bytes, needed on Peleda's instance) and the
+    /// instance's copy of the log brought up to date. Idempotent. [`NodeError::Unavailable`]
+    /// without a configured instance, [`NodeError::PeerUnreachable`] when it does not answer,
+    /// [`NodeError::QuotaFull`] or [`NodeError::Forbidden`] when it refuses.
+    async fn enable_blind_sync(&self, ticket: Option<&[u8]>) -> Result<BlindSyncStatus, NodeError> {
+        let _ = ticket;
+        Err(NodeError::Unavailable)
+    }
+
+    /// Turns blind sync off: revokes the instance in the group's log and tells it, so it deletes
+    /// everything it holds for the group at once and never takes the group again. Idempotent.
+    /// [`BlindState::Gone`] once the instance confirmed, [`BlindState::Revoking`] when it could
+    /// not be told now (status calls keep telling it).
+    async fn disable_blind_sync(&self) -> Result<BlindSyncStatus, NodeError> {
+        Err(NodeError::Unavailable)
+    }
 
     /// The group's takeover delay and the one this node uses now (GROUP.md, "When the server is
     /// silent").

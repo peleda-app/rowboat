@@ -6,6 +6,10 @@
 //! evaluations and the service one, which stays a few milliseconds and at most [`MAX_M_COST_KIB`]
 //! of memory because the parameters are capped on both sides.
 
+use std::sync::Arc;
+
+use baton_core::Timestamp;
+use baton_identity::PublicKey;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -120,13 +124,25 @@ pub fn leading_zero_bits(d: &[u8]) -> u32 {
     n
 }
 
+/// A registry outside the drop service that admits the creation of boxes it knows, for a
+/// service embedding the drop protocol beside its own admission (accounts, tenants). A box the
+/// gate admits is admitted like a token box.
+pub trait BoxGate: Send + Sync {
+    /// Whether the box `id` read by `reader` may be created at `now`. Called only for a creation
+    /// whose signature, policy, reader and id binding already passed, and before the request's
+    /// nonce is recorded. Must not block for long: it runs inside the request.
+    fn admits(&self, id: &BoxId, reader: &PublicKey, now: Timestamp) -> bool;
+}
+
 /// What admits a box creation. A creation is admitted when the service is open, or it carries a
-/// token the operator configured, or a valid proof of work. `Debug` never shows token hashes.
+/// token the operator configured, or the gate admits its box, or it carries a valid proof of
+/// work. `Debug` never shows token hashes.
 #[derive(Clone, Default)]
 pub struct AdmissionConfig {
     open: bool,
     tokens: Vec<[u8; 32]>,
     work: Option<WorkParams>,
+    gate: Option<Arc<dyn BoxGate>>,
 }
 
 impl std::fmt::Debug for AdmissionConfig {
@@ -135,6 +151,7 @@ impl std::fmt::Debug for AdmissionConfig {
             .field("open", &self.open)
             .field("tokens", &self.tokens.len())
             .field("work", &self.work)
+            .field("gate", &self.gate.is_some())
             .finish()
     }
 }
@@ -170,6 +187,19 @@ impl AdmissionConfig {
         }
         self.work = Some(work);
         Ok(self)
+    }
+
+    /// Also admits the creations `gate` admits, as token boxes.
+    pub fn with_gate(mut self, gate: Arc<dyn BoxGate>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// Whether the gate, if any, admits the box `id` read by `reader` at `now`.
+    pub fn gate_admits(&self, id: &BoxId, reader: &PublicKey, now: Timestamp) -> bool {
+        self.gate
+            .as_ref()
+            .is_some_and(|g| g.admits(id, reader, now))
     }
 
     /// Whether creations without admission are accepted.
