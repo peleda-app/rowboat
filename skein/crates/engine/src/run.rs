@@ -147,22 +147,27 @@ impl Running {
 struct Worker {
     stop: watch::Sender<bool>,
     handle: JoinHandle<()>,
-    mailboxes: Mailboxes,
+    shape: Shape,
     stopping: bool,
 }
 
-type Mailboxes = (Option<Vec<String>>, Vec<String>);
+type Shape = (Option<Vec<String>>, Vec<String>, bool);
 
-fn mailboxes(config: &AccountConfig) -> Mailboxes {
-    (config.include.clone(), config.exclude.clone())
+fn shape(entry: &AccountEntry) -> Shape {
+    (
+        entry.config.include.clone(),
+        entry.config.exclude.clone(),
+        entry.pim.is_some(),
+    )
 }
 
 /// Runs the node until `shutdown` completes: heartbeats with the engine's profile, picks the
 /// accounts it should own with [`baton_lease::preferred`] over live nodes (the strongest class
 /// first, then weighted rendezvous hashing), and keeps one worker per owned account that syncs on
 /// push, on command hints and on the interval, with backoff on errors. A worker whose account's
-/// `include` or `exclude` changed in the directory is stopped and started again with the new
-/// lists on a later tick, never running beside its successor.
+/// `include` or `exclude` changed in the directory, or whose calendars and contacts were turned
+/// on or off, is stopped and started again with the new entry on a later tick, never running
+/// beside its successor.
 ///
 /// The engine stops acting on its leases once its heartbeats have not succeeded for the liveness
 /// time-to-live less a fifth; workers then end and start again after the next successful
@@ -320,9 +325,9 @@ pub async fn run(
             if leaving.iter().any(|(k, _)| *k == key) || released.contains(&key) {
                 continue;
             }
-            let mailboxes = mailboxes(&entry.config);
+            let shape = shape(&entry);
             if let Some(w) = workers.get_mut(&key) {
-                if !w.stopping && w.mailboxes != mailboxes {
+                if !w.stopping && w.shape != shape {
                     let _ = w.stop.send(true);
                     w.stopping = true;
                 }
@@ -335,7 +340,7 @@ pub async fn run(
                 Worker {
                     stop,
                     handle,
-                    mailboxes,
+                    shape,
                     stopping: false,
                 },
             );
@@ -571,6 +576,65 @@ mod observer_tests {
         async fn accounts(&self) -> Result<Vec<AccountEntry>, EngineError> {
             Ok(vec![self.0.clone()])
         }
+    }
+
+    struct PimSwitch(Mutex<AccountEntry>);
+
+    #[async_trait]
+    impl AccountDirectory for PimSwitch {
+        async fn accounts(&self) -> Result<Vec<AccountEntry>, EngineError> {
+            Ok(vec![self.0.lock().unwrap().clone()])
+        }
+    }
+
+    #[tokio::test]
+    async fn turning_calendars_on_and_off_restarts_the_worker_with_them() {
+        let storage = Storage::over(Arc::new(MemoryObjects::new()));
+        let (leases, liveness) = leases_over(Arc::new(MemoryState::new()), 5_000, None);
+        let engine = Engine::new(storage.clone(), leases, signal(), profile("n1"));
+        let fake = FakeMail::new();
+        fake.fill("INBOX", 1, 100);
+        let pim = skein_pim::testing::FakePim::standard();
+        let tenant = TenantId::new("t").unwrap();
+        let account = AccountId::new("box").unwrap();
+        let entry = AccountEntry {
+            config: AccountConfig::new(tenant.clone(), account.clone()),
+            provider: Arc::new(fake),
+            pim: None,
+        };
+        let directory = Arc::new(PimSwitch(Mutex::new(entry)));
+        let mut config = RunConfig::new(liveness);
+        config.heartbeat = Duration::from_millis(20);
+        config.interval = Duration::from_millis(50);
+        let (d, p) = (directory.clone(), pim.clone());
+        run(engine, directory, config, async move {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(p.connects(), 0, "off: never asked");
+            d.0.lock().unwrap().pim = Some(Arc::new(p.clone()));
+            for _ in 0..250 {
+                if p.connects() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(p.connects() > 0, "on: the restarted worker syncs calendars");
+            d.0.lock().unwrap().pim = None;
+            let mut quiet = 0;
+            let mut last = p.connects();
+            for _ in 0..250 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let now = p.connects();
+                quiet = if now == last { quiet + 1 } else { 0 };
+                last = now;
+                if quiet >= 10 {
+                    break;
+                }
+            }
+            assert!(quiet >= 10, "off again: the worker stops asking");
+        })
+        .await;
     }
 
     #[derive(Default)]

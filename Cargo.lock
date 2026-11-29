@@ -1091,6 +1091,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "bento-contacts"
+version = "0.0.0"
+dependencies = [
+ "bento-brands",
+ "bento-extract",
+ "bento-input",
+ "bento-insight-view",
+ "bento-people",
+ "bento-text",
+ "blake3",
+ "serde",
+]
+
+[[package]]
+name = "bento-events"
+version = "0.0.0"
+dependencies = [
+ "bento-brands",
+ "bento-extract",
+ "bento-input",
+ "bento-lexicon",
+ "bento-run",
+ "bento-taxonomy",
+ "bento-text",
+ "blake3",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "bento-extract"
 version = "0.0.0"
 dependencies = [
@@ -1262,6 +1293,15 @@ dependencies = [
  "bento-insight",
  "bento-insight-view",
  "bento-trust",
+ "serde",
+]
+
+[[package]]
+name = "bento-people"
+version = "0.0.0"
+dependencies = [
+ "bento-insight-view",
+ "blake3",
  "serde",
 ]
 
@@ -5213,6 +5253,9 @@ dependencies = [
  "baton-state-memory",
  "bento",
  "bento-category",
+ "bento-contacts",
+ "bento-events",
+ "bento-input",
  "bento-insight-view",
  "bento-notify",
  "bento-trust",
@@ -5224,6 +5267,7 @@ dependencies = [
  "proptest",
  "rinse-mail",
  "rinse-mail-direct",
+ "rinse-text",
  "rowboat-aliases",
  "rowboat-aliases-memory",
  "rowboat-api",
@@ -5260,6 +5304,9 @@ dependencies = [
  "skein-mail",
  "skein-mail-imap",
  "skein-oauth",
+ "skein-pim",
+ "skein-pim-dav",
+ "skein-pim-jmap",
  "skein-push",
  "skein-send",
  "skein-send-smtp",
@@ -5441,6 +5488,7 @@ dependencies = [
  "serde_json",
  "skein-core",
  "skein-engine",
+ "skein-itip",
  "skein-keyring",
  "skein-keyring-local",
  "skein-storage",

@@ -85,6 +85,30 @@ impl Host for NodeHost {
         .unwrap_or(false)
     }
 
+    async fn collection(
+        &self,
+        account: &skein_core::AccountId,
+        collection: &str,
+    ) -> Option<(rowboat_api::CollectionKind, bool)> {
+        let core = self.core.upgrade()?;
+        if !core.leads(account.as_str()) {
+            return None;
+        }
+        let store = core.store.clone();
+        let (name, id) = (account.to_string(), collection.to_owned());
+        tokio::task::spawn_blocking(move || {
+            store
+                .collections(&name)
+                .ok()?
+                .into_iter()
+                .find(|r| r.id == id)
+                .and_then(|r| Some((crate::pim::kind_of(&r)?, r.read_only)))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn described(&self, account: &skein_core::AccountId, owner: &PublicKey, about: &About) {
         let (Some(core), Some(account)) = (self.core.upgrade(), skein_account(account)) else {
             return;
@@ -236,6 +260,13 @@ impl Host for NodeHost {
                 core.hub.send(event);
             }
             return;
+        }
+        if core.accepts.take(command) {
+            let _ = core.chores.try_send(Chore::Accepted {
+                account: account.clone(),
+                command: command.to_owned(),
+                done: matches!(outcome, Settled::Uncertain),
+            });
         }
         let outcome = match outcome {
             Settled::Failed { reason } => CommandOutcome::Failed { reason },

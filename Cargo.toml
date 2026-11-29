@@ -143,6 +143,10 @@ bento-notify = { path = "../bento/crates/notify" }
 bento-category = { path = "../bento/crates/category" }
 bento-insight-view = { path = "../bento/crates/insight-view" }
 bento-trust = { path = "../bento/crates/trust" }
+bento-events = { path = "../bento/crates/events" }
+bento-contacts = { path = "../bento/crates/contacts" }
+bento-brands = { path = "../bento/crates/brands" }
+bento-input = { path = "../bento/crates/input" }
 
 anyhow = "1"
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }

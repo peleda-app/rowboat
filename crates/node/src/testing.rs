@@ -22,14 +22,18 @@ use crate::{BuildError, Node, Profile, Providers, TestTiming};
 pub const ALIAS_KEY: &str = "alias-test-key-1";
 
 /// One [`FakeMail`] per account (created on first use, with an `INBOX`, `Sent`, `Trash` and
-/// `Archive`), one shared [`FakeSender`] and one alias service in memory (kind `memory`, taking
+/// `Archive`), one [`skein_pim::testing::FakePim`] per user name (created on first use with its
+/// standard calendar and address book), one shared [`FakeSender`] and one alias service in memory (kind `memory`, taking
 /// [`ALIAS_KEY`]) that every test node built from these fakes can connect accounts to. Sign-in
 /// succeeds only with the password set by [`FakeProviders::require_password`] (any password when
 /// none is set).
 #[derive(Clone)]
 pub struct FakeProviders {
     by_user: Arc<Mutex<BTreeMap<String, FakeMail>>>,
+    pim_by_user: Arc<Mutex<BTreeMap<String, skein_pim::testing::FakePim>>>,
     password: Arc<Mutex<Option<String>>>,
+    pim_password: Arc<Mutex<Option<String>>>,
+    pim_gate: Arc<Mutex<Option<Arc<PimGate>>>>,
     sender: FakeSender,
     aliases: rowboat_aliases_memory::MemoryAliases,
 }
@@ -38,7 +42,10 @@ impl Default for FakeProviders {
     fn default() -> Self {
         Self {
             by_user: Arc::default(),
+            pim_by_user: Arc::default(),
             password: Arc::default(),
+            pim_password: Arc::default(),
+            pim_gate: Arc::default(),
             sender: FakeSender::default(),
             aliases: rowboat_aliases_memory::MemoryAliases::new(ALIAS_KEY),
         }
@@ -82,6 +89,33 @@ impl FakeProviders {
             .clone()
     }
 
+    /// Calendars and contacts sign in only with `password` from now on (any password when none
+    /// is set).
+    pub fn require_pim_password(&self, password: &str) {
+        *self.pim_password.lock().unwrap() = Some(password.to_owned());
+    }
+
+    /// Holds every calendars and contacts sign-in until the returned gate is opened.
+    pub fn hold_pim_sign_ins(&self) -> Arc<PimGate> {
+        let gate = Arc::new(PimGate {
+            open: tokio::sync::Semaphore::new(0),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+        });
+        *self.pim_gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// The fake calendars and contacts server for the user name `username` (the setup's user
+    /// name, else the account's), created with [`skein_pim::testing::FakePim::standard`].
+    pub fn pim(&self, username: &str) -> skein_pim::testing::FakePim {
+        self.pim_by_user
+            .lock()
+            .unwrap()
+            .entry(username.to_owned())
+            .or_insert_with(skein_pim::testing::FakePim::standard)
+            .clone()
+    }
+
     /// The shared sender, to read what was sent.
     pub fn sender(&self) -> FakeSender {
         self.sender.clone()
@@ -92,6 +126,7 @@ impl FakeProviders {
         Providers {
             mail: Arc::new(self.clone()),
             send: Arc::new(self.clone()),
+            pim: Arc::new(self.clone()),
         }
     }
 
@@ -151,6 +186,91 @@ impl ProviderFactory for FakeProviders {
             return Ok(Arc::new(Refusing));
         }
         Ok(Arc::new(self.server(&Self::username(record))))
+    }
+}
+
+struct RefusingPim;
+
+/// A gate calendars and contacts sign-ins wait at ([`FakeProviders::hold_pim_sign_ins`]).
+pub struct PimGate {
+    open: tokio::sync::Semaphore,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl PimGate {
+    /// How many sign-ins wait at the gate now.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Lets every sign-in through, now and later.
+    pub fn open(&self) {
+        self.open
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+    }
+}
+
+struct GatedPim {
+    gate: Arc<PimGate>,
+    inner: Arc<dyn skein_pim::PimProvider>,
+}
+
+#[async_trait]
+impl skein_pim::PimProvider for GatedPim {
+    async fn connect(&self) -> Result<Box<dyn skein_pim::PimSession>, skein_pim::PimError> {
+        self.gate
+            .waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let permit = self.gate.open.acquire().await;
+        self.gate
+            .waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        drop(permit);
+        self.inner.connect().await
+    }
+}
+
+#[async_trait]
+impl skein_pim::PimProvider for RefusingPim {
+    async fn connect(&self) -> Result<Box<dyn skein_pim::PimSession>, skein_pim::PimError> {
+        Err(skein_pim::PimError::Auth)
+    }
+}
+
+impl skein_accounts::PimFactory for FakeProviders {
+    fn build(
+        &self,
+        record: &AccountRecord,
+        settings: &skein_accounts::PimSettings,
+        credentials: Credentials,
+    ) -> Result<Arc<dyn skein_pim::PimProvider>, skein_pim::PimError> {
+        let wanted = self.pim_password.lock().unwrap().clone();
+        let admitted = match (wanted, &credentials) {
+            (None, _) => self.admits(&credentials),
+            (Some(want), Credentials::Password { secret }) => &want == secret,
+            _ => false,
+        };
+        if !admitted {
+            return Ok(Arc::new(RefusingPim));
+        }
+        if matches!(
+            settings.kind,
+            skein_accounts::PimKind::Google | skein_accounts::PimKind::Graph
+        ) {
+            return Err(skein_pim::PimError::Config("needs OAuth".into()));
+        }
+        let user = settings
+            .settings
+            .get("username")
+            .and_then(|u| u.as_str())
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| Self::username(record));
+        let inner: Arc<dyn skein_pim::PimProvider> = Arc::new(self.pim(&user));
+        Ok(match self.pim_gate.lock().unwrap().clone() {
+            Some(gate) => Arc::new(GatedPim { gate, inner }),
+            None => inner,
+        })
     }
 }
 

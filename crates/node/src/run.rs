@@ -87,13 +87,16 @@ impl Node {
                 c.group.raise(rowboat_api::GroupEvent::LeadersChanged);
             }
         });
-        let directory = Arc::new(Directory::new(
-            TenantRegistry::new(core.objects.clone()),
-            core.accounts.clone(),
-            core.tokens.clone(),
-            OAuthClients::new(),
-            core.providers.mail.clone(),
-        ));
+        let directory = Arc::new(
+            Directory::new(
+                TenantRegistry::new(core.objects.clone()),
+                core.accounts.clone(),
+                core.tokens.clone(),
+                OAuthClients::new(),
+                core.providers.mail.clone(),
+            )
+            .with_pim(core.providers.pim.clone()),
+        );
         let mut run = RunConfig::new(liveness);
         run.nodes = skein_core::coordination::group(&core.tenant);
         crate::leases::refresh_eligibility(&core).await;
@@ -127,12 +130,15 @@ impl Node {
                 core.tenant.clone(),
             )),
             crate::aliases::forwarders(&core),
+            crate::proposals::Proposer::new(core.local.control.clone(), core.tenant.clone())
+                .map(Arc::new),
             core.profile.content_workers(),
         ));
         let observer = Arc::new(Observer {
             hub: core.hub.clone(),
             overlay: core.overlay.clone(),
             sends: core.sends.clone(),
+            accepts: core.accepts.clone(),
             chores: core.chores.clone(),
             synced: core.synced.clone(),
         });
@@ -622,6 +628,19 @@ async fn housekeeping(
                         warn!(command = %command, error = %e, "settling a draft failed");
                     }
                 }
+                Some(Chore::Accepted { account, command, done }) => {
+                    let settled = crate::proposals::settle_accept(
+                        &*core.local.control,
+                        &core.tenant,
+                        &account,
+                        &command,
+                        done,
+                    )
+                    .await;
+                    if let Err(e) = settled {
+                        warn!(command = %command, error = %e, "settling an accept failed");
+                    }
+                }
                 Some(Chore::Arrived { account, checkpoint, added }) => {
                     crate::notify::arrived(&core, account, checkpoint, added).await;
                 }
@@ -734,6 +753,7 @@ async fn remove_now(core: &Core, account: &AccountId) -> Result<u64, rowboat_api
         .map_err(crate::errors::storage)?;
     crate::push::forget_account(core, id.as_str()).await;
     crate::aliases::forget_account(core, account).await?;
+    crate::proposals::forget_account(&*core.local.control, &core.tenant, account).await?;
     {
         let group = skein_core::coordination::group(&core.tenant);
         let key = skein_core::coordination::lease_key(&id);

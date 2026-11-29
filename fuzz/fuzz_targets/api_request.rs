@@ -9,6 +9,11 @@ fuzz_target!(|data: &[u8]| {
         let again =
             decode_request(&encode_request(&request)).expect("a decoded request re-encodes");
         assert_eq!(again, request);
-        assert!(request.class().as_str().starts_with("mail-"));
+        let class = request.class().as_str();
+        assert!(
+            ["mail-", "notify-", "push-", "group-", "alias-", "pim-"]
+                .iter()
+                .any(|p| class.starts_with(p))
+        );
     }
 });

@@ -17,7 +17,7 @@ let page = store.messages("box", Some("INBOX"), None, 50)?;
 | --- | --- |
 | `Store::open(path)` | opens or creates the database (mode 0600 on Unix), WAL mode, one write and one read-only connection, schema migrated in place; a newer schema is `StoreError::TooNew` |
 | `Store::{accounts, mailboxes, messages, message, has_message, threads, thread, search}` | mail reads; lists newest first by `(sort_date, id)`, pass the last row's `(sort_date, id)` (threads: `(latest.sort_date, id)`) as `before` for the next page |
-| `Store::{collections, has_collection, objects, object, search_contacts}` | calendar and contact reads; objects by item id, pass the last item as `after`; `Range` limits events to those overlapping `[from, to)` |
+| `Store::{collections, has_collection, objects, object, object_at, search_contacts}` | calendar and contact reads; objects by item id, pass the last item as `after`; `object_at` finds what one collection holds under one item id; `Range` limits events to those overlapping `[from, to)` |
 | every list | at most the given limit and never more than `MAX_LIMIT` (1000) rows, whatever limit is asked |
 | `Store::{note_head, checkpoint, tip, has_content, insert_content, has_object, insert_object, apply_page, apply_page_to, rebuild}` | the write side the follower uses: each page of events, or a rebuild from a snapshot, is applied together with the account's checkpoint in one transaction |
 | `Store::{messages_where, threads_where, search_where}` with `Filter` | the same reads narrowed by mailboxes (any of a list), unread, flagged (some membership has `\Flagged`), attachments and a tag; filter values are bound parameters, never SQL |

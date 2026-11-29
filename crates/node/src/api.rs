@@ -25,7 +25,7 @@ fn meta_path(account: &AccountId) -> String {
     format!("rowboat/accounts/{account}")
 }
 
-fn skein_id(account: &AccountId) -> Result<skein_core::AccountId, NodeError> {
+pub(crate) fn skein_id(account: &AccountId) -> Result<skein_core::AccountId, NodeError> {
     skein_core::AccountId::new(account.as_str()).map_err(|_| NodeError::Internal)
 }
 
@@ -334,7 +334,7 @@ struct Resolved {
 }
 
 impl Api {
-    fn core(&self) -> &Core {
+    pub(crate) fn core(&self) -> &Core {
         &self.0
     }
 
@@ -466,7 +466,7 @@ impl Api {
         db(&self.core().store, move |s| s.mailboxes(&name)).await
     }
 
-    async fn role_mailboxes(
+    pub(crate) async fn role_mailboxes(
         &self,
         account: &AccountId,
         role: MailboxRole,
@@ -595,7 +595,11 @@ impl Api {
         }
     }
 
-    async fn submit(&self, account: &AccountId, body: CommandBody) -> Result<CommandId, NodeError> {
+    pub(crate) async fn submit(
+        &self,
+        account: &AccountId,
+        body: CommandBody,
+    ) -> Result<CommandId, NodeError> {
         self.submit_as(account, skein_core::CommandId::generate(), body)
             .await
     }
@@ -666,7 +670,7 @@ impl Api {
         Ok(queued)
     }
 
-    fn wake(&self, account: &AccountId) {
+    pub(crate) fn wake(&self, account: &AccountId) {
         let core = self.0.clone();
         let account = account.clone();
         self.0.background.spawn(async move {
@@ -2026,6 +2030,121 @@ impl NodeApi for Api {
         alias: &AliasId,
     ) -> Result<SendQueued, NodeError> {
         self.send_from_alias_impl(draft, service, alias).await
+    }
+
+    async fn set_calendars(
+        &self,
+        account: &AccountId,
+        setup: Option<PimSetup>,
+        secret: Option<Secret>,
+    ) -> Result<(), NodeError> {
+        self.pim_set(account, setup, secret).await
+    }
+
+    async fn list_collections(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<CollectionSummary>, NodeError> {
+        self.pim_collections(account).await
+    }
+
+    async fn list_events(
+        &self,
+        query: ObjectQuery,
+    ) -> Result<ObjectPage<CalendarEvent>, NodeError> {
+        self.pim_events(query).await
+    }
+
+    async fn list_contacts(
+        &self,
+        query: ObjectQuery,
+    ) -> Result<ObjectPage<ContactCard>, NodeError> {
+        self.pim_contacts(query).await
+    }
+
+    async fn object_raw(&self, object: &ObjectRef) -> Result<RawObject, NodeError> {
+        self.pim_raw(object).await
+    }
+
+    async fn put_object(&self, write: PutObject, object: Bytes) -> Result<CommandId, NodeError> {
+        self.pim_put(write, object).await
+    }
+
+    async fn delete_object(
+        &self,
+        object: &ObjectRef,
+        if_version: Option<String>,
+        notify: bool,
+    ) -> Result<CommandId, NodeError> {
+        self.pim_delete(object, if_version, notify).await
+    }
+
+    async fn respond_event(
+        &self,
+        object: &ObjectRef,
+        answer: InvitationAnswer,
+        comment: Option<String>,
+    ) -> Result<CommandId, NodeError> {
+        self.pim_respond_event(object, answer, comment).await
+    }
+
+    async fn respond_invitation(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+        answer: InvitationAnswer,
+        comment: Option<String>,
+    ) -> Result<CommandId, NodeError> {
+        self.pim_respond_invitation(account, message, answer, comment)
+            .await
+    }
+
+    async fn event_proposals(
+        &self,
+        account: Option<&AccountId>,
+    ) -> Result<Vec<EventProposal>, NodeError> {
+        self.pim_proposals(account).await
+    }
+
+    async fn accept_event_proposal(
+        &self,
+        account: &AccountId,
+        proposal: &ProposalId,
+        calendar: &CollectionId,
+    ) -> Result<CommandId, NodeError> {
+        self.pim_accept_proposal(account, proposal, calendar).await
+    }
+
+    async fn dismiss_event_proposal(
+        &self,
+        account: &AccountId,
+        proposal: &ProposalId,
+    ) -> Result<bool, NodeError> {
+        self.pim_dismiss_proposal(account, proposal).await
+    }
+
+    async fn contact_candidates(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<ContactCandidate>, NodeError> {
+        self.pim_candidates(account).await
+    }
+
+    async fn accept_contact_candidate(
+        &self,
+        account: &AccountId,
+        key: &str,
+        address_book: &CollectionId,
+    ) -> Result<CommandId, NodeError> {
+        self.pim_accept_candidate(account, key, address_book).await
+    }
+
+    async fn dismiss_contact_candidate(
+        &self,
+        account: &AccountId,
+        key: &str,
+    ) -> Result<bool, NodeError> {
+        self.pim_dismiss_candidate(account, key).await
     }
 
     fn activity_events(&self) -> ActivityEventStream {

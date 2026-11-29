@@ -122,6 +122,13 @@ impl Sends {
 pub(crate) enum Chore {
     /// A send settled for good: drop its draft (sent) or bring it back (failed).
     SendDone { command: String, sent: bool },
+    /// An accept of a proposal or candidate settled: `done` when its write was applied or may
+    /// have been.
+    Accepted {
+        account: AccountId,
+        command: String,
+        done: bool,
+    },
     /// A command of an account settled for good, issued by another node or none: the owner
     /// settles a draft waiting behind it.
     Settled {
@@ -142,6 +149,7 @@ pub(crate) struct Observer {
     pub hub: Hub,
     pub overlay: Arc<Overlay>,
     pub sends: Arc<Sends>,
+    pub accepts: Arc<crate::proposals::Accepts>,
     pub chores: mpsc::Sender<Chore>,
     /// Accounts whose first sync finished, as far as committed pages tell.
     pub synced: Arc<Mutex<BTreeSet<String>>>,
@@ -233,6 +241,13 @@ impl ViewObserver for Observer {
                     self.hub.send(event);
                 }
                 continue;
+            }
+            if self.accepts.take(command.as_str()) {
+                let _ = self.chores.try_send(Chore::Accepted {
+                    account: account.clone(),
+                    command: command.to_string(),
+                    done: !matches!(o.kind, OutcomeKind::Failed | OutcomeKind::Conflict),
+                });
             }
             if !matches!(o.kind, OutcomeKind::Applied) {
                 let _ = self.chores.try_send(Chore::Settled {
@@ -358,6 +373,7 @@ mod tests {
             hub: hub.clone(),
             overlay: Arc::new(Overlay::default()),
             sends: sends.clone(),
+            accepts: Arc::default(),
             chores: tx,
             synced: Arc::default(),
         };
@@ -452,6 +468,7 @@ mod tests {
             hub: Hub::new(),
             overlay: Arc::new(Overlay::default()),
             sends: Arc::new(Sends::default()),
+            accepts: Arc::default(),
             chores: tx,
             synced: Arc::default(),
         };

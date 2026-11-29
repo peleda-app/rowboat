@@ -106,6 +106,58 @@ text_id!(
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
 );
 
+text_id!(
+    /// A calendar or address book: the provider's id, 1 to 2048 bytes, no control characters.
+    CollectionId,
+    |s| !s.is_empty() && s.len() <= 2048 && !s.chars().any(char::is_control)
+);
+text_id!(
+    /// An object in a collection: the provider's id, 1 to 2048 bytes, no control characters.
+    ItemId,
+    |s| !s.is_empty() && s.len() <= 2048 && !s.chars().any(char::is_control)
+);
+text_id!(
+    /// An event proposal: the message's id (64 lowercase hex characters), a dot and the
+    /// proposal's key (16 lowercase hex characters).
+    ProposalId,
+    |s| s.len() == 81
+        && s.as_bytes()[64] == b'.'
+        && s.bytes().enumerate().all(|(i, b)| i == 64 || b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+);
+
+impl ProposalId {
+    /// The proposal of `key` in `message`; `None` when the key is not 16 lowercase hex.
+    pub fn of(message: &MessageId, key: &str) -> Option<Self> {
+        Self::new(format!("{message}.{key}")).ok()
+    }
+
+    /// The message it was found in.
+    pub fn message(&self) -> MessageId {
+        MessageId(self.0[..64].to_owned())
+    }
+
+    /// The proposal's key.
+    pub fn key(&self) -> &str {
+        &self.0[65..]
+    }
+}
+
+impl fmt::Debug for CollectionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CollectionId({} bytes)", self.0.len())
+    }
+}
+impl fmt::Debug for ItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ItemId({} bytes)", self.0.len())
+    }
+}
+impl fmt::Debug for ProposalId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ProposalId({})", self.0)
+    }
+}
+
 impl fmt::Debug for AccountId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "AccountId({})", self.0)

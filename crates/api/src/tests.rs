@@ -366,6 +366,110 @@ fn alias_requests_round_trip_and_are_checked() {
 }
 
 #[test]
+fn pim_requests_round_trip_and_are_checked() {
+    let object = ObjectRef {
+        account: account(),
+        collection: CollectionId::new("/cal/home/").unwrap(),
+        item: ItemId::new("/cal/home/e1.ics").unwrap(),
+    };
+    let message = msg(1);
+    let requests = vec![
+        Request::SetCalendars {
+            account: account(),
+            setup: Some(PimSetup {
+                kind: PimKind::Dav,
+                calendars: Some("https://dav.example.com/".into()),
+                contacts: None,
+                username: None,
+            }),
+        },
+        Request::PutObject {
+            write: PutObject {
+                account: account(),
+                collection: object.collection.clone(),
+                item: None,
+                if_version: Some("\"1\"".into()),
+                notify: false,
+            },
+            object: "BEGIN:VCARD\r\nEND:VCARD\r\n".into(),
+        },
+        Request::DeleteObject {
+            object: object.clone(),
+            if_version: None,
+            notify: true,
+        },
+        Request::RespondEvent {
+            object: object.clone(),
+            answer: InvitationAnswer::Tentative,
+            comment: Some("Maybe".into()),
+        },
+        Request::RespondInvitation {
+            account: account(),
+            message: message.clone(),
+            answer: InvitationAnswer::Declined,
+            comment: None,
+        },
+        Request::AcceptEventProposal {
+            account: account(),
+            proposal: ProposalId::of(&message, "0123456789abcdef").unwrap(),
+            calendar: object.collection.clone(),
+        },
+        Request::AcceptContactCandidate {
+            account: account(),
+            key: "0123456789abcdef".into(),
+            address_book: object.collection.clone(),
+        },
+    ];
+    let mut classes = std::collections::BTreeSet::new();
+    for r in &requests {
+        assert_eq!(&decode_request(&encode_request(r)).unwrap(), r);
+        classes.insert(r.class().as_str());
+    }
+    assert_eq!(
+        classes.into_iter().collect::<Vec<_>>(),
+        vec!["pim-respond", "pim-setup", "pim-write"]
+    );
+    let bad = [
+        Request::SetCalendars {
+            account: account(),
+            setup: Some(PimSetup {
+                kind: PimKind::Dav,
+                calendars: Some("http://dav.example.com/".into()),
+                contacts: None,
+                username: None,
+            }),
+        },
+        Request::DeleteObject {
+            object: object.clone(),
+            if_version: Some("a\nb".into()),
+            notify: false,
+        },
+        Request::RespondEvent {
+            object,
+            answer: InvitationAnswer::Accepted,
+            comment: Some("\u{0}".into()),
+        },
+        Request::AcceptContactCandidate {
+            account: account(),
+            key: "../../etc".into(),
+            address_book: CollectionId::new("x").unwrap(),
+        },
+    ];
+    for r in &bad {
+        assert_eq!(
+            decode_request(&encode_request(r)),
+            Err(NodeError::InvalidInput)
+        );
+    }
+    assert!(ProposalId::new(format!("{}.0123456789abcdeg", msg(1))).is_err());
+    let id = ProposalId::of(&msg(2), "fedcba9876543210").unwrap();
+    assert_eq!(id.message(), msg(2));
+    assert_eq!(id.key(), "fedcba9876543210");
+    assert!(CollectionId::new("a\nb").is_err());
+    assert!(ItemId::new("").is_err());
+}
+
+#[test]
 fn alias_errors_map_to_kinds_without_content() {
     use rowboat_aliases::AliasError as A;
     assert_eq!(aliases::error(A::LimitReached), NodeError::QuotaFull);

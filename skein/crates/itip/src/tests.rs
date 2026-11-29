@@ -398,3 +398,15 @@ fn exceptions_and_floating_times_survive_untouched() {
     let cancel = unfold(&cancel(floating.as_bytes(), None, None, AT).unwrap());
     assert!(cancel.contains("DTSTART:20261130T090000\r\n"));
 }
+
+#[test]
+fn a_calendar_object_is_told_from_a_message_by_its_first_line() {
+    assert!(crate::imip::is_calendar_object(
+        b"\r\n \xef\xbb\xbfbegin:vcalendar\r\nEND:VCALENDAR\r\n"
+    ));
+    assert!(!crate::imip::is_calendar_object(
+        b"From: a@example.org\r\n\r\nBEGIN:VCALENDAR\r\n"
+    ));
+    assert!(!crate::imip::is_calendar_object(b"BEGIN:VCARD\r\n"));
+    assert!(!crate::imip::is_calendar_object(b""));
+}

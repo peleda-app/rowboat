@@ -127,6 +127,20 @@ pub trait Host: Send + Sync {
     /// of a command this node issued for it), so it may be served to the account's readers.
     async fn holds_blob(&self, account: &AccountId, blob: &BlobHash) -> bool;
 
+    /// What one calendar or address book of an account this node leads holds, and whether its
+    /// provider refuses writes, from this node's own view; `None` when the account has no
+    /// collection by that id. A peer's object write, delete or answer to an event runs only on a
+    /// collection known here, and a written object only after it passed
+    /// [`rowboat_api::pim::check_object`] for that kind. `None` by default, which refuses them.
+    async fn collection(
+        &self,
+        account: &AccountId,
+        collection: &str,
+    ) -> Option<(rowboat_api::CollectionKind, bool)> {
+        let _ = (account, collection);
+        None
+    }
+
     /// The owner of a followed account said what the account is, or said it again.
     async fn described(&self, account: &AccountId, owner: &PublicKey, about: &About);
 

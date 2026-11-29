@@ -153,6 +153,68 @@ async fn records_hold_no_secrets_and_passwords_are_sealed() {
 }
 
 #[tokio::test]
+async fn a_replace_never_overwrites_a_newer_or_deleted_record() {
+    let s = setup();
+    let t = TenantId::new("t1").unwrap();
+    let r = record("a", Auth::Password);
+    s.accounts.put(&t, &r).await.unwrap();
+    let (mut stale, version) = s
+        .accounts
+        .get_versioned(&t, &r.account)
+        .await
+        .unwrap()
+        .unwrap();
+    let paused = AccountRecord {
+        paused: true,
+        ..r.clone()
+    };
+    s.accounts.put(&t, &paused).await.unwrap();
+    stale.exclude.clear();
+    assert!(matches!(
+        s.accounts.replace(&t, &stale, version.clone()).await,
+        Err(AccountError::Conflict)
+    ));
+    assert_eq!(
+        s.accounts.get(&t, &r.account).await.unwrap().unwrap(),
+        paused
+    );
+    let (mut fresh, version) = s
+        .accounts
+        .get_versioned(&t, &r.account)
+        .await
+        .unwrap()
+        .unwrap();
+    fresh.exclude.clear();
+    s.accounts
+        .replace(&t, &fresh, version.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.accounts.get(&t, &r.account).await.unwrap().unwrap(),
+        fresh
+    );
+    let (_, version) = s
+        .accounts
+        .get_versioned(&t, &r.account)
+        .await
+        .unwrap()
+        .unwrap();
+    s.accounts.delete(&t, &r.account).await.unwrap();
+    assert!(matches!(
+        s.accounts.replace(&t, &fresh, version).await,
+        Err(AccountError::Conflict)
+    ));
+    assert!(s.accounts.get(&t, &r.account).await.unwrap().is_none());
+    assert!(
+        s.accounts
+            .get_versioned(&t, &r.account)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn the_directory_resolves_credentials_only_when_connecting() {
     let s = setup();
     let t1 = TenantId::new("t1").unwrap();
@@ -359,6 +421,23 @@ async fn calendars_and_contacts_can_use_a_password_of_their_own() {
             .as_deref(),
         Some("dav-secret")
     );
+    assert_eq!(
+        s.accounts
+            .password(&t, &r.account)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("mail-secret")
+    );
+    s.accounts.clear_pim_password(&t, &r.account).await.unwrap();
+    s.accounts.clear_pim_password(&t, &r.account).await.unwrap();
+    assert!(
+        s.accounts
+            .pim_password(&t, &r.account)
+            .await
+            .unwrap()
+            .is_none()
+    );
     s.accounts.delete(&t, &r.account).await.unwrap();
     assert!(
         s.storage
@@ -475,5 +554,62 @@ async fn secrets_sealed_under_the_tenant_are_resealed_under_the_account() {
     assert_eq!(
         accounts.password(&t, &b).await.unwrap().as_deref(),
         Some("bee")
+    );
+}
+
+#[derive(Default)]
+struct PimSeen(Mutex<Vec<serde_json::Value>>);
+
+impl PimFactory for PimSeen {
+    fn build(
+        &self,
+        _record: &AccountRecord,
+        settings: &PimSettings,
+        _credentials: Credentials,
+    ) -> Result<Arc<dyn PimProvider>, PimError> {
+        self.0.lock().unwrap().push(settings.settings.clone());
+        Ok(Arc::new(skein_pim::testing::FakePim::standard()))
+    }
+}
+
+#[tokio::test]
+async fn calendars_connect_with_the_settings_stored_now() {
+    let s = setup();
+    let t = TenantId::new("t1").unwrap();
+    s.registry.add(&t).await.unwrap();
+    let mut r = record("cal", Auth::Password);
+    let dav = |url: &str| PimSettings {
+        kind: PimKind::Dav,
+        settings: serde_json::json!({ "calendars": url }),
+        auth: None,
+    };
+    r.pim = Some(dav("https://one.example.com/"));
+    s.accounts.put(&t, &r).await.unwrap();
+    s.accounts.set_password(&t, &r.account, "pw").await.unwrap();
+    let seen = Arc::new(PimSeen::default());
+    let directory = Directory::new(
+        s.registry.clone(),
+        s.accounts.clone(),
+        s.tokens.clone(),
+        OAuthClients::new(),
+        s.factory.clone(),
+    )
+    .with_pim(seen.clone());
+    let entries = directory.accounts().await.unwrap();
+    let pim = entries[0].pim.clone().expect("calendars are on");
+    pim.connect().await.unwrap();
+    r.pim = Some(dav("https://two.example.com/"));
+    s.accounts.put(&t, &r).await.unwrap();
+    pim.connect().await.unwrap();
+    let urls: Vec<_> = seen
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| v["calendars"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        urls,
+        vec!["https://one.example.com/", "https://two.example.com/"]
     );
 }

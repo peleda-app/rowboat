@@ -14,6 +14,7 @@ mod error;
 mod events;
 pub mod group;
 mod ids;
+pub mod pim;
 pub mod push;
 pub mod request;
 #[cfg(feature = "testing")]
@@ -43,8 +44,13 @@ pub use group::{
     ServerState, TakeoverDelay, WipeMode, Withdrawn,
 };
 pub use ids::{
-    AccountId, CommandId, DraftId, EmailAddress, MAX_ADDRESS, MailboxId, MessageId, Tag, ThreadId,
-    is_ulid, plausible_address,
+    AccountId, CollectionId, CommandId, DraftId, EmailAddress, ItemId, MAX_ADDRESS, MailboxId,
+    MessageId, ProposalId, Tag, ThreadId, is_ulid, plausible_address,
+};
+pub use pim::{
+    CalendarEvent, CollectionKind, CollectionSummary, ContactCandidate, ContactCard, EventProposal,
+    InvitationAnswer, ObjectPage, ObjectQuery, ObjectRef, PimKind, PimSetup, ProposalTime,
+    PutObject, RawObject, TimeRange,
 };
 pub use push::{
     MailboxMute, NotifyRules, PushDevice, PushEvent, PushEventStream, PushNotification,
@@ -501,6 +507,134 @@ pub trait NodeApi: Send + Sync {
         service: &ServiceKind,
         alias: &AliasId,
     ) -> Result<SendQueued, NodeError>;
+
+    /// Sets where the account's calendars and contacts are (docs/PIM.md), or stops syncing them
+    /// with `None`. With a setup, signs in first with `secret` (the setup's own password) or,
+    /// without one, the account's password, and lists the collections; nothing is stored when
+    /// that fails ([`NodeError::AuthFailed`], [`NodeError::ServerUnreachable`],
+    /// [`NodeError::TlsFailed`]). The setup and its sealed password move with the account's
+    /// lease; only the account's leader stores them ([`NodeError::Unavailable`] elsewhere).
+    /// [`NodeError::Unsupported`] for a kind that needs OAuth, [`NodeError::InvalidInput`] for a
+    /// setup breaking [`pim::check_setup`].
+    async fn set_calendars(
+        &self,
+        account: &AccountId,
+        setup: Option<PimSetup>,
+        secret: Option<Secret>,
+    ) -> Result<(), NodeError>;
+
+    /// The account's calendars and address books by name, as this node's replica holds them.
+    async fn list_collections(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<CollectionSummary>, NodeError>;
+
+    /// Events and tasks of a calendar by item id; [`NodeError::NotFound`] for a collection that
+    /// is not a calendar of the account.
+    async fn list_events(&self, query: ObjectQuery)
+    -> Result<ObjectPage<CalendarEvent>, NodeError>;
+
+    /// Contact cards of an address book by item id; [`NodeError::NotFound`] for a collection
+    /// that is not an address book of the account.
+    async fn list_contacts(&self, query: ObjectQuery)
+    -> Result<ObjectPage<ContactCard>, NodeError>;
+
+    /// The original bytes of an object; [`NodeError::Unavailable`] when this node lacks them.
+    async fn object_raw(&self, object: &ObjectRef) -> Result<RawObject, NodeError>;
+
+    /// Queues a create or a replace of a whole object through the account's owner
+    /// ([`CommandClass::PimWrite`]): an iCalendar object for a calendar, a vCard for an address
+    /// book, checked with [`pim::check_object`] ([`NodeError::InvalidInput`]); the outcome
+    /// settles with [`NodeEvent::CommandSettled`] (a changed version is a conflict).
+    async fn put_object(
+        &self,
+        write: PutObject,
+        object: bytes::Bytes,
+    ) -> Result<CommandId, NodeError>;
+
+    /// Queues the deletion of an object through the owner, only while its version is still
+    /// `if_version` when given.
+    async fn delete_object(
+        &self,
+        object: &ObjectRef,
+        if_version: Option<String>,
+        notify: bool,
+    ) -> Result<CommandId, NodeError>;
+
+    /// Answers an invitation held in a calendar through the owner ([`CommandClass::PimRespond`]):
+    /// the server tells the organizer where it schedules, otherwise the owner mails an iTIP
+    /// `REPLY` from the account.
+    async fn respond_event(
+        &self,
+        object: &ObjectRef,
+        answer: InvitationAnswer,
+        comment: Option<String>,
+    ) -> Result<CommandId, NodeError>;
+
+    /// Answers an invitation that came by mail: the calendar part is decoded by the content
+    /// pipeline (never parsed in the node's process), kept as a blob and answered by the owner
+    /// with an iTIP `REPLY` mailed from the account's address to the organizer
+    /// ([`CommandClass::PimRespond`]). [`NodeError::NotFound`] for a message without an
+    /// invitation (`METHOD:REQUEST`).
+    async fn respond_invitation(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+        answer: InvitationAnswer,
+        comment: Option<String>,
+    ) -> Result<CommandId, NodeError>;
+
+    /// Events the node found in the mail of one account or every account, newest message first,
+    /// leaving out dismissed ones and those a calendar already holds by `UID`. Proposals come
+    /// only from messages whose sender the account's own receiver authenticated; nothing is ever
+    /// added on its own.
+    async fn event_proposals(
+        &self,
+        account: Option<&AccountId>,
+    ) -> Result<Vec<EventProposal>, NodeError>;
+
+    /// Adds a proposal to a calendar of its account as the node found it (the caller passes only
+    /// the id; to change it first, use [`NodeApi::put_object`]): composes the event and queues it
+    /// through the owner. [`NodeError::NotFound`] for a proposal this node did not find in that
+    /// account's mail or a collection that is not a calendar of it; adding it again while the
+    /// first add is pending or done is answered with the same command.
+    async fn accept_event_proposal(
+        &self,
+        account: &AccountId,
+        proposal: &ProposalId,
+        calendar: &CollectionId,
+    ) -> Result<CommandId, NodeError>;
+
+    /// Hides a proposal on this device; `false` when it was not known.
+    async fn dismiss_event_proposal(
+        &self,
+        account: &AccountId,
+        proposal: &ProposalId,
+    ) -> Result<bool, NodeError>;
+
+    /// Addresses of the account's correspondents the node thinks belong to one person, leaving
+    /// out dismissed ones and those already together on one card.
+    async fn contact_candidates(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<ContactCandidate>, NodeError>;
+
+    /// Keeps a candidate as one new contact card in an address book of its account, composed by
+    /// the node from what it found, queued through the owner. [`NodeError::NotFound`] for a key
+    /// the node does not offer now or a collection that is not an address book of the account.
+    async fn accept_contact_candidate(
+        &self,
+        account: &AccountId,
+        key: &str,
+        address_book: &CollectionId,
+    ) -> Result<CommandId, NodeError>;
+
+    /// Hides a candidate on this device until the rules change; `false` when it was not known.
+    async fn dismiss_contact_candidate(
+        &self,
+        account: &AccountId,
+        key: &str,
+    ) -> Result<bool, NodeError>;
 
     /// Activities from the group's other devices that passed every check on receipt (the sender
     /// counts in the group log, not expired by this node's clock, every id in this node's replica

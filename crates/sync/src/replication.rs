@@ -191,6 +191,19 @@ fn refusal(e: &CommandError) -> &'static str {
     }
 }
 
+/// The blob a command names that must reach the owner before it runs: a send's message, a
+/// written object's bytes, an answered invitation's calendar part.
+fn carried_blob(body: &CommandBody) -> Option<BlobHash> {
+    match body {
+        CommandBody::Send { blob, .. }
+        | CommandBody::PutObject { blob, .. }
+        | CommandBody::RespondInvitation {
+            invitation: blob, ..
+        } => Some(*blob),
+        _ => None,
+    }
+}
+
 /// Whether running `body` twice could do harm (a second send, a move or delete of what moved
 /// since); flag changes are idempotent.
 fn unrepeatable(body: &CommandBody) -> bool {
@@ -1039,10 +1052,7 @@ impl Replication {
         let me = self.membership.node().to_bytes();
         let queue =
             derive_queue_id(&me, resource.as_str(), key.as_str()).ok_or(SyncError::Malformed)?;
-        let blob = match &body {
-            CommandBody::Send { blob, .. } => Some(*blob.as_bytes()),
-            _ => None,
-        };
+        let blob = carried_blob(&body).map(|b| *b.as_bytes());
         let request = RemoteRequest::Submit {
             command: Box::new(Command {
                 id: queue.clone(),
@@ -1506,6 +1516,24 @@ impl Replication {
                 return Ok(failed("wrong_sender"));
             }
         }
+        let named = match &command.body {
+            CommandBody::RespondInvitation { attendee, .. } => Some(attendee.as_deref()),
+            CommandBody::RespondObject {
+                attendee: Some(a), ..
+            } => Some(Some(a.as_str())),
+            _ => None,
+        };
+        if let Some(named) = named {
+            let own = self.host.about(account).await;
+            let named = named.map(skein_itip::address);
+            if !own.is_some_and(|a| named.is_some_and(|n| skein_itip::address(&a.address) == n)) {
+                return Ok(failed("wrong_sender"));
+            }
+        }
+        let kind = match self.vet_collection(account, &command.body).await {
+            Ok(kind) => kind,
+            Err(reason) => return Ok(failed(reason)),
+        };
         let issuer = checked.issuer.node_id().to_string();
         let path = format!("{CMDKEYS}/{account}/{}", command.id);
         let Some(running) = self.enter(&path) else {
@@ -1551,28 +1579,43 @@ impl Replication {
             info!(account = %account, command = %command.id, "a command the silent server may have run is uncertain");
             return Ok(Outcome::Uncertain);
         }
-        let missing = match &command.body {
-            CommandBody::Send { blob, .. } => !self
+        let missing = match carried_blob(&command.body) {
+            Some(blob) => !self
                 .local
                 .blobs
-                .contains(&self.tenant, blob)
+                .contains(&self.tenant, &blob)
                 .await
                 .map_err(|_| ())?,
-            _ => false,
+            None => false,
         };
         let key = |state| CmdKey {
             issuer: issuer.clone(),
             state,
             at: now.0,
         };
+        if !missing && let Some(kind) = kind {
+            let Some(blob) = carried_blob(&command.body) else {
+                return Err(());
+            };
+            let bytes = self
+                .local
+                .blobs
+                .get(&self.tenant, &blob)
+                .await
+                .map_err(|_| ())?
+                .ok_or(())?;
+            if rowboat_api::pim::check_object(kind, &bytes).is_err() {
+                return Ok(failed("invalid_object"));
+            }
+        }
         if missing {
             if record.is_none() {
                 q.put(&path, &key(CmdState::Fetching), Expect::Absent)
                     .await
                     .map_err(|_| ())?;
             }
-            let CommandBody::Send { blob, .. } = &command.body else {
-                unreachable!("only sends carry a blob")
+            let Some(blob) = carried_blob(&command.body) else {
+                return Err(());
             };
             let (Some(fetcher), Some(resource)) =
                 (self.peers.fetcher(), account_resource(account.as_str()))
@@ -1581,16 +1624,27 @@ impl Replication {
             };
             let mut peers = vec![checked.issuer];
             peers.extend(self.peers.readers(account));
-            let blob = *blob;
             let fetches = self.fetches.clone();
             fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let claim = key(CmdState::Claimed);
+            let refused = key(CmdState::Refused {
+                reason: "invalid_object".to_owned(),
+            });
             tokio::spawn(async move {
                 let _running = running;
                 let got = fetcher
                     .fetch(&resource, &ContentId(*blob.as_bytes()), &peers)
                     .await;
-                if let Ok((bytes, _)) = got
+                let got = match (got, kind) {
+                    (Ok((bytes, _)), Some(kind))
+                        if rowboat_api::pim::check_object(kind, &bytes).is_err() =>
+                    {
+                        let _ = q.put(&path, &refused, Expect::Any).await;
+                        None
+                    }
+                    (got, _) => got.ok(),
+                };
+                if let Some((bytes, _)) = got
                     && q.local.blobs.put(&q.tenant, bytes).await.is_ok()
                     && q.put(&path, &claim, Expect::Any).await.is_ok()
                 {
@@ -1610,6 +1664,33 @@ impl Replication {
         let outcome = q.submit(&path, claim, &command).await;
         drop(running);
         outcome
+    }
+
+    /// Refuses a calendar or contacts command whose collection this node does not know or whose
+    /// provider refuses writes; for an object write, the kind its bytes must be checked for.
+    async fn vet_collection(
+        &self,
+        account: &AccountId,
+        body: &CommandBody,
+    ) -> Result<Option<rowboat_api::CollectionKind>, &'static str> {
+        let (collection, put, respond) = match body {
+            CommandBody::PutObject { collection, .. } => (collection, true, false),
+            CommandBody::DeleteObject { collection, .. } => (collection, false, false),
+            CommandBody::RespondObject { collection, .. } => (collection, false, true),
+            _ => return Ok(None),
+        };
+        let (kind, read_only) = self
+            .host
+            .collection(account, collection)
+            .await
+            .ok_or("unknown_collection")?;
+        if read_only {
+            return Err("read_only");
+        }
+        if respond && kind != rowboat_api::CollectionKind::Calendar {
+            return Err("unknown_collection");
+        }
+        Ok(put.then_some(kind))
     }
 
     /// Whether `command`, of which this node holds no `cmdkey` record, may have run on the

@@ -723,12 +723,12 @@ impl Engine {
         else {
             return Ok(Err("unsupported"));
         };
-        if !self.inspect_messages {
-            return Ok(Err("unsupported"));
-        }
         let Some(raw) = self.storage.blobs.get(&config.tenant, invitation).await? else {
             return Ok(Err("blob_missing"));
         };
+        if !self.inspect_messages && !skein_itip::imip::is_calendar_object(&raw) {
+            return Ok(Err("unsupported"));
+        }
         let built = (|| {
             let found = skein_itip::imip::read(&raw).map_err(|e| e.reason())?;
             let facts = skein_itip::facts(&found.calendar).map_err(|e| e.reason())?;

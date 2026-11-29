@@ -21,6 +21,7 @@ testing = [
   "dep:tempfile",
   "skein-mail/testing",
   "skein-send/testing",
+  "skein-pim/testing",
   "rowboat-sync/testing",
   "skein-storage-fs/testing",
 ]
@@ -57,6 +58,14 @@ skein-mail.workspace = true
 skein-mail-imap.workspace = true
 skein-send.workspace = true
 skein-send-smtp.workspace = true
+skein-pim.workspace = true
+skein-itip.workspace = true
+skein-pim-dav.workspace = true
+skein-pim-jmap.workspace = true
+bento-events.workspace = true
+bento-contacts.workspace = true
+bento-input.workspace = true
+rinse-text.workspace = true
 skein-view.workspace = true
 skein-oauth.workspace = true
 skein-push.workspace = true
@@ -109,7 +118,6 @@ skein-core = { workspace = true, features = ["testing"] }
 rowboat-keystore-memory.workspace = true
 rinse-mail = { workspace = true, features = ["testing"] }
 rinse-mail-direct.workspace = true
-skein-itip.workspace = true
 skein-mail = { workspace = true, features = ["testing"] }
 skein-send = { workspace = true, features = ["testing"] }
 proptest.workspace = true
@@ -163,6 +171,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "aliases"
+required-features = ["testing"]
+
+[[test]]
+name = "pim"
 required-features = ["testing"]
 
 [lints]

@@ -57,6 +57,12 @@ pub enum CommandClass {
     AliasUpdate,
     /// `delete_alias`.
     AliasDelete,
+    /// `set_calendars`.
+    PimSetup,
+    /// `put_object`, `delete_object`, `accept_event_proposal`, `accept_contact_candidate`.
+    PimWrite,
+    /// `respond_event`, `respond_invitation`.
+    PimRespond,
 }
 
 impl CommandClass {
@@ -83,6 +89,9 @@ impl CommandClass {
             Self::AliasCreate => "alias-create",
             Self::AliasUpdate => "alias-update",
             Self::AliasDelete => "alias-delete",
+            Self::PimSetup => "pim-setup",
+            Self::PimWrite => "pim-write",
+            Self::PimRespond => "pim-respond",
         }
     }
 }
@@ -246,6 +255,68 @@ pub enum Request {
         /// The alias.
         alias: AliasId,
     },
+    /// Set or clear where an account's calendars and contacts are (a password follows
+    /// separately).
+    SetCalendars {
+        /// The account.
+        account: AccountId,
+        /// The setup, `None` to stop.
+        setup: Option<crate::PimSetup>,
+    },
+    /// Create or replace an object.
+    PutObject {
+        /// The write.
+        write: crate::PutObject,
+        /// The iCalendar object or vCard.
+        object: String,
+    },
+    /// Delete an object.
+    DeleteObject {
+        /// The object.
+        object: crate::ObjectRef,
+        /// The version it was decided against.
+        if_version: Option<String>,
+        /// Tell the attendees.
+        notify: bool,
+    },
+    /// Answer an invitation held in a calendar.
+    RespondEvent {
+        /// The event.
+        object: crate::ObjectRef,
+        /// The answer.
+        answer: crate::InvitationAnswer,
+        /// A note for the organizer.
+        comment: Option<String>,
+    },
+    /// Answer an invitation that came by mail.
+    RespondInvitation {
+        /// The account.
+        account: AccountId,
+        /// The message.
+        message: crate::MessageId,
+        /// The answer.
+        answer: crate::InvitationAnswer,
+        /// A note for the organizer.
+        comment: Option<String>,
+    },
+    /// Add an event proposal to a calendar.
+    AcceptEventProposal {
+        /// The account.
+        account: AccountId,
+        /// The proposal.
+        proposal: crate::ProposalId,
+        /// The calendar.
+        calendar: crate::CollectionId,
+    },
+    /// Keep a contact candidate as a card.
+    AcceptContactCandidate {
+        /// The account.
+        account: AccountId,
+        /// The candidate's key.
+        key: String,
+        /// The address book.
+        address_book: crate::CollectionId,
+    },
 }
 
 impl Request {
@@ -278,6 +349,12 @@ impl Request {
             Self::SetAliasEnabled { .. } => CommandClass::AliasUpdate,
             Self::DeleteAlias { .. } => CommandClass::AliasDelete,
             Self::SendFromAlias { .. } => CommandClass::Send,
+            Self::SetCalendars { .. } => CommandClass::PimSetup,
+            Self::PutObject { .. }
+            | Self::DeleteObject { .. }
+            | Self::AcceptEventProposal { .. }
+            | Self::AcceptContactCandidate { .. } => CommandClass::PimWrite,
+            Self::RespondEvent { .. } | Self::RespondInvitation { .. } => CommandClass::PimRespond,
         }
     }
 
@@ -305,6 +382,32 @@ impl Request {
             | Self::DeleteAlias { .. } => Ok(()),
             Self::CreateAlias { request, .. } => check::alias_request(request),
             Self::SendFromAlias { draft, .. } => check::sendable(draft),
+            Self::SetCalendars { setup, .. } => {
+                setup.as_ref().map_or(Ok(()), crate::pim::check_setup)
+            }
+            Self::PutObject { write, object } => {
+                if let Some(v) = &write.if_version {
+                    crate::pim::check_version(v)?;
+                }
+                if object.is_empty() || object.len() > crate::pim::MAX_OBJECT_BYTES {
+                    return Err(NodeError::InvalidInput);
+                }
+                Ok(())
+            }
+            Self::DeleteObject { if_version, .. } => if_version
+                .as_deref()
+                .map_or(Ok(()), crate::pim::check_version),
+            Self::RespondEvent { comment, .. } | Self::RespondInvitation { comment, .. } => {
+                comment.as_deref().map_or(Ok(()), crate::pim::check_comment)
+            }
+            Self::AcceptEventProposal { .. } => Ok(()),
+            Self::AcceptContactCandidate { key, .. } => {
+                if crate::pim::is_candidate_key(key) {
+                    Ok(())
+                } else {
+                    Err(NodeError::InvalidInput)
+                }
+            }
             Self::SetTakeoverDelay { delay_ms } => {
                 if (crate::MIN_TAKEOVER_DELAY_MS..=crate::MAX_TAKEOVER_DELAY_MS).contains(delay_ms)
                 {

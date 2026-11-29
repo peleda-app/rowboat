@@ -260,6 +260,30 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The object a collection holds under the provider's item id, if any.
+    pub fn object_at(
+        &self,
+        account: &str,
+        collection: &str,
+        item: &str,
+    ) -> Result<Option<ObjectInCollection>, StoreError> {
+        let conn = self.reader();
+        let sql = format!(
+            "SELECT {SUMMARY}, p.item_id, p.version
+             FROM placements p JOIN objects o ON o.id = p.object
+             WHERE p.account = ?1 AND p.collection = ?2 AND p.item_id = ?3"
+        );
+        Ok(conn
+            .query_row(&sql, params![account, collection, item], |r| {
+                Ok(ObjectInCollection {
+                    object: summary(r)?,
+                    item: r.get(6)?,
+                    version: r.get(7)?,
+                })
+            })
+            .optional()?)
+    }
+
     /// One object with its placements, if some collection of the account holds it.
     pub fn object(&self, account: &str, id: &str) -> Result<Option<ObjectDetail>, StoreError> {
         let conn = self.reader();
@@ -596,6 +620,22 @@ mod tests {
         let items: Vec<&str> = all.iter().map(|o| o.item.as_str()).collect();
         assert_eq!(items, vec!["/cal/closed.ics", "/cal/swap.ics"]);
         assert_eq!(all[1].version.as_deref(), Some("v2"));
+        let at = s
+            .object_at("box", "/cal/", "/cal/swap.ics")
+            .unwrap()
+            .unwrap();
+        assert_eq!(at.object.id, BlobHash::of(&event).to_string());
+        assert_eq!(at.version.as_deref(), Some("v2"));
+        assert!(
+            s.object_at("box", "/book/", "/cal/swap.ics")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s.object_at("other", "/cal/", "/cal/swap.ics")
+                .unwrap()
+                .is_none()
+        );
         let page = s
             .objects(
                 "box",

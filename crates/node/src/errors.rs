@@ -45,6 +45,28 @@ pub(crate) fn send(e: &SendError) -> NodeError {
     }
 }
 
+/// A calendars and contacts provider error as the API says it; the provider's text never
+/// leaves (it is only looked at for a failed certificate check).
+pub(crate) fn pim(e: &skein_pim::PimError) -> NodeError {
+    use skein_pim::PimError as P;
+    match e {
+        P::Auth => NodeError::AuthFailed,
+        P::Config(_) => NodeError::InvalidInput,
+        P::Throttled { retry_after } => NodeError::Throttled {
+            retry_after_secs: retry_after.map(|d| d.as_secs()),
+        },
+        P::NotFound | P::Protocol(_) => NodeError::ServerRefused,
+        P::Network(text) => {
+            let text = text.to_ascii_lowercase();
+            if text.contains("certificate") || text.contains("tls") {
+                NodeError::TlsFailed
+            } else {
+                NodeError::ServerUnreachable
+            }
+        }
+    }
+}
+
 /// A storage failure: logged with its kind, reported as `Storage`.
 pub(crate) fn storage(e: StorageError) -> NodeError {
     warn!(error = %kind(&e), "storage failed");
