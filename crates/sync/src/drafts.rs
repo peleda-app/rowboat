@@ -35,6 +35,9 @@ pub const DRAFT_TTL_MS: i64 = 10 * 60 * 1000;
 /// How long the owner keeps a deleted draft's tombstone, in milliseconds: longer than a save's
 /// validity plus the clock skew Baton allows.
 pub const TOMBSTONE_TTL_MS: i64 = 60 * 60 * 1000;
+/// How long the owner keeps a tombstone past [`TOMBSTONE_TTL_MS`] while drafts are mirrored to a
+/// blind sync instance and the instance was not given it: the longest an instance keeps a draft.
+pub const MIRRORED_TOMBSTONE_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 /// The largest sealed body.
 pub const MAX_BODY: usize = 48 * 1024 * 1024;
 /// The largest sealed summary.

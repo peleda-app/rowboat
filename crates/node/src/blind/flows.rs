@@ -10,11 +10,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use baton_core::Timestamp;
 use baton_group::Op;
+use baton_identity::{Identity, PublicKey, Signature};
 use bytes::Bytes;
 use rowboat_api::NodeError;
 use rowboat_blind_client::blobs::ParkedBlobs;
 use rowboat_blind_client::drafts::{DraftMirror, Mirrored};
-use rowboat_blind_client::outbox::{Handler, Outbox, Ran, Replies, Settle, reply_seed};
+use rowboat_blind_client::outbox::{Handler, MAX_BATCH, Outbox, Ran, Replies, Settle, reply_seed};
 use rowboat_blind_client::pairing::{CodeInvite, CodeJoin, CodeParams, InviteStep};
 use rowboat_blind_client::snapshots::Snapshots;
 use rowboat_blind_client::{BlindClient, ClientError, Sealer};
@@ -65,7 +66,8 @@ const COLLECT_EVERY: u32 = 10;
 const OLD_OUTBOX_MS: i64 = 2 * 24 * 60 * 60 * 1000;
 /// When an older epoch's outbox may be released once a drain leaves it empty (question 147).
 const RELEASE_AFTER_MS: i64 = 24 * 60 * 60 * 1000;
-const MIRROR_FORMAT: u8 = 1;
+const MIRROR_FORMAT: u8 = 2;
+const MIRROR_CONTEXT: &str = "rowboat-draft-mirror-v1";
 const STEP_EVERY: Duration = Duration::from_secs(1);
 const JOIN_POLL: Duration = Duration::from_millis(500);
 const JOIN_WAIT_MS: i64 = 2 * rowboat_blind_client::pairing::CONFIRM_MS;
@@ -86,6 +88,13 @@ pub(crate) struct Flows {
 }
 
 impl Flows {
+    /// Looks at the snapshots of every followed account again on the next tick.
+    pub(crate) fn recheck_snapshots(&self) {
+        lock(&self.caught).clear();
+    }
+}
+
+impl Flows {
     pub(crate) fn new(timing: BlindTiming) -> Self {
         Self {
             timing,
@@ -102,6 +111,13 @@ impl Flows {
     pub(crate) fn snapshot_of(&self, account: &str) -> Option<u64> {
         lock(&self.snapshots).get(account).map(|(seq, _)| *seq)
     }
+}
+
+/// The bytes the instance charges the group for, when it is certified and answers.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) async fn used_bytes(core: &Core) -> Option<u64> {
+    let (c, _) = active(core).await?;
+    c.usage().await.ok().map(|u| u.bytes)
 }
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -240,6 +256,27 @@ impl Parking for NodeParking {
             .ok()??;
         hash.matches(&bytes).then(|| Bytes::from(bytes))
     }
+
+    async fn forget(&self, account: &AccountId, hash: &BlobHash) {
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        let Some((c, true)) = active(&core).await else {
+            return;
+        };
+        let Ok(m) = core.group.membership() else {
+            return;
+        };
+        let Some(sealer) = sealer(&core.blind.flows, &m, account.as_str()) else {
+            return;
+        };
+        if let Err(e) = ParkedBlobs::new(c, sealer, account.as_str().as_bytes())
+            .remove(hash.as_bytes())
+            .await
+        {
+            info!(%account, error = %e, "a parked blob stays until it expires");
+        }
+    }
 }
 
 struct Owner(Arc<Replication>);
@@ -269,22 +306,53 @@ impl Settle for Issuer {
     }
 }
 
-/// The draft a node mirrors: its index entry and its sealed body.
+/// The draft a node mirrors: its index entry, its sealed body, and the saving node's signature
+/// over the account, the id, the revision and the body's hash.
 #[derive(Serialize, Deserialize)]
 struct MirrorPayload {
     v: u8,
     entry: Vec<u8>,
     body: Vec<u8>,
+    by: PublicKey,
+    sig: Signature,
 }
 
-/// Reads a mirrored draft back: the entry must keep its form and name the record's id, revision
-/// and state, and a live entry's body must match its hash. Never panics.
-pub(crate) fn decode_mirror(m: &Mirrored) -> Option<(DraftEntry, Option<Bytes>)> {
+/// The saving node's signature on a mirrored tombstone.
+#[derive(Serialize, Deserialize)]
+struct MirrorProof {
+    v: u8,
+    by: PublicKey,
+    sig: Signature,
+}
+
+fn mirror_message(
+    account: &str,
+    id: &str,
+    revision: u64,
+    deleted: bool,
+    body: Option<[u8; 32]>,
+) -> Vec<u8> {
+    postcard::to_stdvec(&(account, id, revision, deleted, body)).expect("a mirror message encodes")
+}
+
+/// Reads a mirrored draft of `account` back: it must carry a valid signature of the node that
+/// saved it over the account, id, revision and body hash, the entry must keep its form and name
+/// the record's id, revision and state, and a live entry's body must match its hash. Returns the
+/// entry, its body and the signer, whose standing the caller checks. Never panics.
+pub(crate) fn decode_mirror(
+    m: &Mirrored,
+    account: &str,
+) -> Option<(DraftEntry, Option<Bytes>, PublicKey)> {
     if m.deleted {
-        return m
-            .payload
-            .is_empty()
-            .then(|| (DraftEntry::tombstone(&m.id, m.revision, 0), None));
+        let p: MirrorProof = match postcard::take_from_bytes(&m.payload) {
+            Ok((p, [])) => p,
+            _ => return None,
+        };
+        let msg = mirror_message(account, &m.id, m.revision, true, None);
+        if p.v != MIRROR_FORMAT || p.by.verify(MIRROR_CONTEXT, &msg, &p.sig).is_err() {
+            return None;
+        }
+        return Some((DraftEntry::tombstone(&m.id, m.revision, 0), None, p.by));
     }
     let p: MirrorPayload = match postcard::take_from_bytes(&m.payload) {
         Ok((p, [])) => p,
@@ -302,28 +370,46 @@ pub(crate) fn decode_mirror(m: &Mirrored) -> Option<(DraftEntry, Option<Bytes>)>
         && entry.revision == m.revision
         && entry.size == p.body.len() as u64
         && hash.matches(&p.body);
-    fits.then(|| (entry, Some(Bytes::from(p.body))))
+    let msg = mirror_message(account, &m.id, m.revision, false, entry.body);
+    let signed = p.by.verify(MIRROR_CONTEXT, &msg, &p.sig).is_ok();
+    (fits && signed).then(|| (entry, Some(Bytes::from(p.body)), p.by))
 }
 
 /// Runs the mirrored draft decoder over `bytes`, for the fuzz target. Never panics.
 pub fn fuzz_mirror(bytes: &[u8]) {
     for deleted in [false, true] {
-        let _ = decode_mirror(&Mirrored {
-            id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
-            revision: 1,
-            deleted,
-            payload: bytes.to_vec(),
-        });
+        let _ = decode_mirror(
+            &Mirrored {
+                id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+                revision: 1,
+                deleted,
+                payload: bytes.to_vec(),
+            },
+            "acct",
+        );
     }
 }
 
-fn encode_mirror(entry: &DraftEntry, body: &[u8]) -> Vec<u8> {
+fn encode_mirror(identity: &Identity, account: &str, entry: &DraftEntry, body: &[u8]) -> Vec<u8> {
+    let msg = mirror_message(account, &entry.id, entry.revision, false, entry.body);
     postcard::to_stdvec(&MirrorPayload {
         v: MIRROR_FORMAT,
         entry: serde_json::to_vec(entry).expect("an entry serializes"),
         body: body.to_vec(),
+        by: identity.public(),
+        sig: identity.sign(MIRROR_CONTEXT, &msg),
     })
     .expect("a mirror payload encodes")
+}
+
+fn encode_proof(identity: &Identity, account: &str, id: &str, revision: u64) -> Vec<u8> {
+    let msg = mirror_message(account, id, revision, true, None);
+    postcard::to_stdvec(&MirrorProof {
+        v: MIRROR_FORMAT,
+        by: identity.public(),
+        sig: identity.sign(MIRROR_CONTEXT, &msg),
+    })
+    .expect("a mirror proof encodes")
 }
 
 /// One look at the instance: parks what waits too long, collects answers, drains the outboxes
@@ -339,8 +425,10 @@ pub(crate) async fn tick(core: &Arc<Core>, ticks: u32) {
     };
     let Some((c, writes)) = active(core).await else {
         r.set_parking(None);
+        r.set_mirroring(false);
         return;
     };
+    r.set_mirroring(true);
     let wait = core
         .blind
         .flows
@@ -369,6 +457,9 @@ pub(crate) async fn tick(core: &Arc<Core>, ticks: u32) {
     if writes {
         write_snapshots(core, &c, &r, &m).await;
     }
+    if ticks.is_multiple_of(RESTORE_EVERY) {
+        core.blind.flows.recheck_snapshots();
+    }
     catch_up_from_snapshots(core, &c, &r, &m).await;
 }
 
@@ -380,11 +471,11 @@ async fn collect(
     m: &Membership,
     ticks: u32,
 ) {
-    let pending = r.pending();
-    let parked: BTreeSet<String> = pending
-        .iter()
-        .filter(|p| p.parked_at.is_some())
-        .map(|p| p.account.to_string())
+    let started = Timestamp(now(core));
+    let parked: BTreeSet<String> = r
+        .parked_accounts()
+        .into_iter()
+        .map(|a| a.to_string())
         .collect();
     if parked.is_empty() && !ticks.is_multiple_of(COLLECT_EVERY) {
         return;
@@ -392,12 +483,13 @@ async fn collect(
     let accounts: BTreeSet<String> = if parked.is_empty() {
         r.peers().readable().iter().map(|a| a.to_string()).collect()
     } else {
-        parked
+        parked.clone()
     };
     let sealers: Vec<(String, Sealer)> = accounts
-        .into_iter()
-        .filter_map(|a| sealer(&core.blind.flows, m, &a).map(|s| (a, s)))
+        .iter()
+        .filter_map(|a| sealer(&core.blind.flows, m, a).map(|s| (a.clone(), s)))
         .collect();
+    let every_parked = parked.iter().all(|a| sealers.iter().any(|(s, _)| s == a));
     if sealers.is_empty() {
         return;
     }
@@ -406,8 +498,15 @@ async fn collect(
     };
     let given: Vec<(&[u8], &Sealer)> = sealers.iter().map(|(a, s)| (a.as_bytes(), s)).collect();
     match replies.collect(&given, &Issuer(r.clone())).await {
-        Ok(done) if done.settled > 0 => info!(settled = done.settled, "parked commands settled"),
-        Ok(_) => {}
+        Ok(done) => {
+            let whole = done.left == 0 && done.settled + done.dropped < MAX_BATCH;
+            if every_parked && whole {
+                r.collected(started);
+            }
+            if done.settled > 0 {
+                info!(settled = done.settled, "parked commands settled");
+            }
+        }
         Err(e) => info!(error = %e, "collecting answers failed"),
     }
 }
@@ -500,7 +599,8 @@ async fn mirror_drafts(core: &Arc<Core>, c: &Arc<BlindClient>, m: &Membership) {
         };
         let mirror = DraftMirror::new(c.clone(), s, account.as_bytes());
         let saved = if k.entry.deleted {
-            mirror.remove(&id, k.entry.revision).await
+            let proof = encode_proof(&m.keys().identity, &account, &id, k.entry.revision);
+            mirror.remove_with(&id, k.entry.revision, &proof).await
         } else {
             let Ok(skein) = AccountId::new(account.clone()) else {
                 continue;
@@ -508,7 +608,7 @@ async fn mirror_drafts(core: &Arc<Core>, c: &Arc<BlindClient>, m: &Membership) {
             let Ok(body) = r.draft_body(&skein, &k.entry).await else {
                 continue;
             };
-            let payload = encode_mirror(&k.entry, &body);
+            let payload = encode_mirror(&m.keys().identity, &account, &k.entry, &body);
             if payload.len() > mirror.max_payload() {
                 info!(%account, size = payload.len(), "a draft too large to mirror");
                 lock(&core.blind.flows.mirrored).insert(id.clone(), k.entry.revision);
@@ -518,7 +618,15 @@ async fn mirror_drafts(core: &Arc<Core>, c: &Arc<BlindClient>, m: &Membership) {
         };
         match saved {
             Ok(_) => {
+                if k.entry.deleted
+                    && let Ok(skein) = AccountId::new(account.clone())
+                {
+                    let _ = r.mark_mirrored(&skein, &id, k.entry.revision).await;
+                }
                 lock(&core.blind.flows.mirrored).insert(id, k.entry.revision);
+            }
+            Err(e @ (ClientError::TooLarge | ClientError::Sealed)) => {
+                info!(%account, error = %e, "a draft could not be mirrored");
             }
             Err(e) => {
                 info!(%account, error = %e, "mirroring a draft failed");
@@ -561,12 +669,29 @@ async fn merge_drafts(
             }
         };
         let mut merged = 0u32;
+        let index: BTreeMap<String, DraftEntry> = r
+            .draft_entries(&skein)
+            .await
+            .map(|es| es.into_iter().map(|e| (e.id.clone(), e)).collect())
+            .unwrap_or_default();
         for mirrored in &restored.drafts {
-            let Some((entry, body)) = decode_mirror(mirrored) else {
+            if let Some(held) = index.get(&mirrored.id)
+                && held.deleted
+            {
+                if mirrored.deleted && mirrored.revision >= held.revision {
+                    let _ = r
+                        .mark_mirrored(&skein, &mirrored.id, mirrored.revision)
+                        .await;
+                } else if mirrored.revision < held.revision {
+                    lock(&core.blind.flows.mirrored).remove(&mirrored.id);
+                    continue;
+                }
+            }
+            let Some((entry, body, by)) = decode_mirror(mirrored, &account) else {
                 continue;
             };
             let revision = entry.revision;
-            match r.merge_mirrored(&skein, entry, body).await {
+            match r.merge_mirrored(&skein, entry, body, &by).await {
                 Ok(true) => merged += 1,
                 Ok(false) => {}
                 Err(e) => warn!(%account, error = %e, "a mirrored draft was refused"),
@@ -639,9 +764,28 @@ async fn write_snapshots(core: &Core, c: &Arc<BlindClient>, r: &Arc<Replication>
     }
 }
 
-/// On a node that follows an account: once per run, a replica that is empty or at least
-/// [`SNAPSHOT_GAP`] behind the instance's snapshot installs the snapshot before its peers'
-/// segments.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    LookAgain,
+    Caught,
+    Install,
+}
+
+/// What a follower whose replica is at `local` does with the instance's newest snapshot
+/// `latest`: none yet is looked at again on the next tick, one that is not [`SNAPSHOT_GAP`]
+/// ahead of a replica that holds anything waits for the next recheck, and the rest is installed.
+fn snapshot_verdict(latest: Option<u64>, local: u64) -> Verdict {
+    match latest {
+        None => Verdict::LookAgain,
+        Some(l) if l > local && (local == 0 || l - local >= SNAPSHOT_GAP) => Verdict::Install,
+        Some(_) => Verdict::Caught,
+    }
+}
+
+/// On a node that follows an account: a replica that is empty or at least [`SNAPSHOT_GAP`]
+/// behind the instance's snapshot installs the snapshot before its peers' segments. Each account
+/// is looked at again every [`RESTORE_EVERY`] ticks, after [`crate::Node::wake`], and on every
+/// tick while the instance holds no snapshot of it.
 async fn catch_up_from_snapshots(
     core: &Core,
     c: &Arc<BlindClient>,
@@ -672,10 +816,13 @@ async fn catch_up_from_snapshots(
             }
             Err(_) => continue,
         };
-        let behind = latest.is_some_and(|l| l > local && (local == 0 || l - local >= SNAPSHOT_GAP));
-        if !behind {
-            lock(&core.blind.flows.caught).insert(name);
-            continue;
+        match snapshot_verdict(latest, local) {
+            Verdict::LookAgain => continue,
+            Verdict::Caught => {
+                lock(&core.blind.flows.caught).insert(name);
+                continue;
+            }
+            Verdict::Install => {}
         }
         let read = match store.read(local.saturating_add(1)).await {
             Ok(Some((_, bytes))) => bytes,
@@ -890,45 +1037,123 @@ mod tests {
         }
     }
 
+    const ACCT: &str = "acct-1";
+
     #[test]
     fn a_mirrored_draft_comes_back_only_as_it_was_saved() {
+        let node = Identity::generate();
         let body = b"sealed body bytes";
-        let good = mirrored(encode_mirror(&entry(body), body));
-        let (back, got) = decode_mirror(&good).unwrap();
+        let good = mirrored(encode_mirror(&node, ACCT, &entry(body), body));
+        let (back, got, by) = decode_mirror(&good, ACCT).unwrap();
         assert_eq!(back, entry(body));
         assert_eq!(got.as_deref(), Some(&body[..]));
+        assert_eq!(by, node.public(), "the saving node is named");
 
         assert!(
-            decode_mirror(&mirrored(encode_mirror(&entry(body), b"another body"))).is_none(),
+            decode_mirror(
+                &mirrored(encode_mirror(&node, ACCT, &entry(body), b"another body")),
+                ACCT
+            )
+            .is_none(),
             "a body that does not match its entry"
         );
         let mut moved = good.clone();
         moved.id = "01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
-        assert!(decode_mirror(&moved).is_none(), "another draft's record");
+        assert!(
+            decode_mirror(&moved, ACCT).is_none(),
+            "another draft's record"
+        );
         let mut older = good.clone();
         older.revision = 6;
-        assert!(decode_mirror(&older).is_none(), "another revision's record");
+        assert!(
+            decode_mirror(&older, ACCT).is_none(),
+            "another revision's record"
+        );
         let mut sending = entry(body);
         sending.sending = Some(ID.into());
         assert!(
-            decode_mirror(&mirrored(encode_mirror(&sending, body))).is_none(),
+            decode_mirror(&mirrored(encode_mirror(&node, ACCT, &sending, body)), ACCT).is_none(),
             "a draft behind a send never comes back from the instance"
         );
         let mut trailing = good.payload.clone();
         trailing.push(0);
-        assert!(decode_mirror(&mirrored(trailing)).is_none());
+        assert!(decode_mirror(&mirrored(trailing), ACCT).is_none());
         let stone = Mirrored {
+            deleted: true,
+            payload: encode_proof(&node, ACCT, ID, 7),
+            ..good.clone()
+        };
+        let (t, none, by) = decode_mirror(&stone, ACCT).unwrap();
+        assert!(t.deleted && none.is_none() && by == node.public());
+        let loaded = Mirrored {
+            deleted: true,
+            ..good.clone()
+        };
+        assert!(
+            decode_mirror(&loaded, ACCT).is_none(),
+            "a tombstone with a body"
+        );
+    }
+
+    #[test]
+    fn vuln_a_mirrored_draft_without_its_savers_signature_is_refused() {
+        let node = Identity::generate();
+        let body = b"sealed body bytes";
+        let good = mirrored(encode_mirror(&node, ACCT, &entry(body), body));
+        assert!(
+            decode_mirror(&good, "acct-2").is_none(),
+            "signed for another account"
+        );
+        let mut p: MirrorPayload = postcard::from_bytes(&good.payload).unwrap();
+        p.by = Identity::generate().public();
+        assert!(
+            decode_mirror(&mirrored(postcard::to_stdvec(&p).unwrap()), ACCT).is_none(),
+            "another node's name on this node's signature"
+        );
+        let unsigned = Mirrored {
             deleted: true,
             payload: Vec::new(),
             ..good.clone()
         };
-        let (t, none) = decode_mirror(&stone).unwrap();
-        assert!(t.deleted && none.is_none());
-        let loaded = Mirrored {
+        assert!(
+            decode_mirror(&unsigned, ACCT).is_none(),
+            "an unsigned tombstone deletes nothing"
+        );
+        let stone = Mirrored {
             deleted: true,
-            ..good
+            payload: encode_proof(&node, ACCT, ID, 6),
+            ..good.clone()
         };
-        assert!(decode_mirror(&loaded).is_none(), "a tombstone with a body");
+        assert!(
+            decode_mirror(&stone, ACCT).is_none(),
+            "a tombstone signed for another revision"
+        );
+        let mut v1 = p;
+        v1.by = node.public();
+        v1.v = 1;
+        assert!(decode_mirror(&mirrored(postcard::to_stdvec(&v1).unwrap()), ACCT).is_none());
+    }
+
+    #[test]
+    fn a_follower_looks_at_snapshots_again_until_one_is_worth_installing() {
+        assert_eq!(
+            snapshot_verdict(None, 0),
+            Verdict::LookAgain,
+            "a device paired before the leader wrote its first snapshot keeps looking"
+        );
+        assert_eq!(snapshot_verdict(Some(5), 0), Verdict::Install);
+        assert_eq!(snapshot_verdict(Some(300), 10), Verdict::Install);
+        assert_eq!(snapshot_verdict(Some(265), 10), Verdict::Caught);
+        assert_eq!(snapshot_verdict(Some(10), 10), Verdict::Caught);
+        assert_eq!(snapshot_verdict(Some(3), 10), Verdict::Caught);
+
+        let flows = Flows::default();
+        lock(&flows.caught).insert("acct".into());
+        flows.recheck_snapshots();
+        assert!(
+            lock(&flows.caught).is_empty(),
+            "after a wake or every few ticks, a running node that fell behind looks again"
+        );
     }
 
     proptest! {

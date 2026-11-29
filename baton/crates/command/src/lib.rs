@@ -432,16 +432,60 @@ impl CommandResult {
         outcome: &Outcome,
         at: Timestamp,
     ) -> Result<Self, CommandError> {
-        let mut body = ResultBody {
-            v: VERSION,
-            command: command.id,
-            group: command.group.clone(),
-            resource: command.resource.clone(),
-            epoch: command.epoch,
-            by: identity.public(),
-            at,
-            outcome: Vec::new(),
-        };
+        Self::sign_body(
+            identity,
+            ResultBody {
+                v: VERSION,
+                command: command.id,
+                group: command.group.clone(),
+                resource: command.resource.clone(),
+                epoch: command.epoch,
+                by: identity.public(),
+                at,
+                outcome: Vec::new(),
+            },
+            data_key,
+            outcome,
+        )
+    }
+
+    /// The leaseholder `identity` refuses `command`, which did not pass [`Command::check`]: a
+    /// [`Outcome::Failed`] with `reason`, sealed under `data_key` (the key of the command's epoch)
+    /// and signed like any result, so the issuer checks it with [`CommandResult::check`] and
+    /// takes a refusal only from a node that may lead the resource.
+    pub fn refuse(
+        identity: &Identity,
+        command: &Command,
+        data_key: &Key,
+        reason: &str,
+        at: Timestamp,
+    ) -> Result<Self, CommandError> {
+        let b = &command.body;
+        Self::sign_body(
+            identity,
+            ResultBody {
+                v: VERSION,
+                command: b.id,
+                group: b.group.clone(),
+                resource: b.resource.clone(),
+                epoch: b.epoch,
+                by: identity.public(),
+                at,
+                outcome: Vec::new(),
+            },
+            data_key,
+            &Outcome::Failed {
+                reason: reason.to_owned(),
+            },
+        )
+    }
+
+    fn sign_body(
+        identity: &Identity,
+        mut body: ResultBody,
+        data_key: &Key,
+        outcome: &Outcome,
+    ) -> Result<Self, CommandError> {
         let plain = postcard::to_stdvec(outcome).expect("an outcome serializes");
         body.outcome = baton_seal::seal(
             data_key,

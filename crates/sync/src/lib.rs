@@ -133,7 +133,8 @@ pub struct Pending {
 /// Guarantees an implementation must give: `park` returns `Ok` only once the command (and its
 /// blob, when it carries one) is stored where every node that may lead the account finds it,
 /// sealed so nobody else opens it; parking the same command again is harmless (the owner runs
-/// it once per queue id). `parked_blob` returns only bytes whose hash is `hash`.
+/// it once per queue id). `parked_blob` returns only bytes whose hash is `hash`. `forget` is best
+/// effort: a blob it could not remove expires with its command.
 #[async_trait]
 pub trait Parking: Send + Sync {
     /// Parks `command` (the signed, sealed `baton-command` this node issued with the queue id
@@ -148,6 +149,10 @@ pub trait Parking: Send + Sync {
 
     /// The blob `hash` an issuer parked with a command of `account`, when the instance holds it.
     async fn parked_blob(&self, account: &AccountId, hash: &BlobHash) -> Option<bytes::Bytes>;
+
+    /// Removes the blob `hash` this node parked for `account` once no command of its outbox
+    /// carries it any more, so it stops counting toward the instance's quota.
+    async fn forget(&self, account: &AccountId, hash: &BlobHash);
 }
 
 /// What the node tells replication about itself. Every method is cheap and never blocks on the

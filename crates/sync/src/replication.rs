@@ -78,7 +78,10 @@ impl Default for Config {
 ///   log; commands are run only for accounts this node leads.
 /// - A command issued here stays in the outbox (at most [`MAX_OUTBOX`]) until a valid signed
 ///   result arrives, the owner refuses it, or it expires; it reaches Skein's queue at most once
-///   per queue id, and a redelivery is answered from the owner's record.
+///   per queue id, and a redelivery is answered from the owner's record. A command that was ever
+///   parked never settles as expired: past its expiry it waits for a collect of the answers
+///   through the instance that started after the owner could still run it, or
+///   a grace of one command lifetime, and then settles [`Settled::Uncertain`].
 pub struct Replication {
     tenant: TenantId,
     membership: Arc<Membership>,
@@ -105,6 +108,8 @@ pub struct Replication {
     parking: RwLock<Option<(Arc<dyn crate::Parking>, Duration)>>,
     parked: Mutex<BTreeMap<String, parking::ParkState>>,
     parking_now: tokio::sync::Mutex<()>,
+    collected: std::sync::atomic::AtomicI64,
+    mirroring: std::sync::atomic::AtomicBool,
     #[cfg(feature = "testing")]
     mute: std::sync::atomic::AtomicBool,
     #[cfg(feature = "testing")]
@@ -270,6 +275,8 @@ impl Replication {
             parking: RwLock::new(None),
             parked: Mutex::new(BTreeMap::new()),
             parking_now: tokio::sync::Mutex::new(()),
+            collected: std::sync::atomic::AtomicI64::new(i64::MIN),
+            mirroring: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "testing")]
             mute: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "testing")]
@@ -1211,7 +1218,19 @@ impl Replication {
                 )
                 .await;
         }
+        let parked = self.was_parked(&entry.queue);
         self.forget_parked(&entry.queue).await;
+        if parked
+            && let Some(hash) = entry.blob
+            && let Ok(account) = AccountId::new(entry.account.clone())
+        {
+            let hash = BlobHash::from_bytes(hash);
+            if !self.outbox_holds(&account, &hash)
+                && let Some((parking, _)) = self.parking_hook()
+            {
+                parking.forget(&account, &hash).await;
+            }
+        }
         if self.draft_settled(&entry.queue, settled.as_ref()).await {
             return;
         }
@@ -1243,9 +1262,18 @@ impl Replication {
     async fn deliver(&self, entry: &OutboxEntry) -> Delivery {
         let now = (self.now)();
         if now.0 > entry.expires_at {
-            return Delivery::Settled(Settled::Failed {
-                reason: "expired".into(),
-            });
+            if !self.was_parked(&entry.queue) {
+                return Delivery::Settled(Settled::Failed {
+                    reason: "expired".into(),
+                });
+            }
+            let answers_in = entry.expires_at.saturating_add(baton_command::MAX_SKEW_MS);
+            let collected = self.collected.load(std::sync::atomic::Ordering::SeqCst);
+            let grace = entry.expires_at.saturating_add(parking::PARKED_GRACE_MS);
+            if collected >= answers_in || now.0 > grace {
+                return Delivery::Settled(Settled::Uncertain);
+            }
+            return Delivery::Keep;
         }
         let Ok(account) = AccountId::new(entry.account.clone()) else {
             return Delivery::Keep;

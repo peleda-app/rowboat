@@ -1164,6 +1164,11 @@ impl Node {
         self.core.blind.flows.mirrored_revision(id)
     }
 
+    /// The bytes the blind sync instance charges this node's group for, when it answers.
+    pub async fn blind_bytes_for_tests(&self) -> Option<u64> {
+        crate::blind::flows::used_bytes(&self.core).await
+    }
+
     /// The sequence number of the last journal snapshot of `account` this node wrote.
     pub fn snapshot_for_tests(&self, account: &rowboat_api::AccountId) -> Option<u64> {
         self.core.blind.flows.snapshot_of(account.as_str())

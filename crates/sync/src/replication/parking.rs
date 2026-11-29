@@ -4,6 +4,13 @@ use crate::{Parking, Pending};
 
 const PARKED: &str = "rowboat/parked";
 
+/// The shortest wait before a parked command with no answer is parked again (its answer or the
+/// outbox message may have been lost).
+pub(crate) const REPARK_MIN_MS: i64 = 60 * 60 * 1000;
+/// How long past its expiry a command that was parked waits for a collect before it settles
+/// [`Settled::Uncertain`] without one.
+pub(crate) const PARKED_GRACE_MS: i64 = crate::commands::COMMAND_TTL_MS;
+
 /// Where a command of the outbox stands with the blind sync instance, at `{PARKED}/{queue}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ParkState {
@@ -19,6 +26,32 @@ impl Replication {
     /// `None` stops parking. Commands already parked stay where they are.
     pub fn set_parking(&self, parking: Option<(Arc<dyn Parking>, Duration)>) {
         *self.parking.write().expect("parking lock") = parking;
+    }
+
+    /// Records that a collect of the answers through the instance that started at `at` read every
+    /// account of [`Replication::parked_accounts`]. A command that was parked and expired
+    /// settles [`Settled::Uncertain`] only after such a collect (or a command lifetime past its
+    /// expiry), never as expired, since the owner may have run it.
+    pub fn collected(&self, at: Timestamp) {
+        self.collected
+            .fetch_max(at.0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The accounts with a command in the outbox that is or was parked, expired ones included:
+    /// the accounts whose answers a collect must read before [`Replication::collected`].
+    pub fn parked_accounts(&self) -> BTreeSet<AccountId> {
+        let parked = self.parked.lock().expect("parked lock").clone();
+        self.outbox
+            .lock()
+            .expect("outbox lock")
+            .values()
+            .filter(|e| parked.contains_key(&e.queue))
+            .filter_map(|e| AccountId::new(e.account.clone()).ok())
+            .collect()
+    }
+
+    pub(super) fn was_parked(&self, queue: &str) -> bool {
+        self.parked.lock().expect("parked lock").contains_key(queue)
     }
 
     pub(super) fn parking_hook(&self) -> Option<(Arc<dyn Parking>, Duration)> {
@@ -127,7 +160,8 @@ impl Replication {
     }
 
     /// Parks every command of the outbox that no owner answered for the configured wait and that
-    /// is not parked yet: not draft saves (drafts reach the instance on their own), not commands
+    /// is not parked yet, and parks again one that waited parked with no answer for the wait and
+    /// at least [`REPARK_MIN_MS`] (its outbox message or its answer may be lost): not draft saves (drafts reach the instance on their own), not commands
     /// for an account this node leads, not expired ones. A command whose blob is gone from this
     /// node is not parked. Returns how many were parked now.
     pub async fn park_due(&self) -> usize {
@@ -160,14 +194,15 @@ impl Replication {
                 .expect("parked lock")
                 .get(&entry.queue)
                 .copied();
-            if state.is_some_and(|s| s.parked) {
-                continue;
-            }
             let Ok(command) = baton_command::Command::decode(&entry.command) else {
                 continue;
             };
-            let since = state.map_or(command.issued_at().0, |s| s.at);
-            if now.saturating_sub(since) < wait {
+            let (since, due) = match state {
+                Some(s) if s.parked => (s.at, wait.max(REPARK_MIN_MS)),
+                Some(s) => (s.at, wait),
+                None => (command.issued_at().0, wait),
+            };
+            if now.saturating_sub(since) < due {
                 continue;
             }
             let Ok(account) = AccountId::new(entry.account.clone()) else {
@@ -218,16 +253,33 @@ impl Replication {
 
     /// The owner's answer to a parked command (`command`, the issuer's signed and sealed
     /// `baton-command`), run through this node's command path exactly like one delivered over
-    /// the link: a signed result or a refusal, encoded for the issuer's
+    /// the link: a signed result, a refusal signed as a failed result, encoded for the issuer's
     /// [`Replication::settle_parked`]; `None` when this node does not lead the account, its log
-    /// must catch up or its storage failed, and the command stays parked.
+    /// must catch up, its storage failed, or it cannot sign a refusal (a command that does not
+    /// decode or whose epoch's key it lacks), and the command stays parked.
     pub async fn answer_parked(&self, command: &[u8]) -> Option<Vec<u8>> {
         if command.len() > MAX_FRAME {
             return None;
         }
         match self.handle(command).await {
-            m @ (CmdMsg::Result { .. } | CmdMsg::Refused { .. }) => {
-                Some(rowboat_group::wire::encode(&m))
+            m @ CmdMsg::Result { .. } => Some(rowboat_group::wire::encode(&m)),
+            CmdMsg::Refused { reason } => {
+                let command = baton_command::Command::decode(command).ok()?;
+                let keys = self
+                    .membership
+                    .resource_keys(command.resource(), command.epoch())
+                    .ok()?;
+                let refusal = CommandResult::refuse(
+                    &self.membership.keys().identity,
+                    &command,
+                    &keys.data,
+                    &reason,
+                    (self.now)(),
+                )
+                .ok()?;
+                Some(rowboat_group::wire::encode(&CmdMsg::Result {
+                    bytes: refusal.encode(),
+                }))
             }
             _ => None,
         }
@@ -236,8 +288,9 @@ impl Replication {
     /// Settles the command this node issued with `queue` for `account` with `reply`, an answer
     /// that came back through the blind sync instance. Returns whether the answer was taken:
     /// always, since answers arrive more than once and one that does not decode, names another
-    /// account or settles nothing stays useless. A result that does not verify leaves the
-    /// command in the outbox and parks it again after the wait.
+    /// account or settles nothing stays useless. Only a signed result settles: a bare refusal is
+    /// ignored, since anyone holding the account's key can write into the reply box. A result
+    /// that does not verify leaves the command in the outbox and parks it again after the wait.
     pub async fn settle_parked(&self, account: &AccountId, queue: &str, reply: &[u8]) -> bool {
         let _guard = self.flushing.lock().await;
         let entry = self.outbox.lock().expect("outbox lock").get(queue).cloned();
@@ -253,7 +306,7 @@ impl Replication {
         ) else {
             return true;
         };
-        if !matches!(msg, CmdMsg::Result { .. } | CmdMsg::Refused { .. }) {
+        if !matches!(msg, CmdMsg::Result { .. }) {
             return true;
         }
         match self.settle(&command, Some(msg)) {

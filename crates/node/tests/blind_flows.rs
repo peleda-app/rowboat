@@ -331,6 +331,72 @@ async fn a_send_parked_while_the_owner_is_offline_runs_once_when_it_is_back() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_parked_send_frees_its_blob_on_the_instance_once_it_settles() {
+    log();
+    let mut t = two().await;
+    sent_mailbox(&t.phone, &t.account).await;
+    t.memory
+        .hub()
+        .partition(&[&[key(&t.desktop)], &[key(&t.phone)]]);
+    t.desktop.node.kill_for_tests().await;
+    let phone_api = t.phone.node.api();
+    let before = t.phone.node.blind_bytes_for_tests().await.unwrap();
+    let text: String = (0..300_000u32)
+        .map(|i| char::from(b'a' + (i.wrapping_mul(7919) % 26) as u8))
+        .collect();
+    let sent = phone_api
+        .send(draft(&t.account, "Large", &text))
+        .await
+        .unwrap();
+    until("the phone to park the send", || async {
+        phone_api
+            .outbox_holds()
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.command == sent.command && h.parked_at.is_some())
+    })
+    .await;
+    let parked = t.phone.node.blind_bytes_for_tests().await.unwrap();
+    assert!(
+        parked >= before + 300_000,
+        "the message waits on the instance"
+    );
+
+    let desktop = reopen_as_with_blind(
+        &t.desktop.dir,
+        &t.desktop.keystore,
+        &t.desktop_spec,
+        t.blind.clone(),
+    )
+    .await
+    .unwrap();
+    let old = std::mem::replace(&mut t.desktop.node, desktop);
+    drop(old);
+    until("the owner back to run the parked send", || async {
+        !t.fakes.sender().deliveries().is_empty()
+    })
+    .await;
+    until("the phone's outbox to empty", || async {
+        phone_api
+            .outbox_holds()
+            .await
+            .unwrap()
+            .iter()
+            .all(|h| h.command != sent.command)
+    })
+    .await;
+    until("the parked message to leave the instance", || async {
+        t.phone
+            .node
+            .blind_bytes_for_tests()
+            .await
+            .is_some_and(|now| now + 250_000 <= parked)
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_draft_typed_while_the_owner_is_away_reaches_its_index() {
     log();
     let mut t = two().await;

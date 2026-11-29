@@ -33,6 +33,9 @@ const FRAMING: usize = 64;
 /// The most drafts one restore reads.
 pub const MAX_RESTORE: usize = 4096;
 
+/// The largest payload a tombstone carries (the caller's proof of who deleted the draft).
+pub const MAX_TOMBSTONE_PAYLOAD: usize = 256;
+
 #[derive(Serialize, Deserialize)]
 struct Stored {
     v: u8,
@@ -52,7 +55,8 @@ pub struct Mirrored {
     pub revision: u64,
     /// Whether this revision is a tombstone (deleted or sent).
     pub deleted: bool,
-    /// The caller's payload (the draft entry and its sealed body), empty for a tombstone.
+    /// The caller's payload: the draft entry and its sealed body, or for a tombstone at most
+    /// [`MAX_TOMBSTONE_PAYLOAD`] bytes (empty from [`DraftMirror::remove`]).
     pub payload: Vec<u8>,
 }
 
@@ -170,13 +174,27 @@ impl DraftMirror {
 
     /// Saves a tombstone at `revision`: the draft was deleted or sent.
     pub async fn remove(&self, id: &str, revision: u64) -> Result<Saved, ClientError> {
+        self.remove_with(id, revision, &[]).await
+    }
+
+    /// [`DraftMirror::remove`] carrying `proof`, at most [`MAX_TOMBSTONE_PAYLOAD`] bytes
+    /// ([`ClientError::TooLarge`] above).
+    pub async fn remove_with(
+        &self,
+        id: &str,
+        revision: u64,
+        proof: &[u8],
+    ) -> Result<Saved, ClientError> {
+        if proof.len() > MAX_TOMBSTONE_PAYLOAD {
+            return Err(ClientError::TooLarge);
+        }
         self.put(Stored {
             v: FORMAT,
             scope: self.scope.clone(),
             id: id.to_owned(),
             revision,
             deleted: true,
-            payload: Vec::new(),
+            payload: proof.to_vec(),
         })
         .await
     }
@@ -187,7 +205,7 @@ impl DraftMirror {
         if s.v != FORMAT || s.scope != self.scope || s.revision != rev {
             return None;
         }
-        if s.deleted && !s.payload.is_empty() {
+        if s.deleted && s.payload.len() > MAX_TOMBSTONE_PAYLOAD {
             return None;
         }
         Some(Mirrored {

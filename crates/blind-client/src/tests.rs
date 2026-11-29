@@ -418,6 +418,29 @@ async fn a_draft_typed_while_the_owner_is_away_waits_for_it() {
         .unwrap()
         .unwrap();
     assert!(got.deleted && got.payload.is_empty() && got.revision == 13);
+    assert_eq!(
+        laptop
+            .remove_with("01J0000000000000000000DRFT", 14, b"who deleted it")
+            .await,
+        Ok(Saved::Stored)
+    );
+    let got = phone
+        .get("01J0000000000000000000DRFT")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(got.deleted && got.payload == b"who deleted it" && got.revision == 14);
+    assert_eq!(
+        laptop
+            .remove_with(
+                "01J0000000000000000000DRFT",
+                15,
+                &[0; crate::drafts::MAX_TOMBSTONE_PAYLOAD + 1]
+            )
+            .await,
+        Err(ClientError::TooLarge),
+        "a tombstone never carries a draft"
+    );
     let other = DraftMirror::new(w.client(&w.laptop).await, account_key(), b"acct-2");
     assert!(
         other.restore().await.unwrap().drafts.is_empty(),

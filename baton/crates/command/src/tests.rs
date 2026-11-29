@@ -333,6 +333,39 @@ fn results_must_come_from_a_node_that_may_lead_and_answer_this_command() {
 }
 
 #[test]
+fn a_refusal_is_signed_like_a_result_and_only_a_lead_may_give_one() {
+    let w = w();
+    let r = res();
+    let c = Command::issue(&w.alice_phone, &w.log, flag(&w.key, &r, b"x"), T, 60_000).unwrap();
+    let refusal = CommandResult::refuse(&w.server, &c, &w.key, "expired", T).unwrap();
+    let back = CommandResult::decode(&refusal.encode()).unwrap();
+    assert_eq!(back.command(), c.id());
+    assert_eq!(
+        back.check(&c, &w.log, &w.key, T).unwrap(),
+        Outcome::Failed {
+            reason: "expired".into()
+        }
+    );
+    let forged = CommandResult::refuse(&w.alice_phone, &c, &w.key, "expired", T).unwrap();
+    assert_eq!(
+        forged.check(&c, &w.log, &w.key, T).unwrap_err(),
+        CommandError::NotAuthorized,
+        "a reader holding the key cannot refuse in the leader's name"
+    );
+    let other = Command::issue(&w.alice_phone, &w.log, flag(&w.key, &r, b"y"), T, 60_000).unwrap();
+    assert!(matches!(
+        refusal.check(&other, &w.log, &w.key, T),
+        Err(CommandError::Invalid(_))
+    ));
+    assert_eq!(
+        refusal
+            .check(&c, &w.log, &Key::generate().unwrap(), T)
+            .unwrap_err(),
+        CommandError::Sealed
+    );
+}
+
+#[test]
 fn arguments_are_bounded() {
     let w = w();
     let r = res();

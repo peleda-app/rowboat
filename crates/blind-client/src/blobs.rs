@@ -51,7 +51,8 @@ struct Chunk {
 /// keys, the scope and the blob's hash; [`ParkedBlobs::get`] returns bytes only when the manifest
 /// and every chunk open in order and the whole matches the hash and length, `None` when the
 /// instance holds no manifest under any epoch the sealer holds, [`ClientError::Sealed`] or
-/// [`ClientError::Stale`] (a chunk missing) otherwise. A put is idempotent per hash.
+/// [`ClientError::Stale`] (a chunk missing) otherwise. A put is idempotent per hash;
+/// [`ParkedBlobs::remove`] frees the blob's records once no command needs it.
 pub struct ParkedBlobs {
     client: Arc<BlindClient>,
     sealer: Sealer,
@@ -144,6 +145,52 @@ impl ParkedBlobs {
         let sealed = self.sealer.seal(MANIFEST_PURPOSE, &key, &plain);
         self.put_once(key, ttl_ms, sealed).await?;
         Ok(hash)
+    }
+
+    /// Removes the blob `hash` under every epoch the sealer holds: the manifest first, so a
+    /// reader never sees a blob with chunks missing, then its chunks. Nothing to remove is not an
+    /// error; a manifest that does not open is removed without its chunks, which expire with
+    /// their command.
+    pub async fn remove(&self, hash: &[u8; 32]) -> Result<(), ClientError> {
+        let max_chunks = MAX_BLOB.div_ceil(self.chunk_size()).max(1) as u64;
+        for epoch in self.sealer.epochs() {
+            let Some(key) = self.sealer.key_at(epoch, MANIFEST, &self.name(hash, None)) else {
+                continue;
+            };
+            let Some(r) = self.client.get(Kind::Draft, key).await? else {
+                continue;
+            };
+            let chunks = self
+                .sealer
+                .open(MANIFEST_PURPOSE, &key, &r.bytes)
+                .ok()
+                .and_then(|plain| decode_exact::<Manifest>(&plain))
+                .filter(|m| {
+                    m.v == FORMAT
+                        && m.scope == self.scope
+                        && m.hash == *hash
+                        && u64::from(m.chunks) <= max_chunks
+                })
+                .map_or(0, |m| m.chunks);
+            self.delete_once(key, r.rev).await?;
+            for index in 0..chunks {
+                let Some(key) = self
+                    .sealer
+                    .key_at(epoch, CHUNK, &self.name(hash, Some(index)))
+                else {
+                    continue;
+                };
+                self.delete_once(key, REVISION).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_once(&self, key: [u8; 32], rev: u64) -> Result<(), ClientError> {
+        match self.client.delete(Kind::Draft, key, rev + 1).await {
+            Ok(()) | Err(ClientError::Refused(BlindError::Conflict)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// The blob whose BLAKE3 hash is `hash`, if the instance holds it under any epoch the sealer

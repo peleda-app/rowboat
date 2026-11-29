@@ -2,7 +2,8 @@ use super::*;
 
 use crate::drafts::{
     DRAFT_BYTES, DRAFT_LOCAL, DRAFT_TTL_MS, DRAFTS, DRAFTS_PROTOCOL, DraftEntry, DraftsMsg, FORMAT,
-    LocalDraft, MAX_ENTRIES, MAX_INDEX_FRAME, Summary, TOMBSTONE_TTL_MS, decode_msg,
+    LocalDraft, MAX_ENTRIES, MAX_INDEX_FRAME, MIRRORED_TOMBSTONE_MS, Summary, TOMBSTONE_TTL_MS,
+    decode_msg,
 };
 
 pub(super) enum Apply {
@@ -19,11 +20,57 @@ fn bytes_path(account: &AccountId, hash: &BlobHash) -> String {
     format!("{DRAFT_BYTES}/{account}/{}", hash.to_hex())
 }
 
+fn mirrored_path(account: &AccountId, id: &str) -> Option<String> {
+    (!id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| format!("{DRAFTS_MIRRORED}/{account}/{id}"))
+}
+
 fn local_path(id: &str) -> String {
     format!("{DRAFT_LOCAL}/{id}")
 }
 
+const DRAFTS_MIRRORED: &str = "rowboat/drafts-mirrored";
+
 impl Replication {
+    /// Says whether this node's drafts are mirrored to a blind sync instance the group's log
+    /// certifies (reachable or not). While they are, the owner keeps a tombstone past
+    /// [`TOMBSTONE_TTL_MS`] until [`Replication::mark_mirrored`] says the instance holds it, at
+    /// most [`MIRRORED_TOMBSTONE_MS`], so an older revision the instance still
+    /// holds never brings the deleted draft back.
+    pub fn set_mirroring(&self, on: bool) {
+        self.mirroring
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Records that the blind sync instance holds the tombstone of the draft `id` of `account`
+    /// at `revision` or above. Kept only on the owner and only for a tombstone its index holds at
+    /// or below `revision`; only the highest revision is kept, and the record goes with the
+    /// tombstone. [`SyncError::Malformed`] for an id that is not a draft id.
+    pub async fn mark_mirrored(
+        &self,
+        account: &AccountId,
+        id: &str,
+        revision: u64,
+    ) -> Result<(), SyncError> {
+        let path = mirrored_path(account, id).ok_or(SyncError::Malformed)?;
+        if !self.host.leads(account)
+            || !self
+                .read_json::<DraftEntry>(&index_path(account, id))
+                .await
+                .is_some_and(|e| e.deleted && e.revision <= revision)
+        {
+            return Ok(());
+        }
+        if self
+            .read_json::<u64>(&path)
+            .await
+            .is_some_and(|held| held >= revision)
+        {
+            return Ok(());
+        }
+        self.write_json(&path, &revision).await
+    }
+
     async fn read_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Option<T> {
         let (bytes, _) = self.local.control.get(&self.tenant, path).await.ok()??;
         serde_json::from_slice(&bytes).ok()
@@ -314,6 +361,13 @@ impl Replication {
                     .control
                     .delete(&self.tenant, &index_path(account, &t.id), Expect::Any)
                     .await;
+                if let Some(p) = mirrored_path(account, &t.id) {
+                    let _ = self
+                        .local
+                        .control
+                        .delete(&self.tenant, &p, Expect::Any)
+                        .await;
+                }
             }
         }
         info!(%account, "a draft was saved");
@@ -377,23 +431,37 @@ impl Replication {
     }
 
     /// Merges a draft revision restored from the blind sync instance into the index of
-    /// `account`, which this node leads: `entry` with its sealed `body` (none for a tombstone).
-    /// The owner's rules decide as for a save from another node: a revision at or below the
-    /// index's is stale, a draft the index deleted stays deleted (the tombstone wins), a body that
-    /// does not open under the account's key or does not match its entry is refused, and a
-    /// tombstone of a draft the index does not hold is skipped. Returns whether the index
-    /// changed. [`SyncError::NotHere`] on a node that does not lead the account.
+    /// `account`, which this node leads: `entry` with its sealed `body` (none for a tombstone),
+    /// saved by the node `by`, whose signature the caller checked. `by` must count in the group
+    /// log and hold the `mail-draft` command capability on the account, as for a save sent as a
+    /// command ([`SyncError::NotAuthorized`] otherwise). Then the owner's rules decide as for a
+    /// save from another node: a revision at or below the index's is stale, a draft the index
+    /// deleted stays deleted (the tombstone wins), a body that does not open under the account's
+    /// key or does not match its entry is refused, and a tombstone of a draft the index does not
+    /// hold is skipped. Returns whether the index changed. [`SyncError::NotHere`] on a node that
+    /// does not lead the account.
     pub async fn merge_mirrored(
         &self,
         account: &AccountId,
         entry: DraftEntry,
         body: Option<Bytes>,
+        by: &PublicKey,
     ) -> Result<bool, SyncError> {
         if !self.host.leads(account) {
             return Err(SyncError::NotHere);
         }
         if !entry.well_formed() {
             return Err(SyncError::Malformed);
+        }
+        let resource = account_resource(account.as_str()).ok_or(SyncError::Malformed)?;
+        let class = Capability::Command(rowboat_api::CommandClass::Draft.as_str().to_owned());
+        let now = (self.now)();
+        let allowed = self.membership.with_log(|l| {
+            let state = l.state();
+            state.may(by, &resource, &class, state.last_at().max(now))
+        });
+        if !allowed {
+            return Err(SyncError::NotAuthorized);
         }
         let held = self
             .draft_entries(account)
@@ -705,9 +773,12 @@ impl Replication {
     }
 
     /// Deletes the tombstones of the accounts this node leads that are older than
-    /// [`TOMBSTONE_TTL_MS`]. Returns how many went.
+    /// [`TOMBSTONE_TTL_MS`]; while drafts are mirrored, only once the instance holds the
+    /// tombstone's revision or a newer one, or after [`MIRRORED_TOMBSTONE_MS`]. Returns how many
+    /// went.
     pub(super) async fn prune_drafts(&self) -> usize {
         let now = (self.now)().0;
+        let mirroring = self.mirroring.load(std::sync::atomic::Ordering::SeqCst);
         let mut removed = 0;
         for account in self.peers.readable() {
             if !self.host.leads(&account) {
@@ -717,16 +788,35 @@ impl Replication {
                 continue;
             };
             for e in entries {
-                if e.deleted
-                    && now.saturating_sub(e.updated_at) > TOMBSTONE_TTL_MS
-                    && self
-                        .local
-                        .control
-                        .delete(&self.tenant, &index_path(&account, &e.id), Expect::Any)
-                        .await
-                        .is_ok()
+                let age = now.saturating_sub(e.updated_at);
+                if !e.deleted || age <= TOMBSTONE_TTL_MS {
+                    continue;
+                }
+                let record = mirrored_path(&account, &e.id);
+                if mirroring && age <= MIRRORED_TOMBSTONE_MS {
+                    let held = match &record {
+                        Some(p) => self.read_json::<u64>(p).await,
+                        None => None,
+                    };
+                    if held.is_none_or(|h| h < e.revision) {
+                        continue;
+                    }
+                }
+                if self
+                    .local
+                    .control
+                    .delete(&self.tenant, &index_path(&account, &e.id), Expect::Any)
+                    .await
+                    .is_ok()
                 {
                     removed += 1;
+                    if let Some(p) = record {
+                        let _ = self
+                            .local
+                            .control
+                            .delete(&self.tenant, &p, Expect::Any)
+                            .await;
+                    }
                 }
             }
         }

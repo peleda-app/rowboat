@@ -91,3 +91,41 @@ async fn a_chunk_swapped_or_dropped_by_the_instance_is_caught() {
         "missing chunk"
     );
 }
+
+#[tokio::test]
+async fn a_removed_blob_is_gone_and_frees_its_bytes() {
+    let w = world_with(4096).await;
+    let c = w.client(&w.phone).await;
+    let issuer = ParkedBlobs::new(c.clone(), account_key(), b"acct-1");
+    let before = c.usage().await.unwrap().bytes;
+    let message: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+    let hash = issuer.put(&message, DAY as u64).await.unwrap();
+    let kept = issuer.put(b"another send", DAY as u64).await.unwrap();
+    let full = c.usage().await.unwrap().bytes;
+    assert!(full > before + message.len() as u64);
+    issuer.remove(&hash).await.unwrap();
+    let owner = ParkedBlobs::new(w.client(&w.laptop).await, account_key(), b"acct-1");
+    assert_eq!(owner.get(&hash).await.unwrap(), None);
+    assert_eq!(
+        owner.get(&kept).await.unwrap(),
+        Some(b"another send".to_vec()),
+        "only that blob"
+    );
+    assert!(
+        c.usage().await.unwrap().bytes + message.len() as u64 <= full,
+        "its bytes no longer count toward the quota"
+    );
+    issuer.remove(&hash).await.unwrap();
+    issuer.remove(&[9; 32]).await.unwrap();
+    let rotated = ParkedBlobs::new(
+        c.clone(),
+        Sealer::new(3, Key::from_bytes([11; 32])).with_older(2, Key::from_bytes([7; 32])),
+        b"acct-1",
+    );
+    rotated.remove(&kept).await.unwrap();
+    assert_eq!(
+        owner.get(&kept).await.unwrap(),
+        None,
+        "removed under the older epoch it was parked at"
+    );
+}

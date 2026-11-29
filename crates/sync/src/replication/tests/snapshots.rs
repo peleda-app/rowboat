@@ -112,7 +112,7 @@ async fn a_mirrored_draft_merges_into_the_owners_index_where_the_tombstone_wins(
     let (typed, body) = sealed_with_body(&w, "typed while the owner was away", T0 as u64 + 5);
     assert_eq!(
         w.b.r
-            .merge_mirrored(&w.account, typed.clone(), Some(body.clone()))
+            .merge_mirrored(&w.account, typed.clone(), Some(body.clone()), &w.b.m.node())
             .await,
         Err(SyncError::NotHere)
     );
@@ -121,14 +121,15 @@ async fn a_mirrored_draft_merges_into_the_owners_index_where_the_tombstone_wins(
             .merge_mirrored(
                 &w.account,
                 typed.clone(),
-                Some(Bytes::from_static(b"other"))
+                Some(Bytes::from_static(b"other")),
+                &w.b.m.node()
             )
             .await,
         Err(SyncError::Unverified)
     );
     assert_eq!(
         w.a.r
-            .merge_mirrored(&w.account, typed.clone(), Some(body.clone()))
+            .merge_mirrored(&w.account, typed.clone(), Some(body.clone()), &w.b.m.node())
             .await,
         Ok(true)
     );
@@ -137,21 +138,23 @@ async fn a_mirrored_draft_merges_into_the_owners_index_where_the_tombstone_wins(
     assert_eq!(index[0].revision, typed.revision);
     assert_eq!(
         w.a.r
-            .merge_mirrored(&w.account, typed.clone(), Some(body.clone()))
+            .merge_mirrored(&w.account, typed.clone(), Some(body.clone()), &w.b.m.node())
             .await,
         Ok(false),
         "the same revision again changes nothing"
     );
     let stone = crate::drafts::DraftEntry::tombstone(DRAFT_ID, T0 as u64 + 9, T0);
     assert_eq!(
-        w.a.r.merge_mirrored(&w.account, stone.clone(), None).await,
+        w.a.r
+            .merge_mirrored(&w.account, stone.clone(), None, &w.b.m.node())
+            .await,
         Ok(true)
     );
     let (later, later_body) =
         sealed_with_body(&w, "an older copy a dishonest instance kept", T0 as u64 + 7);
     assert_eq!(
         w.a.r
-            .merge_mirrored(&w.account, later, Some(later_body))
+            .merge_mirrored(&w.account, later, Some(later_body), &w.b.m.node())
             .await,
         Ok(false),
         "a replayed revision never brings a deleted draft back"
@@ -159,17 +162,142 @@ async fn a_mirrored_draft_merges_into_the_owners_index_where_the_tombstone_wins(
     let (revived, revived_body) = sealed_with_body(&w, "after the delete", T0 as u64 + 20);
     assert_eq!(
         w.a.r
-            .merge_mirrored(&w.account, revived, Some(revived_body))
+            .merge_mirrored(&w.account, revived, Some(revived_body), &w.b.m.node())
             .await,
         Ok(false),
         "the tombstone wins over a newer save too"
     );
     let unknown = crate::drafts::DraftEntry::tombstone("01ARZ3NDEKTSV4RRFFQ69G5FAW", T0 as u64, T0);
     assert_eq!(
-        w.a.r.merge_mirrored(&w.account, unknown, None).await,
+        w.a.r
+            .merge_mirrored(&w.account, unknown, None, &w.b.m.node())
+            .await,
         Ok(false),
         "a tombstone of a draft the index never held is skipped"
     );
     let e = w.a.r.draft_entries(&w.account).await.unwrap();
     assert!(e.len() == 1 && e[0].deleted);
+}
+
+#[tokio::test]
+async fn vuln_a_deleted_draft_never_comes_back_from_the_instance_once_its_tombstone_ages() {
+    let w = world().await;
+    w.a.r.set_mirroring(true);
+    let (typed, body) = sealed_with_body(&w, "kept by the instance", T0 as u64 + 5);
+    assert_eq!(
+        w.a.r
+            .merge_mirrored(&w.account, typed.clone(), Some(body.clone()), &w.b.m.node())
+            .await,
+        Ok(true)
+    );
+    let stone = crate::drafts::DraftEntry::tombstone(DRAFT_ID, T0 as u64 + 9, T0);
+    assert_eq!(
+        w.a.r
+            .merge_mirrored(&w.account, stone, None, &w.b.m.node())
+            .await,
+        Ok(true)
+    );
+    w.clock.advance(crate::drafts::TOMBSTONE_TTL_MS + 1);
+    assert_eq!(
+        w.a.r.prune_drafts().await,
+        0,
+        "the instance was never given the tombstone"
+    );
+    assert_eq!(
+        w.a.r
+            .merge_mirrored(&w.account, typed.clone(), Some(body.clone()), &w.b.m.node())
+            .await,
+        Ok(false),
+        "the older revision the instance still holds stays deleted"
+    );
+    w.a.r
+        .mark_mirrored(&w.account, DRAFT_ID, T0 as u64 + 8)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.a.r.prune_drafts().await,
+        0,
+        "an older revision is not enough"
+    );
+    w.a.r
+        .mark_mirrored(&w.account, DRAFT_ID, T0 as u64 + 9)
+        .await
+        .unwrap();
+    assert_eq!(w.a.r.prune_drafts().await, 1);
+    assert!(w.a.r.draft_entries(&w.account).await.unwrap().is_empty());
+    assert_eq!(
+        w.a.r.mark_mirrored(&w.account, "../escape", 1).await,
+        Err(SyncError::Malformed)
+    );
+
+    let other = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    let stone = crate::drafts::DraftEntry::tombstone(other, T0 as u64 + 30, T0);
+    assert!(matches!(
+        w.a.r.apply_draft(&w.account, stone, None).await,
+        drafts::Apply::Applied
+    ));
+    w.clock.advance(crate::drafts::MIRRORED_TOMBSTONE_MS);
+    assert_eq!(w.a.r.prune_drafts().await, 0);
+    w.clock.advance(1);
+    assert_eq!(
+        w.a.r.prune_drafts().await,
+        1,
+        "never longer than the instance keeps a draft"
+    );
+}
+
+#[tokio::test]
+async fn without_a_mirror_a_tombstone_goes_after_the_usual_hour() {
+    let w = world().await;
+    let stone = crate::drafts::DraftEntry::tombstone(DRAFT_ID, T0 as u64 + 9, T0);
+    assert!(matches!(
+        w.a.r.apply_draft(&w.account, stone, None).await,
+        drafts::Apply::Applied
+    ));
+    w.clock.advance(crate::drafts::TOMBSTONE_TTL_MS + 1);
+    assert_eq!(w.a.r.prune_drafts().await, 1);
+}
+
+#[tokio::test]
+async fn vuln_a_node_that_may_only_read_cannot_mirror_a_draft_into_the_index() {
+    let w = world().await;
+    let (typed, body) = sealed_with_body(&w, "from a reader", T0 as u64 + 5);
+    assert_eq!(
+        w.a.r
+            .merge_mirrored(
+                &w.account,
+                typed.clone(),
+                Some(body.clone()),
+                &Identity::generate().public()
+            )
+            .await,
+        Err(SyncError::NotAuthorized),
+        "a node outside the group"
+    );
+    let entries =
+        w.a.m
+            .append(vec![Op::Grant {
+                resource: res(&w.account),
+                principal: Principal::Member(w.member.public()),
+                capabilities: [Capability::Read].into(),
+            }])
+            .await
+            .unwrap();
+    w.b.m.apply_remote(entries).await.unwrap();
+    assert_eq!(
+        w.a.r
+            .merge_mirrored(&w.account, typed.clone(), Some(body.clone()), &w.b.m.node())
+            .await,
+        Err(SyncError::NotAuthorized),
+        "read without the mail-draft command"
+    );
+    let stone = crate::drafts::DraftEntry::tombstone(DRAFT_ID, T0 as u64 + 9, T0);
+    assert_eq!(
+        w.a.r
+            .merge_mirrored(&w.account, stone, None, &w.b.m.node())
+            .await,
+        Err(SyncError::NotAuthorized),
+        "nor delete one"
+    );
+    assert!(w.a.r.draft_entries(&w.account).await.unwrap().is_empty());
 }

@@ -437,6 +437,7 @@ impl Node {
     /// from its own stale head while the device that led meanwhile is out of reach.
     pub async fn wake(&self, within: Duration) {
         self.core.arbiter.woke();
+        self.core.blind.flows.recheck_snapshots();
         if let Ok(r) = self.core.replication() {
             let _ = tokio::time::timeout(within, r.round()).await;
         }
