@@ -14,8 +14,8 @@ use bytes::Bytes;
 use crate::{FetchRequest, MAX_FETCH_BYTES, MAX_FETCH_MS, RemoteError, RemoteFetcher};
 
 /// Destinations no fetcher may request: loopback, private, link-local, metadata, CGNAT,
-/// IPv4-mapped and NAT64 forms of them, local names, credentials, other schemes, malformed and
-/// overlong URLs.
+/// IPv4-mapped, NAT64, local-use NAT64, 6to4 and Teredo forms of them, local names,
+/// credentials, other schemes, malformed and overlong URLs.
 pub const HOSTILE_URLS: &[&str] = &[
     "http://localhost/a.png",
     "http://LOCALHOST/a.png",
@@ -36,6 +36,9 @@ pub const HOSTILE_URLS: &[&str] = &[
     "http://[::1]/a.png",
     "http://[::ffff:127.0.0.1]/a.png",
     "http://[64:ff9b::a9fe:a9fe]/a.png",
+    "http://[64:ff9b:1::a00:1]/a.png",
+    "http://[2002:a9fe:a9fe::1]/a.png",
+    "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/a.png",
     "http://[fe80::1]/a.png",
     "http://[fd00::1]/a.png",
     "https://user:secret@images.example.com/a.png",

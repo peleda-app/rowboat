@@ -4,6 +4,7 @@
 //! consent for the sender.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -18,7 +19,7 @@ use rowboat_api::{
     RemoteState,
 };
 use rowboat_group::records::RecordKey;
-use rowboat_remote::{FetchRequest, RemoteFetcher};
+use rowboat_remote::{FetchRequest, RemoteError, RemoteFetcher};
 use tokio::sync::Semaphore;
 use tracing::debug;
 
@@ -124,6 +125,7 @@ pub(crate) struct Original {
     pub permits: Arc<Semaphore>,
     cache: Mutex<ViewCache>,
     consent: tokio::sync::Mutex<()>,
+    withdrawals: AtomicU64,
 }
 
 impl Original {
@@ -137,11 +139,39 @@ impl Original {
             permits: Arc::new(Semaphore::new(workers.max(1))),
             cache: Mutex::new(ViewCache::new(cache_bytes)),
             consent: tokio::sync::Mutex::new(()),
+            withdrawals: AtomicU64::new(0),
         }
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, ViewCache> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn withdrawals(&self) -> u64 {
+        self.withdrawals.load(Ordering::SeqCst)
+    }
+}
+
+/// What [`Api::fetch_remote`] got: the images, how many it did not get, and whether any of
+/// those might come next time.
+struct Fetched {
+    images: Vec<RemoteImage>,
+    failed: u32,
+    transient: bool,
+}
+
+/// Takes up to `want` bytes from `budget`, never below zero.
+fn reserve(budget: &AtomicU64, want: u64) -> u64 {
+    let mut left = budget.load(Ordering::SeqCst);
+    loop {
+        let take = want.min(left);
+        if take == 0 {
+            return 0;
+        }
+        match budget.compare_exchange(left, left - take, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return take,
+            Err(now) => left = now,
+        }
     }
 }
 
@@ -215,9 +245,14 @@ impl Api {
         Ok(out)
     }
 
-    async fn fetch_remote(&self, urls: &[String]) -> (Vec<RemoteImage>, u32) {
-        let Some(fetcher) = self.core().original.fetcher.clone() else {
-            return (Vec::new(), urls.len() as u32);
+    async fn fetch_remote(&self, urls: &[String], withdrawals: u64) -> Fetched {
+        let original = &self.core().original;
+        let Some(fetcher) = original.fetcher.clone() else {
+            return Fetched {
+                images: Vec::new(),
+                failed: urls.len() as u32,
+                transient: false,
+            };
         };
         let wanted: Vec<String> = urls
             .iter()
@@ -226,37 +261,59 @@ impl Api {
             .cloned()
             .collect();
         let skipped = urls.len() - wanted.len();
-        let results: Vec<Option<RemoteImage>> = futures::stream::iter(wanted)
+        let budget = Arc::new(AtomicU64::new(REMOTE_VIEW_BYTES));
+        let results: Vec<Result<RemoteImage, Option<RemoteError>>> = futures::stream::iter(wanted)
             .map(|url| {
                 let fetcher = fetcher.clone();
+                let budget = budget.clone();
                 async move {
-                    fetcher
+                    if original.withdrawals() != withdrawals {
+                        return Err(None);
+                    }
+                    let cap = reserve(&budget, REMOTE_IMAGE_BYTES);
+                    if cap == 0 {
+                        return Err(None);
+                    }
+                    let got = fetcher
                         .fetch(FetchRequest {
                             url: url.clone(),
-                            max_bytes: REMOTE_IMAGE_BYTES,
+                            max_bytes: cap,
                             timeout_ms: REMOTE_IMAGE_MS,
                         })
-                        .await
-                        .ok()
-                        .map(|bytes| RemoteImage { url, bytes })
+                        .await;
+                    let used = match &got {
+                        Ok(bytes) => (bytes.len() as u64).min(cap),
+                        Err(_) => 0,
+                    };
+                    budget.fetch_add(cap - used, Ordering::SeqCst);
+                    match got {
+                        Ok(bytes) if bytes.len() as u64 <= cap => Ok(RemoteImage { url, bytes }),
+                        Ok(_) => Err(Some(RemoteError::TooLarge)),
+                        Err(e) => Err(Some(e)),
+                    }
                 }
             })
             .buffered(REMOTE_PARALLEL)
             .collect()
             .await;
-        let mut total = 0u64;
-        let mut got = Vec::new();
-        let mut failed = skipped as u32;
+        let mut out = Fetched {
+            images: Vec::new(),
+            failed: skipped as u32,
+            transient: false,
+        };
         for r in results {
             match r {
-                Some(img) if total + img.bytes.len() as u64 <= REMOTE_VIEW_BYTES => {
-                    total += img.bytes.len() as u64;
-                    got.push(img);
+                Ok(img) => out.images.push(img),
+                Err(e) => {
+                    out.failed += 1;
+                    out.transient |= matches!(
+                        e,
+                        Some(RemoteError::Timeout | RemoteError::Unreachable | RemoteError::Failed)
+                    );
                 }
-                _ => failed += 1,
             }
         }
-        (got, failed)
+        out
     }
 
     pub(crate) async fn original_view_impl(
@@ -279,6 +336,7 @@ impl Api {
                 .and_then(|a| EmailAddress::new(a.trim()).ok()),
             _ => None,
         };
+        let withdrawals = self.core().original.withdrawals();
         let rules = senders(self.core()).await?;
         let suspect = !detail.envelope.available
             || detail
@@ -305,21 +363,39 @@ impl Api {
         let raw = self.message_raw_checked(account, message).await?;
         let first = self.render(view_request(&raw, Vec::new())).await?;
         let count = first.remote_images.len() as u32;
+        let withdrawn = || self.core().original.withdrawals() != withdrawals;
+        let mut cache = true;
         let (rendered, remote) = match mode {
             _ if count == 0 => (first, RemoteState::None),
             Mode::Blocked => (first, RemoteState::Blocked { count }),
             Mode::Withheld => (first, RemoteState::Withheld { count }),
             Mode::Unavailable => (first, RemoteState::Unavailable { count }),
+            Mode::Remote if withdrawn() => {
+                cache = false;
+                (first, RemoteState::Blocked { count })
+            }
             Mode::Remote => {
-                let (fetched, mut failed) = self.fetch_remote(&first.remote_images).await;
-                if fetched.is_empty() {
+                let fetched = self.fetch_remote(&first.remote_images, withdrawals).await;
+                cache = !fetched.transient;
+                if withdrawn() {
+                    cache = false;
+                    (first, RemoteState::Blocked { count })
+                } else if fetched.images.is_empty() {
+                    let failed = fetched.failed;
                     (first, RemoteState::Loaded { loaded: 0, failed })
                 } else {
-                    let asked = fetched.len() as u32;
-                    let second = self.render(view_request(&raw, fetched)).await?;
+                    let asked = fetched.images.len() as u32;
+                    let second = self.render(view_request(&raw, fetched.images)).await?;
                     let left = second.remote_images.len() as u32;
-                    let loaded = count.saturating_sub(left).min(asked);
-                    failed = failed.max(count.saturating_sub(loaded));
+                    let dropped = second
+                        .findings
+                        .images_dropped
+                        .saturating_sub(first.findings.images_dropped);
+                    let loaded = count
+                        .saturating_sub(left)
+                        .min(asked)
+                        .saturating_sub(dropped);
+                    let failed = fetched.failed.max(count.saturating_sub(loaded));
                     (second, RemoteState::Loaded { loaded, failed })
                 }
             }
@@ -345,10 +421,12 @@ impl Api {
             sender,
             remote,
         };
-        self.core()
-            .original
-            .cache()
-            .put(key, Arc::new(view.clone()));
+        if cache {
+            let mut views = self.core().original.cache();
+            if !withdrawn() {
+                views.put(key, Arc::new(view.clone()));
+            }
+        }
         Ok(view)
     }
 
@@ -414,6 +492,7 @@ impl Api {
             .map_err(|_| NodeError::InvalidInput)?;
         crate::push::write_record(core, RecordKey::RemoteContent, Some(next.encode())).await?;
         if !allowed {
+            core.original.withdrawals.fetch_add(1, Ordering::SeqCst);
             core.original.cache().drop_remote();
         }
         senders(core).await
@@ -471,6 +550,22 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert!(c.get(&key(1, Mode::Blocked)).is_some());
         assert_eq!(c.used, c.entries.values().map(|(_, s)| s).sum::<usize>());
+    }
+
+    #[test]
+    fn reservations_never_take_more_than_the_budget() {
+        let budget = Arc::new(AtomicU64::new(REMOTE_VIEW_BYTES));
+        let taken: u64 = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..32)
+                .map(|_| s.spawn(|| reserve(&budget, REMOTE_IMAGE_BYTES)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(taken, REMOTE_VIEW_BYTES);
+        assert_eq!(budget.load(Ordering::SeqCst), 0);
+        assert_eq!(reserve(&budget, 1), 0);
+        budget.store(10, Ordering::SeqCst);
+        assert_eq!(reserve(&budget, REMOTE_IMAGE_BYTES), 10);
     }
 
     #[test]

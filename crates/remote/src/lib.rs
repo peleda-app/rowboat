@@ -6,7 +6,7 @@
 //! for a sender the person allowed, and hands the bytes straight back to the pipeline, which
 //! decodes and re-encodes them behind its walls; the bytes are never shown as they came.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -57,16 +57,44 @@ pub enum RemoteError {
 
 /// Whether a fetcher may request `url`: [`rinse_mail::remote_image_url_ok`] within
 /// [`MAX_URL`] bytes (an `https` or `http` URL without credentials whose host is a public name
-/// or a publicly routable address).
+/// or a publicly routable address); an IPv6 literal host must also pass [`address_ok`].
 pub fn url_ok(url: &str) -> bool {
-    rinse_mail::remote_image_url_ok(url, MAX_URL)
+    if !rinse_mail::remote_image_url_ok(url, MAX_URL) {
+        return false;
+    }
+    let literal = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.strip_prefix('['))
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(host, _)| host);
+    match literal {
+        Some(host) => host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|v6| address_ok(IpAddr::V6(v6))),
+        None => true,
+    }
 }
 
 /// Whether a fetcher may connect to `ip`: a publicly routable address by the rules of
 /// [`rinse_mail::remote_image_url_ok`] (no loopback, private, link-local, CGNAT, unspecified,
 /// multicast, reserved or benchmarking range; IPv4-mapped and NAT64 addresses judged by their
-/// IPv4 part).
+/// IPv4 part). Also judges local-use NAT64 (`64:ff9b:1::/48`, IPv4 in the last 32 bits, any
+/// other layout refused) and 6to4 (`2002::/16`) by the IPv4 address they carry, and refuses
+/// Teredo (`2001::/32`) outright.
 pub fn address_ok(ip: IpAddr) -> bool {
+    if let IpAddr::V6(v6) = ip {
+        let s = v6.segments();
+        let v4 =
+            |hi: u16, lo: u16| IpAddr::V4(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
+        match s {
+            [0x64, 0xff9b, 1, a, b, c, hi, lo] => {
+                return [a, b, c] == [0; 3] && address_ok(v4(hi, lo));
+            }
+            [0x2002, hi, lo, ..] if !address_ok(v4(hi, lo)) => return false,
+            [0x2001, 0, ..] => return false,
+            _ => {}
+        }
+    }
     let url = match ip {
         IpAddr::V4(v4) => format!("https://{v4}/"),
         IpAddr::V6(v6) => format!("https://[{v6}]/"),
@@ -340,7 +368,12 @@ mod tests {
 
     #[test]
     fn addresses_are_public_only() {
-        for ip in ["93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"] {
+        for ip in [
+            "93.184.215.14",
+            "2606:2800:21f:cb07:6820:80da:af6b:8b2c",
+            "64:ff9b:1::5db8:d70e",
+            "2002:5db8:d70e::1",
+        ] {
             assert!(address_ok(ip.parse().unwrap()), "{ip}");
         }
         for ip in [
@@ -356,6 +389,14 @@ mod tests {
             "fd00::1",
             "::ffff:127.0.0.1",
             "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
+            "64:ff9b:1::7f00:1",
+            "64:ff9b:1:a00:1::1",
+            "2002:a00:1::1",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001::1",
         ] {
             assert!(!address_ok(ip.parse().unwrap()), "{ip}");
         }

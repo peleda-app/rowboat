@@ -508,3 +508,236 @@ async fn the_api_suites_hold() {
     rowboat_api::testing::seeded(&*api, &account).await;
     t.node.shutdown().await;
 }
+
+fn gallery(from: &str, n: u32, urls: &[String]) -> Vec<u8> {
+    let imgs: String = urls
+        .iter()
+        .map(|u| format!("<img src=\"{u}\" width=\"600\" height=\"200\" alt=\"\">"))
+        .collect();
+    format!(
+        "From: {from}\r\nTo: ada@example.com\r\nSubject: Gallery {n}\r\nMessage-ID: <gallery{n}@shop.example>\r\nDate: Mon, 2 Nov 2026 09:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><p>Look</p>{imgs}</body></html>\r\n"
+    )
+    .into_bytes()
+}
+
+/// Regression (review): the 16 MiB view budget was applied only after every image had been
+/// downloaded and held, so one view could pull 32 x 4 MiB from a hostile sender.
+#[tokio::test]
+async fn the_view_budget_is_spent_before_fetching_never_after() {
+    let spy = Arc::new(Spy::default());
+    let (t, account) = node(&spy).await;
+    let urls: Vec<String> = (0..5)
+        .map(|i| format!("https://images.example.com/big{i}.png"))
+        .collect();
+    for u in &urls {
+        spy.inner.serve(u, vec![0u8; 4 << 20]);
+    }
+    let api = t.node.api();
+    api.set_remote_content("news@shop.example", true)
+        .await
+        .unwrap();
+    seed(&t, "INBOX", &gallery("News <news@shop.example>", 1, &urls)).await;
+    let id = by_subject(&*api, &account, "Gallery 1").await;
+    let v = api.original_view(&account, &id).await.unwrap();
+    let asked = spy.asked();
+    assert_eq!(asked.len(), 4, "the fifth image is past the budget");
+    assert!(!asked.contains(&urls[4]));
+    assert_eq!(
+        v.remote,
+        RemoteState::Loaded {
+            loaded: 0,
+            failed: 5
+        }
+    );
+    t.node.shutdown().await;
+}
+
+/// Regression (review): bodies that are not images were counted as loaded.
+#[tokio::test]
+async fn remote_bodies_that_do_not_decode_count_as_failed() {
+    let spy = Arc::new(Spy::default());
+    let (t, account) = node(&spy).await;
+    spy.inner
+        .serve(BANNER, b"<html><body>not an image</body></html>".to_vec());
+    let api = t.node.api();
+    api.set_remote_content("news@shop.example", true)
+        .await
+        .unwrap();
+    seed(&t, "INBOX", &newsletter("News <news@shop.example>", 10)).await;
+    let id = by_subject(&*api, &account, "Sale 10").await;
+    let v = api.original_view(&account, &id).await.unwrap();
+    assert_eq!(
+        v.remote,
+        RemoteState::Loaded {
+            loaded: 0,
+            failed: 1
+        }
+    );
+    t.node.shutdown().await;
+}
+
+/// Regression (review): a view whose images timed out once was cached, so they never loaded
+/// again.
+#[tokio::test]
+async fn transient_fetch_failures_are_not_cached() {
+    let spy = Arc::new(Spy::default());
+    let (t, account) = node(&spy).await;
+    spy.inner.fail(BANNER, RemoteError::Timeout);
+    let api = t.node.api();
+    api.set_remote_content("news@shop.example", true)
+        .await
+        .unwrap();
+    seed(&t, "INBOX", &newsletter("News <news@shop.example>", 11)).await;
+    let id = by_subject(&*api, &account, "Sale 11").await;
+    let v = api.original_view(&account, &id).await.unwrap();
+    assert_eq!(
+        v.remote,
+        RemoteState::Loaded {
+            loaded: 0,
+            failed: 1
+        }
+    );
+    spy.inner.serve(BANNER, REMOTE_PNG.to_vec());
+    let v = api.original_view(&account, &id).await.unwrap();
+    assert_eq!(spy.asked().len(), 2, "the failed image is asked for again");
+    assert_eq!(
+        v.remote,
+        RemoteState::Loaded {
+            loaded: 1,
+            failed: 0
+        }
+    );
+    let again = api.original_view(&account, &id).await.unwrap();
+    assert_eq!(again, v);
+    assert_eq!(spy.asked().len(), 2, "a whole view is cached");
+    t.node.shutdown().await;
+}
+
+/// Holds the first original render, or the first fetch, until released.
+#[derive(Default)]
+struct Gate {
+    armed: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Gate {
+    async fn pass(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
+struct GatedContent {
+    inner: rinse_mail_direct::DirectContent,
+    gate: Arc<Gate>,
+}
+
+#[async_trait::async_trait]
+impl rinse_mail::Content for GatedContent {
+    async fn render(
+        &self,
+        request: rinse_mail::RenderRequest,
+    ) -> Result<rinse_mail::Rendered, rinse_mail::ContentError> {
+        if request.options.want_original_html {
+            self.gate.pass().await;
+        }
+        self.inner.render(request).await
+    }
+
+    async fn decode_part(
+        &self,
+        request: rinse_mail::PartRequest,
+    ) -> Result<rinse_mail::DecodedPart, rinse_mail::ContentError> {
+        self.inner.decode_part(request).await
+    }
+}
+
+struct GatedFetcher {
+    inner: Arc<Spy>,
+    gate: Arc<Gate>,
+}
+
+#[async_trait::async_trait]
+impl RemoteFetcher for GatedFetcher {
+    async fn fetch(&self, request: FetchRequest) -> Result<Bytes, RemoteError> {
+        self.gate.pass().await;
+        self.inner.fetch(request).await
+    }
+}
+
+/// Regression (review): a view that had already chosen to load remote images went on to ask
+/// the sender, and cached the result, after the person withdrew consent.
+#[tokio::test]
+async fn withdrawing_consent_stops_views_in_flight() {
+    let spy = Arc::new(Spy::default());
+    spy.inner.serve(BANNER, REMOTE_PNG.to_vec());
+    let render_gate = Arc::new(Gate::default());
+    let fetch_gate = Arc::new(Gate::default());
+    let content = Arc::new(GatedContent {
+        inner: rinse_mail_direct::DirectContent::new(),
+        gate: render_gate.clone(),
+    });
+    let fetcher = Arc::new(GatedFetcher {
+        inner: spy.clone(),
+        gate: fetch_gate.clone(),
+    });
+    let t = test_node_with_remote(
+        Some(fetcher as Arc<dyn RemoteFetcher>),
+        Some(content as Arc<dyn rinse_mail::Content>),
+    )
+    .await
+    .unwrap();
+    let account = add(&t, "ada").await;
+    let api = t.node.api();
+    api.set_remote_content("news@shop.example", true)
+        .await
+        .unwrap();
+    seed(&t, "INBOX", &newsletter("News <news@shop.example>", 12)).await;
+    let id = by_subject(&*api, &account, "Sale 12").await;
+
+    render_gate.armed.store(true, Ordering::SeqCst);
+    let view = {
+        let (api, account, id) = (api.clone(), account.clone(), id.clone());
+        tokio::spawn(async move { api.original_view(&account, &id).await })
+    };
+    render_gate.entered.notified().await;
+    api.set_remote_content("news@shop.example", false)
+        .await
+        .unwrap();
+    render_gate.release.notify_one();
+    let v = view.await.unwrap().unwrap();
+    assert!(spy.asked().is_empty(), "a request left after withdrawal");
+    assert_eq!(v.remote, RemoteState::Blocked { count: 1 });
+
+    api.set_remote_content("news@shop.example", true)
+        .await
+        .unwrap();
+    fetch_gate.armed.store(true, Ordering::SeqCst);
+    let view = {
+        let (api, account, id) = (api.clone(), account.clone(), id.clone());
+        tokio::spawn(async move { api.original_view(&account, &id).await })
+    };
+    fetch_gate.entered.notified().await;
+    api.set_remote_content("news@shop.example", false)
+        .await
+        .unwrap();
+    fetch_gate.release.notify_one();
+    let v = view.await.unwrap().unwrap();
+    assert_eq!(v.remote, RemoteState::Blocked { count: 1 });
+    assert_eq!(spy.asked().len(), 1);
+
+    api.set_remote_content("news@shop.example", true)
+        .await
+        .unwrap();
+    let v = api.original_view(&account, &id).await.unwrap();
+    assert!(matches!(v.remote, RemoteState::Loaded { loaded: 1, .. }));
+    assert_eq!(
+        spy.asked().len(),
+        2,
+        "the view finished after withdrawal was never cached"
+    );
+    t.node.shutdown().await;
+}

@@ -100,6 +100,27 @@ pub fn build(
     }
 }
 
+/// A pipeline that renders nothing, for commands that never open a node (`tenants remove`):
+/// every call is [`rinse_mail::ContentError::Unavailable`].
+pub struct NoContent;
+
+#[async_trait::async_trait]
+impl Content for NoContent {
+    async fn render(
+        &self,
+        _: rinse_mail::RenderRequest,
+    ) -> Result<rinse_mail::Rendered, rinse_mail::ContentError> {
+        Err(rinse_mail::ContentError::Unavailable)
+    }
+
+    async fn decode_part(
+        &self,
+        _: rinse_mail::PartRequest,
+    ) -> Result<rinse_mail::DecodedPart, rinse_mail::ContentError> {
+        Err(rinse_mail::ContentError::Unavailable)
+    }
+}
+
 /// Checks that the sandboxed workers start and lock down here, then warms one up. A server that
 /// cannot wall its workers refuses to serve rather than parse mail without the walls.
 pub async fn probe(sandboxed: Option<rinse_mail_process::ProcessContent>) -> anyhow::Result<()> {

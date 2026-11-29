@@ -174,7 +174,7 @@ Errors: `NotFound`; `Unavailable` when the bytes are gone (a refetch is queued a
 
 The app renders `html` in a frame with an opaque origin and no scripts (`sandbox` without `allow-scripts` and `allow-same-origin`) under `ORIGINAL_VIEW_CSP`, swaps `peleda-image:<id>` for `data:` or `blob:` URLs of the view's PNGs, shows `peleda-remote:<index>` as placeholders with the "load images from this sender" choice, and opens `peleda-link:<index>` outside the view with its link warnings.
 
-Views are cached in memory per (account, message, remote mode), 64 MiB per node (16 MiB on phones), oldest out first; withdrawing consent drops every view with remote images.
+Remote images are fetched within the view's 16 MiB: each request reserves its share (at most 4 MiB) before it is sent and gives back what it did not use, so an image past the budget is never asked for and a view never holds more than 16 MiB of fetched bodies. A fetched body that does not decode counts as failed. Views are cached in memory per (account, message, remote mode), 64 MiB per node (16 MiB on phones), oldest out first; a view whose images timed out, were unreachable or got an error answer is not cached, so the next open asks again. Withdrawing consent drops every view with remote images and stops views in flight: one that has not sent its requests yet sends none and comes back `Blocked`, one that has comes back `Blocked` without them, and neither is cached.
 
 ## Spam and categories
 

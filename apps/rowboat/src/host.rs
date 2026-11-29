@@ -442,32 +442,37 @@ impl Tenants {
 
     /// Every tenant with its binding state, for `rowboat tenants`.
     pub fn list(&self) -> Vec<TenantRow> {
-        self.layout
-            .ids()
-            .into_iter()
-            .map(|id| {
-                let record = self.layout.record(&id).ok();
-                let binding = self.layout.binding(&id);
-                TenantRow {
-                    state: match (&record, &binding) {
-                        (None, _) | (_, Err(_)) => "damaged",
-                        (_, Ok(Some(_))) if self.layout.stop_marker(&id).exists() => "stopping",
-                        (_, Ok(Some(_))) => "bound",
-                        (_, Ok(None)) => "unbound",
-                    }
-                    .into(),
-                    group: binding
-                        .as_ref()
-                        .ok()
-                        .and_then(|b| b.as_ref())
-                        .map(|b| b.group.clone()),
-                    node: binding.ok().flatten().map(|b| b.node),
-                    port: record.map(|r| r.port),
-                    id,
-                }
-            })
-            .collect()
+        rows(&self.layout)
     }
+}
+
+/// Every tenant under `layout` with its binding state; reads files only, opens no node.
+pub fn rows(layout: &Layout) -> Vec<TenantRow> {
+    layout
+        .ids()
+        .into_iter()
+        .map(|id| {
+            let record = layout.record(&id).ok();
+            let binding = layout.binding(&id);
+            TenantRow {
+                state: match (&record, &binding) {
+                    (None, _) | (_, Err(_)) => "damaged",
+                    (_, Ok(Some(_))) if layout.stop_marker(&id).exists() => "stopping",
+                    (_, Ok(Some(_))) => "bound",
+                    (_, Ok(None)) => "unbound",
+                }
+                .into(),
+                group: binding
+                    .as_ref()
+                    .ok()
+                    .and_then(|b| b.as_ref())
+                    .map(|b| b.group.clone()),
+                node: binding.ok().flatten().map(|b| b.node),
+                port: record.map(|r| r.port),
+                id,
+            }
+        })
+        .collect()
 }
 
 fn binding_of(id: &TenantId, node: &Node, genesis: [u8; 32]) -> Binding {
