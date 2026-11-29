@@ -393,6 +393,17 @@ async fn exactly_one_node_pushes_and_a_handover_neither_repeats_nor_drops_run() 
     );
     assert_eq!(got.len(), 5, "one push per fresh message, none dropped");
     let api = desktop.node.api();
+    until("the desktop's view of every pushed message", || async {
+        let mut all = true;
+        for id in &unique {
+            let m = api
+                .get_message(&account, &MessageId::new(id.clone()).unwrap())
+                .await;
+            all &= m.is_ok_and(|m| m.envelope.subject.is_some());
+        }
+        all
+    })
+    .await;
     for id in &unique {
         let m = api
             .get_message(&account, &MessageId::new(id.clone()).unwrap())

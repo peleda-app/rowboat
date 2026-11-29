@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +61,41 @@ pub struct Timing {
 /// Messages parsed again per round of [`Follower::run`] when the parser's version changed.
 pub const REPARSE_PER_ROUND: usize = 50;
 
+/// Messages whose original was missing tried again per round of [`Follower::run`].
+pub const MISSING_PER_ROUND: usize = 4;
+/// The wait before a missing original is read again, doubled on every miss.
+pub const MISSING_FIRST_WAIT: Duration = Duration::from_secs(1);
+/// The longest wait between two reads of a missing original.
+pub const MISSING_MAX_WAIT: Duration = Duration::from_secs(3600);
+const MISSING_SCAN: usize = 256;
+const MISSING_TRACKED: usize = 10_000;
+
+#[derive(Default)]
+struct Missing {
+    after: i64,
+    waits: HashMap<(String, BlobHash), (tokio::time::Instant, Duration)>,
+}
+
+impl Missing {
+    fn due(&self, key: &(String, BlobHash), now: tokio::time::Instant) -> bool {
+        self.waits.get(key).is_none_or(|(next, _)| *next <= now)
+    }
+
+    fn missed(&mut self, key: (String, BlobHash), now: tokio::time::Instant) {
+        if self.waits.len() >= MISSING_TRACKED && !self.waits.contains_key(&key) {
+            self.waits.retain(|_, (next, _)| *next > now);
+            if self.waits.len() >= MISSING_TRACKED {
+                return;
+            }
+        }
+        let wait = self
+            .waits
+            .get(&key)
+            .map_or(MISSING_FIRST_WAIT, |(_, w)| (*w * 2).min(MISSING_MAX_WAIT));
+        self.waits.insert(key, (now + wait, wait));
+    }
+}
+
 impl Default for Timing {
     fn default() -> Self {
         Self {
@@ -90,6 +125,7 @@ pub struct Follower {
     signal: Option<Arc<dyn Signal>>,
     parser: Arc<dyn MessageParser>,
     observer: Option<Arc<dyn ViewObserver>>,
+    missing: Mutex<Missing>,
 }
 
 type Roles = BTreeMap<String, Option<skein_core::MailboxRole>>;
@@ -137,6 +173,7 @@ impl Follower {
             signal: None,
             parser: Arc::new(MailParser),
             observer: None,
+            missing: Mutex::new(Missing::default()),
         }
     }
 
@@ -567,6 +604,114 @@ impl Follower {
         Ok(done)
     }
 
+    /// Reads again at most `limit` originals that were missing when their messages were added
+    /// (a replica installs a head whose blobs its peers could not hand over in time) and fills
+    /// those that can now be read, threading them as if they had been there from the start
+    /// ([`Store::fill_missing`]). A message the parser refuses stays unavailable and is not
+    /// tried again; an original still missing waits [`MISSING_FIRST_WAIT`], doubled on every
+    /// miss up to [`MISSING_MAX_WAIT`], before it is read again. Successive calls go round all
+    /// such messages. Returns how many were filled; stops early with [`FollowError::Parser`]
+    /// when the parser cannot run.
+    pub async fn fill_missing(&self, limit: usize) -> Result<usize, FollowError> {
+        let now = tokio::time::Instant::now();
+        let after = self.missing.lock().unwrap_or_else(|e| e.into_inner()).after;
+        let store = self.store.clone();
+        let mut scanned = blocking(move || store.missing_originals(after, MISSING_SCAN)).await?;
+        if scanned.is_empty() && after > 0 {
+            let store = self.store.clone();
+            scanned = blocking(move || store.missing_originals(0, MISSING_SCAN)).await?;
+        }
+        let mut picked = Vec::new();
+        {
+            let mut missing = self.missing.lock().unwrap_or_else(|e| e.into_inner());
+            missing.after = 0;
+            for (row, m) in scanned {
+                if picked.len() >= limit {
+                    break;
+                }
+                missing.after = row;
+                let Ok(account) = AccountId::new(&m.account) else {
+                    continue;
+                };
+                if self.allow.as_ref().is_some_and(|a| !a.contains(&account))
+                    || m.size > self.max_blob
+                    || !missing.due(&(m.account.clone(), m.blob), now)
+                {
+                    continue;
+                }
+                picked.push((account, m));
+            }
+        }
+        let version = self.parser.version();
+        let results = futures::stream::iter(picked)
+            .map(|(account, m)| {
+                let version = version.clone();
+                async move {
+                    let key = (m.account.clone(), m.blob);
+                    let bytes = match self.read_blob(&account, &m.blob, m.size).await {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => return Ok((key, None)),
+                        Err(e) => {
+                            debug!(account = %account, blob = %m.blob, error = %e, "a missing original is still unreadable");
+                            return Ok((key, None));
+                        }
+                    };
+                    let context = ParseContext {
+                        account: m.account.clone(),
+                        mailbox: m.mailbox.clone(),
+                        role: m.role.clone().and_then(|r| {
+                            serde_json::from_value(serde_json::Value::String(r)).ok()
+                        }),
+                    };
+                    let store = self.store.clone();
+                    let filled = match self.parser.parse(&bytes, &context).await {
+                        Ok(mut parsed) => {
+                            parsed.available = true;
+                            blocking(move || {
+                                store.fill_missing(&m.account, &m.blob, &parsed, &version)
+                            })
+                            .await?
+                        }
+                        Err(ParseError::Refused) => {
+                            warn!(account = %account, blob = %m.blob, "the parser refused a message");
+                            blocking(move || store.mark_parsed(&m.account, &m.blob, &version))
+                                .await?;
+                            false
+                        }
+                        Err(ParseError::Unavailable) => return Err(FollowError::Parser),
+                    };
+                    Ok((key, Some(filled)))
+                }
+            })
+            .buffer_unordered(limit.max(1))
+            .collect::<Vec<Result<_, FollowError>>>()
+            .await;
+        let mut filled = 0;
+        let mut failed = None;
+        let mut missing = self.missing.lock().unwrap_or_else(|e| e.into_inner());
+        for r in results {
+            match r {
+                Ok((key, None)) => missing.missed(key, now),
+                Ok((key, Some(done))) => {
+                    missing.waits.remove(&key);
+                    filled += usize::from(done);
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        drop(missing);
+        if filled > 0 {
+            info!(
+                messages = filled,
+                "filled messages whose originals came late"
+            );
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(filled),
+        }
+    }
+
     async fn ensure_object(
         &self,
         account: &AccountId,
@@ -652,6 +797,9 @@ impl Follower {
             }
             if let Err(e) = self.reparse_stale(REPARSE_PER_ROUND).await {
                 warn!(error = %e, "parsing again failed");
+            }
+            if let Err(e) = self.fill_missing(MISSING_PER_ROUND).await {
+                warn!(error = %e, "reading missing originals again failed");
             }
         }
         for (_, task) in subscribed {

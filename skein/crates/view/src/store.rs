@@ -16,7 +16,7 @@ pub use pim::{CollectionRow, ObjectDetail, ObjectInCollection, ObjectSummary, Pl
 
 /// Schema changes in order; a database at `user_version` n has had the first n applied.
 /// Released entries never change: a new change is a new entry.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 const V1: &str = "
 CREATE TABLE accounts (
@@ -156,6 +156,59 @@ CREATE TABLE addresses (
 );
 CREATE INDEX addresses_name ON addresses (name);
 ";
+
+const V5: &str =
+    "CREATE INDEX messages_missing ON messages (id) WHERE available = 0 AND parser IS NULL;";
+
+fn write_parsed(
+    tx: &Transaction<'_>,
+    id: i64,
+    parsed: &Parsed,
+    version: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE messages SET available = ?2, message_id = ?3, in_reply_to = ?4, refs = ?5,
+            subject = ?6, from_json = ?7, to_json = ?8, cc_json = ?9, date = ?10,
+            has_attachments = ?11, attachments = ?12, text = ?13, html = ?14, snippet = ?15,
+            itip = ?16, tags = ?17, parser = ?18
+         WHERE id = ?1",
+        params![
+            id,
+            parsed.available,
+            parsed.message_id,
+            to_json(&parsed.in_reply_to),
+            to_json(&parsed.references),
+            parsed.subject,
+            to_json(&parsed.from),
+            to_json(&parsed.to),
+            to_json(&parsed.cc),
+            parsed.date,
+            parsed.has_attachments,
+            to_json(&parsed.attachments),
+            parsed.text,
+            parsed.html,
+            parsed.snippet,
+            parsed.itip.as_ref().map(to_json),
+            to_json(&crate::parse::clean_tags(&parsed.tags)),
+            version,
+        ],
+    )?;
+    let people = || parsed.from.iter().chain(&parsed.to).chain(&parsed.cc);
+    let names: Vec<&str> = people().filter_map(|a| a.name.as_deref()).collect();
+    let addresses: Vec<&str> = people().filter_map(|a| a.address.as_deref()).collect();
+    tx.execute("DELETE FROM search WHERE rowid = ?1", params![id])?;
+    tx.execute(
+        "INSERT INTO search (rowid, subject, names, addresses, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            id,
+            parsed.subject,
+            names.join(" "),
+            addresses.join(" "),
+            parsed.text
+        ],
+    )?;
+    Ok(())
+}
 
 /// The JSON form of the `\Flagged` flag inside a membership's flags.
 const FLAGGED_JSON: &str = r#""\\Flagged""#;
@@ -735,43 +788,111 @@ impl Store {
         else {
             return Ok(());
         };
-        tx.execute(
-            "UPDATE messages SET available = ?2, message_id = ?3, in_reply_to = ?4, refs = ?5,
-                subject = ?6, from_json = ?7, to_json = ?8, cc_json = ?9, date = ?10,
-                has_attachments = ?11, attachments = ?12, text = ?13, html = ?14, snippet = ?15,
-                itip = ?16, tags = ?17, parser = ?18
-             WHERE id = ?1",
-            params![
-                id,
-                parsed.available,
-                parsed.message_id,
-                to_json(&parsed.in_reply_to),
-                to_json(&parsed.references),
-                parsed.subject,
-                to_json(&parsed.from),
-                to_json(&parsed.to),
-                to_json(&parsed.cc),
-                parsed.date,
-                parsed.has_attachments,
-                to_json(&parsed.attachments),
-                parsed.text,
-                parsed.html,
-                parsed.snippet,
-                parsed.itip.as_ref().map(to_json),
-                to_json(&crate::parse::clean_tags(&parsed.tags)),
-                version,
-            ],
-        )?;
-        let people = || parsed.from.iter().chain(&parsed.to).chain(&parsed.cc);
-        let names: Vec<&str> = people().filter_map(|a| a.name.as_deref()).collect();
-        let addresses: Vec<&str> = people().filter_map(|a| a.address.as_deref()).collect();
-        tx.execute("DELETE FROM search WHERE rowid = ?1", params![id])?;
-        tx.execute(
-            "INSERT INTO search (rowid, subject, names, addresses, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, parsed.subject, names.join(" "), addresses.join(" "), parsed.text],
-        )?;
+        write_parsed(&tx, id, parsed, version)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Messages stored as unavailable because their original could not be read when they were
+    /// added (no parser version recorded), after row `after` in row order, at most `limit`,
+    /// each with its row.
+    pub fn missing_originals(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, StaleMessage)>, StoreError> {
+        let conn = lock(&self.write);
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.account, m.blob, m.size,
+                    (SELECT b.mailbox FROM memberships b WHERE b.message = m.id LIMIT 1),
+                    (SELECT x.role FROM memberships b JOIN mailboxes x
+                        ON x.account = b.account AND x.id = b.mailbox
+                        WHERE b.message = m.id LIMIT 1)
+             FROM messages m
+             WHERE m.available = 0 AND m.parser IS NULL AND m.id > ?1
+             ORDER BY m.id LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![after, limit.min(10_000) as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(row, account, blob, size, mailbox, role)| {
+                Some((
+                    row,
+                    StaleMessage {
+                        account,
+                        blob: BlobHash::parse(&blob).ok()?,
+                        size: size.max(0) as u64,
+                        mailbox,
+                        role,
+                    },
+                ))
+            })
+            .collect())
+    }
+
+    /// Fills the account's message `blob`, stored as unavailable because its original could
+    /// not be read, with `parsed` from parser `version`, as if it had been parsed when it was
+    /// added: its thread is picked again from its ids, its sort date takes the message's date
+    /// when the server gave no arrival time, and its addresses join the address book. Returns
+    /// whether a message was filled; one already parsed is left as it is.
+    pub fn fill_missing(
+        &self,
+        account: &str,
+        blob: &BlobHash,
+        parsed: &Parsed,
+        version: &str,
+    ) -> Result<bool, StoreError> {
+        let mut conn = lock(&self.write);
+        let tx = conn.transaction()?;
+        let Some((id, old, received_at, sort_date)) = tx
+            .query_row(
+                "SELECT id, thread_id, received_at, sort_date FROM messages
+                 WHERE account = ?1 AND blob = ?2 AND available = 0 AND parser IS NULL",
+                params![account, blob.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let thread = threads::assign(&tx, account, parsed)?;
+        let sort_date = received_at.or(parsed.date).unwrap_or(sort_date);
+        tx.execute(
+            "UPDATE messages SET thread_id = ?2, sort_date = ?3 WHERE id = ?1",
+            params![id, thread, sort_date],
+        )?;
+        if thread != old {
+            tx.execute(
+                "DELETE FROM threads WHERE id = ?1
+                    AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = ?1)
+                    AND NOT EXISTS (SELECT 1 FROM thread_ids WHERE thread = ?1)",
+                params![old],
+            )?;
+        }
+        write_parsed(&tx, id, parsed, version)?;
+        if parsed.available {
+            note_addresses(&tx, account, parsed, sort_date)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Records `version` for the account's message `blob` without changing its content: for a
@@ -1916,6 +2037,60 @@ pub(crate) mod tests {
         assert!(store.messages("box", None, None, 10).unwrap().is_empty());
         let fts = crate::search::fts_query("tomatoes").unwrap();
         assert!(store.search("box", &fts, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_original_is_filled_once_with_its_date_and_addresses() {
+        let (_d, store) = temp_store();
+        let plain = fixture("plain.eml");
+        let blob = BlobHash::of(&plain);
+        store
+            .insert_parsed(
+                "box",
+                &blob,
+                plain.len() as u64,
+                None,
+                7,
+                &Parsed::unavailable(),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_page("box", &[added(1, "INBOX", "1", &plain)])
+            .unwrap();
+        assert_eq!(store.missing_originals(0, 10).unwrap().len(), 1);
+        assert!(store.missing_originals(i64::MAX, 10).unwrap().is_empty());
+        assert!(store.suggest_addresses(None, "pa", 10).unwrap().is_empty());
+
+        let parsed = parse(&plain);
+        assert!(store.fill_missing("box", &blob, &parsed, "v1").unwrap());
+        let m = store.message("box", &blob.to_string()).unwrap().unwrap();
+        assert!(m.envelope.available);
+        assert_eq!(m.envelope.sort_date, parsed.date.unwrap());
+        assert_eq!(
+            store.suggest_addresses(None, "pa", 10).unwrap()[0].address,
+            "pat@example.com"
+        );
+        assert!(store.missing_originals(0, 10).unwrap().is_empty());
+        assert!(
+            !store
+                .fill_missing("box", &blob, &Parsed::unavailable(), "v2")
+                .unwrap(),
+            "a parsed message is never overwritten"
+        );
+        assert!(
+            store
+                .message("box", &blob.to_string())
+                .unwrap()
+                .unwrap()
+                .envelope
+                .available
+        );
+        assert!(
+            !store
+                .fill_missing("box", &BlobHash::of(b"other"), &parsed, "v1")
+                .unwrap()
+        );
     }
 
     #[test]

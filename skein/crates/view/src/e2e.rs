@@ -647,6 +647,79 @@ async fn without_a_signal_accounts_are_polled() {
         .unwrap();
 }
 
+fn added_without_bytes(mailbox: &str, id: &str, bytes: &[u8], at: i64) -> Event {
+    event(EventBody::MessageAdded {
+        mailbox: mailbox.into(),
+        item: item(id),
+        blob: BlobHash::of(bytes),
+        size: bytes.len() as u64,
+        flags: Flags::default(),
+        labels: None,
+        received_at: Some(Timestamp(at)),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_that_arrives_late_fills_its_message_and_joins_its_thread() {
+    let j = Journal::new();
+    let parent = fixture("parent.eml");
+    let reply = fixture("reply.eml");
+    j.append(vec![
+        mailbox("INBOX", None),
+        j.added("INBOX", "1", &parent, 1_000).await,
+        added_without_bytes("INBOX", "2", &reply, 2_000),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, follower) = j.view(&dir, "view.sqlite");
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let run = tokio::spawn(follower.run(
+        Timing {
+            poll: Duration::from_millis(50),
+            safety: Duration::from_secs(3600),
+        },
+        stop_rx,
+    ));
+    eventually("the first round", || store.checkpoint("box").unwrap() == 3).await;
+    let id = BlobHash::of(&reply).to_string();
+    let parent_thread = store
+        .message("box", &BlobHash::of(&parent).to_string())
+        .unwrap()
+        .unwrap()
+        .envelope
+        .thread;
+    let missing = store.message("box", &id).unwrap().unwrap();
+    assert!(!missing.envelope.available && missing.envelope.subject.is_none());
+
+    j.storage
+        .blobs
+        .put(&t(), Bytes::copy_from_slice(&reply))
+        .await
+        .unwrap();
+    eventually("the late original parsed", || {
+        store
+            .message("box", &id)
+            .unwrap()
+            .is_some_and(|m| m.envelope.available)
+    })
+    .await;
+    let filled = store.message("box", &id).unwrap().unwrap();
+    assert_eq!(
+        filled.envelope.subject.as_deref(),
+        Some("Re: Lunch on Friday")
+    );
+    assert_eq!(filled.envelope.thread, parent_thread, "it joins its thread");
+    assert_eq!(filled.in_reply_to, ["root@example.com"]);
+    let q = crate::fts_query("noon").unwrap();
+    assert_eq!(store.search("box", &q, 10).unwrap().len(), 1);
+
+    stop_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_chosen_accounts_are_followed() {
     let j = Journal::new();
@@ -1151,4 +1224,114 @@ async fn a_new_parser_version_parses_stored_messages_again_in_bounded_rounds() {
         down.reparse_stale(10).await,
         Err(FollowError::Parser)
     ));
+}
+
+#[tokio::test]
+async fn a_missing_original_is_read_again_with_a_growing_wait_and_a_refused_one_never() {
+    tokio::time::pause();
+    let j = Journal::new();
+    let plain = fixture("plain.eml");
+    let refused = b"X-Refuse: yes\r\nSubject: hostile\r\n\r\nbody".to_vec();
+    j.append(vec![
+        mailbox("INBOX", None),
+        added_without_bytes("INBOX", "1", &plain, 1_000),
+        added_without_bytes("INBOX", "2", &refused, 2_000),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("view.sqlite")).unwrap());
+    let follower = Follower::new(Storage::over(j.objects.clone()), t(), store.clone())
+        .with_parser(Arc::new(Tagging));
+    follower.sync_once().await.unwrap();
+    assert_eq!(store.missing_originals(0, 10).unwrap().len(), 2);
+
+    assert_eq!(follower.fill_missing(10).await.unwrap(), 0);
+    tokio::time::advance(crate::follower::MISSING_FIRST_WAIT).await;
+    assert_eq!(follower.fill_missing(10).await.unwrap(), 0, "a second miss");
+    for bytes in [&plain, &refused] {
+        j.storage
+            .blobs
+            .put(&t(), Bytes::copy_from_slice(bytes))
+            .await
+            .unwrap();
+    }
+    tokio::time::advance(crate::follower::MISSING_FIRST_WAIT).await;
+    assert_eq!(
+        follower.fill_missing(10).await.unwrap(),
+        0,
+        "the wait doubled after the second miss"
+    );
+    tokio::time::advance(crate::follower::MISSING_FIRST_WAIT).await;
+    assert_eq!(follower.fill_missing(10).await.unwrap(), 1);
+
+    let filled = store
+        .message("box", &BlobHash::of(&plain).to_string())
+        .unwrap()
+        .unwrap();
+    assert!(filled.envelope.available);
+    assert_eq!(filled.envelope.tags, ["spam.clean"]);
+    let hostile = store
+        .message("box", &BlobHash::of(&refused).to_string())
+        .unwrap()
+        .unwrap();
+    assert!(!hostile.envelope.available && hostile.envelope.subject.is_none());
+    assert!(store.missing_originals(0, 10).unwrap().is_empty());
+    assert_eq!(
+        follower.reparse_stale(10).await.unwrap(),
+        0,
+        "both carry the current version"
+    );
+    tokio::time::advance(crate::follower::MISSING_MAX_WAIT).await;
+    assert_eq!(follower.fill_missing(10).await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_originals_are_read_in_bounded_rounds_that_go_round_all_of_them() {
+    let j = Journal::new();
+    let mut events = vec![mailbox("INBOX", None)];
+    let mut originals = Vec::new();
+    for n in 0..6 {
+        let raw = format!(
+            "From: a{n}@example.org\r\nSubject: late {n}\r\nMessage-ID: <late{n}@example.org>\r\n\r\nbody {n}\r\n"
+        )
+        .into_bytes();
+        events.push(added_without_bytes(
+            "INBOX",
+            &n.to_string(),
+            &raw,
+            1_000 + n,
+        ));
+        originals.push(raw);
+    }
+    j.append(events).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, follower) = j.view(&dir, "view.sqlite");
+    let oversized =
+        Follower::new(Storage::over(j.objects.clone()), t(), store.clone()).with_max_blob_bytes(1);
+    let elsewhere = Follower::new(Storage::over(j.objects.clone()), t(), store.clone())
+        .with_accounts(BTreeSet::from([AccountId::new("other").unwrap()]));
+    follower.sync_once().await.unwrap();
+    for raw in &originals {
+        j.storage
+            .blobs
+            .put(&t(), Bytes::copy_from_slice(raw))
+            .await
+            .unwrap();
+    }
+    assert_eq!(oversized.fill_missing(10).await.unwrap(), 0, "too large");
+    assert_eq!(elsewhere.fill_missing(10).await.unwrap(), 0, "not followed");
+    assert_eq!(
+        follower.fill_missing(4).await.unwrap(),
+        4,
+        "bounded per round"
+    );
+    assert_eq!(follower.fill_missing(4).await.unwrap(), 2);
+    assert_eq!(follower.fill_missing(4).await.unwrap(), 0);
+    let all = store.messages("box", None, None, 10).unwrap();
+    assert_eq!(all.len(), 6);
+    assert!(all.iter().all(|m| m.available));
+    let threads: BTreeSet<i64> = all.iter().map(|m| m.thread).collect();
+    assert_eq!(threads.len(), 6);
+    let q = crate::fts_query("late").unwrap();
+    assert_eq!(store.search("box", &q, 10).unwrap().len(), 6);
 }
