@@ -14,8 +14,8 @@ mod error;
 mod events;
 pub mod group;
 mod ids;
-pub mod pim;
 pub mod original;
+pub mod pim;
 pub mod push;
 pub mod request;
 #[cfg(feature = "testing")]
@@ -48,14 +48,14 @@ pub use ids::{
     AccountId, CollectionId, CommandId, DraftId, EmailAddress, ItemId, MAX_ADDRESS, MailboxId,
     MessageId, ProposalId, Tag, ThreadId, is_ulid, plausible_address,
 };
+pub use original::{
+    AttachmentFile, MAX_REMOTE_SENDERS, MAX_SOURCE_BYTES, MAX_VIEW_REMOTE_IMAGES, MessageSource,
+    ORIGINAL_VIEW_CSP, OriginalFindings, OriginalImage, OriginalView, RemoteSenders, RemoteState,
+};
 pub use pim::{
     CalendarEvent, CollectionKind, CollectionSummary, ContactCandidate, ContactCard, EventProposal,
     InvitationAnswer, ObjectPage, ObjectQuery, ObjectRef, PimKind, PimSetup, ProposalTime,
     PutObject, RawObject, TimeRange,
-};
-pub use original::{
-    AttachmentFile, MAX_REMOTE_SENDERS, MAX_SOURCE_BYTES, MAX_VIEW_REMOTE_IMAGES, MessageSource,
-    ORIGINAL_VIEW_CSP, OriginalFindings, OriginalImage, OriginalView, RemoteSenders, RemoteState,
 };
 pub use push::{
     MailboxMute, NotifyRules, PushDevice, PushEvent, PushEventStream, PushNotification,
