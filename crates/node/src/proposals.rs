@@ -35,6 +35,7 @@ pub(crate) const EVENTS_TAG: &str = "proposal.events";
 const PROPOSALS: &str = "rowboat/proposals";
 const DISMISSED: &str = "rowboat/proposals-dismissed";
 const ACCEPTED: &str = "rowboat/proposals-accepted";
+const ACCEPTED_BY: &str = "rowboat/proposals-accepted-by";
 const CANDIDATES_DISMISSED: &str = "rowboat/candidates-dismissed";
 /// The most messages with proposals listed per account.
 pub(crate) const MAX_LISTED: usize = 500;
@@ -42,6 +43,11 @@ pub(crate) const MAX_LISTED: usize = 500;
 pub(crate) const MAX_SCANNED: usize = 5_000;
 /// The most objects of an account's collections read for `UID`s and card addresses.
 pub(crate) const MAX_OBJECTS: usize = 20_000;
+/// How long an accept whose command has not settled as far as this node heard is taken as still
+/// running; after that it counts as settled and only what the calendars hold decides.
+pub(crate) const ACCEPT_PENDING_MS: i64 = 24 * 60 * 60 * 1000;
+/// The most accept commands whose outcome this node watches in memory.
+const MAX_WATCHED: usize = 4096;
 
 /// The trust of a rendered message's sender, decided from the topmost `Authentication-Results`
 /// field and only when one of the account's receivers wrote it (rinse reports what the fields
@@ -471,7 +477,13 @@ pub(crate) async fn forget_account(
     tenant: &TenantId,
     account: &AccountId,
 ) -> Result<(), NodeError> {
-    for tree in [PROPOSALS, DISMISSED, ACCEPTED, CANDIDATES_DISMISSED] {
+    for tree in [
+        PROPOSALS,
+        DISMISSED,
+        ACCEPTED,
+        ACCEPTED_BY,
+        CANDIDATES_DISMISSED,
+    ] {
         let root = format!("{tree}/{account}");
         let prefix = format!("{root}/");
         loop {
@@ -516,36 +528,160 @@ pub(crate) async fn dismiss(
     Ok(true)
 }
 
-/// The command an earlier accept of the proposal queued on this node, if any.
+/// The accept commands this node issued and still waits to hear the outcome of, in memory and
+/// at most [`MAX_WATCHED`] (the oldest go first); one forgotten here, or lost with a restart,
+/// counts as settled after [`ACCEPT_PENDING_MS`].
+#[derive(Default)]
+pub(crate) struct Accepts(std::sync::Mutex<std::collections::VecDeque<String>>);
+
+impl Accepts {
+    pub(crate) fn watch(&self, command: &str) {
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(command.to_owned());
+        while q.len() > MAX_WATCHED {
+            q.pop_front();
+        }
+    }
+
+    /// Whether `command` was watched; it is not any more.
+    pub(crate) fn take(&self, command: &str) -> bool {
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match q.iter().position(|c| c == command) {
+            Some(i) => {
+                q.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// An earlier accept of a proposal or candidate on this node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Accept {
+    v: u8,
+    /// The command it queued.
+    pub command: String,
+    /// The command was applied, or may have been.
+    pub done: bool,
+    /// When it was queued, Unix milliseconds.
+    pub at: i64,
+}
+
+impl Accept {
+    /// Whether a repeated accept answers with this one's command instead of queueing again: while
+    /// it may still be running, or once settled when what it wrote is there (`visible`). A
+    /// command that failed has no record left.
+    pub(crate) fn holds(&self, visible: bool, now: i64) -> bool {
+        (!self.done && now.saturating_sub(self.at) < ACCEPT_PENDING_MS) || visible
+    }
+
+    /// The command as an API id.
+    pub(crate) fn id(&self) -> Option<rowboat_api::CommandId> {
+        rowboat_api::CommandId::new(self.command.clone()).ok()
+    }
+}
+
+/// The last accept of `key` (a proposal id, or `card-` and a candidate key) on this node.
 pub(crate) async fn accepted(
     control: &dyn ControlStore,
     tenant: &TenantId,
     account: &AccountId,
     key: &str,
-) -> Result<Option<rowboat_api::CommandId>, NodeError> {
+) -> Result<Option<Accept>, NodeError> {
     Ok(control
         .get(tenant, &format!("{ACCEPTED}/{account}/{key}"))
         .await
         .map_err(crate::errors::storage)?
-        .and_then(|(b, _)| String::from_utf8(b.to_vec()).ok())
-        .and_then(|s| rowboat_api::CommandId::new(s).ok()))
+        .and_then(|(b, _)| serde_json::from_slice::<Accept>(&b).ok())
+        .filter(|a| a.v == 1))
 }
 
-/// Records the command an accept queued.
+/// Records the command an accept of `key` queued at `now`, replacing an earlier one.
 pub(crate) async fn record_accept(
     control: &dyn ControlStore,
     tenant: &TenantId,
     account: &AccountId,
     key: &str,
     command: &rowboat_api::CommandId,
+    now: i64,
 ) -> Result<(), NodeError> {
+    let record = Accept {
+        v: 1,
+        command: command.to_string(),
+        done: false,
+        at: now,
+    };
+    control
+        .put(
+            tenant,
+            &format!("{ACCEPTED_BY}/{account}/{command}"),
+            Bytes::from(key.to_owned()),
+            Expect::Any,
+        )
+        .await
+        .map_err(crate::errors::storage)?;
     control
         .put(
             tenant,
             &format!("{ACCEPTED}/{account}/{key}"),
-            Bytes::from(command.to_string()),
+            Bytes::from(serde_json::to_vec(&record).map_err(|_| NodeError::Internal)?),
             Expect::Any,
         )
+        .await
+        .map_err(crate::errors::storage)?;
+    Ok(())
+}
+
+/// An accept's command settled: `done` when it was applied or may have been, else its record
+/// goes, so the person can accept again. A record a later accept replaced is left alone.
+pub(crate) async fn settle_accept(
+    control: &dyn ControlStore,
+    tenant: &TenantId,
+    account: &AccountId,
+    command: &str,
+    done: bool,
+) -> Result<(), NodeError> {
+    let by = format!("{ACCEPTED_BY}/{account}/{command}");
+    let Some((key, _)) = control
+        .get(tenant, &by)
+        .await
+        .map_err(crate::errors::storage)?
+    else {
+        return Ok(());
+    };
+    let key = String::from_utf8(key.to_vec()).map_err(|_| NodeError::Internal)?;
+    let path = format!("{ACCEPTED}/{account}/{key}");
+    if let Some((bytes, version)) = control
+        .get(tenant, &path)
+        .await
+        .map_err(crate::errors::storage)?
+        && let Ok(mut record) = serde_json::from_slice::<Accept>(&bytes)
+        && record.command == command
+    {
+        let written = if done {
+            record.done = true;
+            control
+                .put(
+                    tenant,
+                    &path,
+                    Bytes::from(serde_json::to_vec(&record).map_err(|_| NodeError::Internal)?),
+                    Expect::Version(version),
+                )
+                .await
+                .map(|_| ())
+        } else {
+            control
+                .delete(tenant, &path, Expect::Version(version))
+                .await
+        };
+        match written {
+            Ok(_) | Err(skein_storage::StorageError::Conflict) => {}
+            Err(e) => return Err(crate::errors::storage(e)),
+        }
+    }
+    control
+        .delete(tenant, &by, Expect::Any)
         .await
         .map_err(crate::errors::storage)?;
     Ok(())
@@ -613,16 +749,7 @@ fn utc_stamp(secs: i64) -> String {
     )
 }
 
-fn zone_id_ok(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'))
-}
-
 fn dt_line(name: &str, t: &bento_events::EventTime) -> String {
-    use bento_events::Zone;
     let day = format!("{:04}{:02}{:02}", t.date.year, t.date.month, t.date.day);
     let Some(clock) = t.time else {
         return format!("{name};VALUE=DATE:{day}");
@@ -630,17 +757,15 @@ fn dt_line(name: &str, t: &bento_events::EventTime) -> String {
     if let Some(utc) = t.utc {
         return format!("{name}:{}", utc_stamp(utc));
     }
-    let local = format!("{day}T{:02}{:02}00", clock.hour, clock.minute);
-    match &t.zone {
-        Zone::Named { id } if zone_id_ok(id) => format!("{name};TZID={id}:{local}"),
-        _ => format!("{name}:{local}"),
-    }
+    format!("{name}:{day}T{:02}{:02}00", clock.hour, clock.minute)
 }
 
 /// The iCalendar object an accepted proposal is written as: one `VEVENT` with the proposal's
 /// title, times, place and a description of the confirmation code and company, every text
 /// escaped and folded so nothing in the message can add a property; an all-day end is
-/// exclusive (the day after the last day).
+/// exclusive (the day after the last day). A time bento fixed in UTC is written in UTC; any
+/// other, a named zone included, as floating local time, since the node has no zone database to
+/// write the `VTIMEZONE` a `TZID` needs.
 pub(crate) fn compose_event(p: &bento_events::EventProposal, now_ms: i64) -> String {
     let mut out = String::new();
     for line in [
@@ -912,6 +1037,7 @@ pub(crate) fn compose_card(c: &ContactCandidate) -> String {
         .cloned()
         .unwrap_or_else(|| c.addresses.first().cloned().unwrap_or_default());
     fold(&format!("FN:{}", escape(&name)), &mut out);
+    fold("N:;;;;", &mut out);
     for a in &c.addresses {
         fold(&format!("EMAIL;TYPE=INTERNET:{}", escape(a)), &mut out);
     }
@@ -970,10 +1096,14 @@ mod tests {
     }
 
     #[test]
-    fn composed_events_pass_the_framing_check_and_keep_their_zone() {
+    fn composed_events_pass_the_framing_check_and_never_name_a_zone_they_do_not_define() {
         let ics = compose_event(&proposal("Flight to Lisbon"), 1_796_000_000_000);
         assert!(checked(CollectionKind::Calendar, ics.clone()).is_ok());
-        assert!(ics.contains("DTSTART;TZID=Europe/Berlin:20261231T090500\r\n"));
+        assert!(
+            !ics.contains("TZID") || ics.contains("BEGIN:VTIMEZONE"),
+            "RFC 5545 3.2.19: every TZID has its VTIMEZONE"
+        );
+        assert!(ics.contains("DTSTART:20261231T090500\r\n"), "{ics}");
         assert!(ics.contains("UID:0123456789abcdef@proposal.peleda.invalid\r\n"));
         assert!(ics.contains("LOCATION:Gate\\; A\\, 1\r\n"));
         assert!(ics.contains("DESCRIPTION:Confirmation: ABC123\r\n"));
@@ -1036,6 +1166,11 @@ mod tests {
         assert!(checked(CollectionKind::AddressBook, vcf.clone()).is_ok());
         assert_eq!(vcf.matches("\r\nEMAIL").count(), 2);
         assert!(vcf.contains("ORG:Example\\; Inc\r\n"));
+        assert_eq!(
+            vcf.matches("\r\nN:").count(),
+            1,
+            "RFC 2426 5: a vCard 3.0 has N"
+        );
     }
 
     #[tokio::test]

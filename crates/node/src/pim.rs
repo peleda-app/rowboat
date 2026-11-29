@@ -30,7 +30,7 @@ fn color_ok(c: &str) -> bool {
         && c.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
 }
 
-fn kind_of(row: &CollectionRow) -> Option<CollectionKind> {
+pub(crate) fn kind_of(row: &CollectionRow) -> Option<CollectionKind> {
     match row.kind.as_str() {
         "calendar" => Some(CollectionKind::Calendar),
         "address_book" => Some(CollectionKind::AddressBook),
@@ -135,25 +135,15 @@ impl Api {
         }
         let core = self.core();
         let id = skein_id(account)?;
-        let mut record = core
-            .accounts
-            .get(&core.tenant, &id)
-            .await
-            .map_err(|_| NodeError::Storage)?
-            .ok_or(NodeError::NotFound)?;
-        match setup {
-            None => {
-                record.pim = None;
-                core.accounts
-                    .put(&core.tenant, &record)
-                    .await
-                    .map_err(|_| NodeError::Storage)?;
-                core.accounts
-                    .clear_pim_password(&core.tenant, &id)
-                    .await
-                    .map_err(|_| NodeError::Storage)?;
-            }
+        let settings = match setup {
+            None => None,
             Some(setup) => {
+                let record = core
+                    .accounts
+                    .get(&core.tenant, &id)
+                    .await
+                    .map_err(|_| NodeError::Storage)?
+                    .ok_or(NodeError::NotFound)?;
                 let settings = crate::providers::pim_settings(&setup, secret.is_some());
                 let password = match &secret {
                     Some(s) => s.expose_str().ok_or(NodeError::InvalidInput)?.to_owned(),
@@ -172,28 +162,48 @@ impl Api {
                     password,
                 )
                 .await?;
-                match &secret {
-                    Some(s) => core
-                        .accounts
-                        .set_pim_password(
-                            &core.tenant,
-                            &id,
-                            s.expose_str().ok_or(NodeError::InvalidInput)?,
-                        )
-                        .await
-                        .map_err(|_| NodeError::Storage)?,
-                    None => core
-                        .accounts
-                        .clear_pim_password(&core.tenant, &id)
-                        .await
-                        .map_err(|_| NodeError::Storage)?,
-                }
-                record.pim = Some(settings);
-                core.accounts
-                    .put(&core.tenant, &record)
-                    .await
-                    .map_err(|_| NodeError::Storage)?;
+                Some(settings)
             }
+        };
+        if let Some(s) = &secret {
+            core.accounts
+                .set_pim_password(
+                    &core.tenant,
+                    &id,
+                    s.expose_str().ok_or(NodeError::InvalidInput)?,
+                )
+                .await
+                .map_err(|_| NodeError::Storage)?;
+        }
+        let mut tries = 0;
+        loop {
+            let current = match crate::api::meta_of(core, account).await {
+                Some(m) if !m.removing => core
+                    .accounts
+                    .get_versioned(&core.tenant, &id)
+                    .await
+                    .map_err(|_| NodeError::Storage)?,
+                _ => None,
+            };
+            let Some((mut record, version)) = current else {
+                if secret.is_some() {
+                    let _ = core.accounts.clear_pim_password(&core.tenant, &id).await;
+                }
+                return Err(NodeError::NotFound);
+            };
+            record.pim.clone_from(&settings);
+            match core.accounts.replace(&core.tenant, &record, version).await {
+                Ok(()) => break,
+                Err(skein_accounts::AccountError::Conflict) if tries < 8 => tries += 1,
+                Err(skein_accounts::AccountError::Conflict) => return Err(NodeError::Unavailable),
+                Err(_) => return Err(NodeError::Storage),
+            }
+        }
+        if secret.is_none() {
+            core.accounts
+                .clear_pim_password(&core.tenant, &id)
+                .await
+                .map_err(|_| NodeError::Storage)?;
         }
         self.wake(account);
         core.hub.send(NodeEvent::AccountsChanged);
@@ -499,20 +509,27 @@ impl Api {
         if verify_rendered(&request, &rendered).is_err() {
             return Err(NodeError::Unavailable);
         }
-        let invited = rendered
+        let Some(invitation) = rendered
             .facts
             .invitation
             .as_ref()
-            .is_some_and(|i| i.method == rinse_mail::facts::CalendarMethod::Request);
-        if !invited {
+            .filter(|i| i.method == rinse_mail::facts::CalendarMethod::Request)
+        else {
             return Err(NodeError::NotFound);
-        }
+        };
+        let organizer = invitation
+            .organizer
+            .as_ref()
+            .map(|o| skein_itip::address(&o.address));
         let mut calendar = None;
         for part in rendered.attachments.iter().filter(|a| {
             matches!(
                 a.declared_type.as_str(),
                 "text/calendar" | "application/ics"
-            )
+            ) || a
+                .file_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"))
         }) {
             let Ok(decoded) = core
                 .content
@@ -525,14 +542,30 @@ impl Api {
             else {
                 continue;
             };
-            if decoded.bytes.len() <= skein_itip::MAX_CALENDAR
-                && skein_itip::imip::is_calendar_object(&decoded.bytes)
+            if decoded.bytes.len() > skein_itip::MAX_CALENDAR
+                || !skein_itip::imip::is_calendar_object(&decoded.bytes)
             {
+                continue;
+            }
+            let Ok(summary) = skein_itip::summary(&decoded.bytes) else {
+                continue;
+            };
+            let same = summary.method == "REQUEST"
+                && summary.component == "VEVENT"
+                && invitation.uid.as_deref().is_none_or(|u| u == summary.uid)
+                && summary.organizer.as_deref().map(skein_itip::address) == organizer;
+            if same {
                 calendar = Some(decoded.bytes);
                 break;
             }
         }
         let calendar = calendar.ok_or(NodeError::NotFound)?;
+        let own = skein_itip::address(meta.address.as_str());
+        let invited = skein_itip::facts(&calendar)
+            .is_ok_and(|f| f.attendees.iter().any(|a| a.address == own));
+        if !invited {
+            return Err(NodeError::NotFound);
+        }
         let blob = core
             .storage
             .blobs
@@ -557,11 +590,11 @@ impl Api {
         Ok(command)
     }
 
-    async fn calendar_objects(
+    async fn placed_objects(
         &self,
         account: &AccountId,
         kind: CollectionKind,
-    ) -> Result<Vec<skein_view::ObjectFields>, NodeError> {
+    ) -> Result<Vec<(String, ObjectInCollection)>, NodeError> {
         let mut out = Vec::new();
         for row in self.collection_rows(account).await? {
             if kind_of(&row) != Some(kind) {
@@ -576,7 +609,7 @@ impl Api {
                 .await?;
                 let last = page.last().map(|o| o.item.clone());
                 let n = page.len();
-                out.extend(page.into_iter().map(|o| o.object.fields));
+                out.extend(page.into_iter().map(|o| (row.id.clone(), o)));
                 if n < 500 {
                     break;
                 }
@@ -584,6 +617,19 @@ impl Api {
             }
         }
         Ok(out)
+    }
+
+    async fn calendar_objects(
+        &self,
+        account: &AccountId,
+        kind: CollectionKind,
+    ) -> Result<Vec<skein_view::ObjectFields>, NodeError> {
+        Ok(self
+            .placed_objects(account, kind)
+            .await?
+            .into_iter()
+            .map(|(_, o)| o.object.fields)
+            .collect())
     }
 
     pub(crate) async fn pim_proposals(
@@ -668,28 +714,53 @@ impl Api {
         if proposal.change == bento_events::Change::Cancel {
             return Err(NodeError::NotFound);
         }
-        if let Some(done) =
-            proposals::accepted(control, &core.tenant, account, &proposal.key).await?
+        let uid = proposals::uid_of(&proposal);
+        let held = self
+            .placed_objects(account, CollectionKind::Calendar)
+            .await?
+            .into_iter()
+            .find(|(_, o)| o.object.fields.uid.as_deref() == Some(uid.as_str()));
+        let now = core.clock.now_ms();
+        let key = id.to_string();
+        if let Some(done) = proposals::accepted(control, &core.tenant, account, &key).await?
+            && done.holds(held.is_some(), now)
+            && let Some(command) = done.id()
         {
-            return Ok(done);
+            return Ok(command);
         }
+        let write = match held {
+            Some((collection, o)) => {
+                let collection = CollectionId::new(collection).map_err(|_| NodeError::Internal)?;
+                if self
+                    .writable(account, &collection, CommandClass::PimWrite)
+                    .await?
+                    != CollectionKind::Calendar
+                {
+                    return Err(NodeError::NotFound);
+                }
+                PutObject {
+                    account: account.clone(),
+                    collection,
+                    item: Some(ItemId::new(o.item).map_err(|_| NodeError::Internal)?),
+                    if_version: version(o.version),
+                    notify: false,
+                }
+            }
+            None => PutObject {
+                account: account.clone(),
+                collection: calendar.clone(),
+                item: None,
+                if_version: None,
+                notify: false,
+            },
+        };
         let object = proposals::checked(
             CollectionKind::Calendar,
-            proposals::compose_event(&proposal, core.clock.now_ms()),
+            proposals::compose_event(&proposal, now),
         )?;
-        let command = self
-            .queue_object(
-                &PutObject {
-                    account: account.clone(),
-                    collection: calendar.clone(),
-                    item: None,
-                    if_version: None,
-                    notify: false,
-                },
-                object,
-            )
-            .await?;
-        proposals::record_accept(control, &core.tenant, account, &proposal.key, &command).await?;
+        let command = self.queue_object(&write, object).await?;
+        core.accepts.watch(command.as_str());
+        proposals::record_accept(control, &core.tenant, account, &key, &command, now).await?;
         Ok(command)
     }
 
@@ -794,17 +865,20 @@ impl Api {
         let core = self.core();
         let control = &*core.local.control;
         let candidate_key = format!("card-{key}");
-        if let Some(done) =
-            proposals::accepted(control, &core.tenant, account, &candidate_key).await?
-        {
-            return Ok(done);
-        }
-        let (candidate, _) = self
+        let listed = self
             .candidates_of(account)
             .await?
             .into_iter()
-            .find(|(c, _)| c.key == key)
-            .ok_or(NodeError::NotFound)?;
+            .find(|(c, _)| c.key == key);
+        let now = core.clock.now_ms();
+        if let Some(done) =
+            proposals::accepted(control, &core.tenant, account, &candidate_key).await?
+            && done.holds(listed.is_none(), now)
+            && let Some(command) = done.id()
+        {
+            return Ok(command);
+        }
+        let (candidate, _) = listed.ok_or(NodeError::NotFound)?;
         let object = proposals::checked(
             CollectionKind::AddressBook,
             proposals::compose_card(&candidate),
@@ -821,7 +895,16 @@ impl Api {
                 object,
             )
             .await?;
-        proposals::record_accept(control, &core.tenant, account, &candidate_key, &command).await?;
+        core.accepts.watch(command.as_str());
+        proposals::record_accept(
+            control,
+            &core.tenant,
+            account,
+            &candidate_key,
+            &command,
+            now,
+        )
+        .await?;
         Ok(command)
     }
 

@@ -4584,6 +4584,7 @@ dependencies = [
  "serde_json",
  "skein-core",
  "skein-engine",
+ "skein-itip",
  "skein-keyring",
  "skein-storage",
  "thiserror 2.0.21",

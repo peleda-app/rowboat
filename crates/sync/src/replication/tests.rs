@@ -129,6 +129,23 @@ impl Host for FakeHost {
         *self.takeover.lock().unwrap()
     }
 
+    async fn collection(
+        &self,
+        account: &AccountId,
+        collection: &str,
+    ) -> Option<(rowboat_api::CollectionKind, bool)> {
+        use rowboat_api::CollectionKind::{AddressBook, Calendar};
+        if !self.leads(account) {
+            return None;
+        }
+        match collection {
+            "/cal/" => Some((Calendar, false)),
+            "/book/" => Some((AddressBook, false)),
+            "/ro/" => Some((Calendar, true)),
+            _ => None,
+        }
+    }
+
     async fn answered(
         &self,
         peer: &PublicKey,
@@ -1138,6 +1155,170 @@ async fn calendar_writes_carry_their_blobs_and_invitations_answer_only_as_the_ac
             }
         )));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vuln_a_peer_answers_an_event_only_as_the_account() {
+    let w = world().await;
+    write(&w.a, &w.account, 1, 2, 2, 1).await;
+    w.b.r.round().await;
+    let respond = |collection: &str, attendee: Option<&str>| CommandBody::RespondObject {
+        collection: collection.into(),
+        item: skein_core::ItemRef {
+            id: format!("{collection}visit.ics"),
+            uid: None,
+        },
+        answer: skein_core::PartStat::Accepted,
+        attendee: attendee.map(str::to_owned),
+        comment: None,
+        if_version: None,
+        notify: true,
+    };
+    let spoofed =
+        w.b.r
+            .submit(&w.account, respond("/cal/", Some("x@evil.example")))
+            .await
+            .unwrap();
+    let mailto =
+        w.b.r
+            .submit(
+                &w.account,
+                respond("/cal/", Some("mailto:ceo@victim.example")),
+            )
+            .await
+            .unwrap();
+    let unnamed =
+        w.b.r
+            .submit(&w.account, respond("/cal/", None))
+            .await
+            .unwrap();
+    let own =
+        w.b.r
+            .submit(&w.account, respond("/cal/", Some("MAILTO:Ada@example.com")))
+            .await
+            .unwrap();
+    let read_only =
+        w.b.r
+            .submit(&w.account, respond("/ro/", None))
+            .await
+            .unwrap();
+    let unknown =
+        w.b.r
+            .submit(&w.account, respond("/gone/", None))
+            .await
+            .unwrap();
+    eventually("the outbox to drain", || async {
+        w.b.r.flush().await;
+        w.b.r.outbox_len() == 0
+    })
+    .await;
+    let mut queued: Vec<_> = pending(&w.a, &w.account)
+        .await
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    queued.sort();
+    let mut want = vec![unnamed, own];
+    want.sort();
+    assert_eq!(queued, want);
+    let settled = w.b.host.settled.lock().unwrap().clone();
+    let failed = |id: &CommandId, reason: &str| {
+        settled.contains(&(
+            id.to_string(),
+            Settled::Failed {
+                reason: reason.into(),
+            },
+        ))
+    };
+    assert!(failed(&spoofed, "wrong_sender"));
+    assert!(failed(&mailto, "wrong_sender"));
+    assert!(failed(&read_only, "read_only"));
+    assert!(failed(&unknown, "unknown_collection"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vuln_the_owner_checks_a_peers_object_before_writing_it() {
+    let w = world().await;
+    write(&w.a, &w.account, 1, 2, 2, 1).await;
+    w.b.r.round().await;
+    let good = Bytes::from_static(
+        b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+    );
+    let method = Bytes::from_static(
+        b"BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:m\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+    );
+    let bare_cr = Bytes::from_static(
+        b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:c\rATTENDEE:mailto:eve@example.net\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+    );
+    let card =
+        Bytes::from_static(b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Eve\r\nN:;;;;\r\nEND:VCARD\r\n");
+    let mut ids = Vec::new();
+    for (collection, bytes, on_owner) in [
+        ("/cal/", good.clone(), false),
+        ("/cal/", method.clone(), false),
+        ("/cal/", bare_cr.clone(), true),
+        ("/cal/", card.clone(), false),
+        ("/book/", card.clone(), true),
+        ("/ro/", good.clone(), false),
+        ("/gone/", good.clone(), false),
+    ] {
+        let blob = w.b.local.blobs.put(&tenant(), bytes.clone()).await.unwrap();
+        if on_owner {
+            w.a.local.blobs.put(&tenant(), bytes).await.unwrap();
+        }
+        let id =
+            w.b.r
+                .submit(
+                    &w.account,
+                    CommandBody::PutObject {
+                        collection: collection.into(),
+                        item: None,
+                        blob,
+                        if_version: None,
+                        notify: true,
+                    },
+                )
+                .await
+                .unwrap();
+        ids.push(id);
+    }
+    eventually("every write to settle", || async {
+        w.b.r.flush().await;
+        w.b.r.outbox_len() == 0
+    })
+    .await;
+    let mut queued: Vec<_> = pending(&w.a, &w.account)
+        .await
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    queued.sort();
+    let mut want = vec![ids[0].clone(), ids[4].clone()];
+    want.sort();
+    assert_eq!(queued, want, "only the well-formed objects reach Skein");
+    let settled = w.b.host.settled.lock().unwrap().clone();
+    let failed = |id: &CommandId, reason: &str| {
+        settled.contains(&(
+            id.to_string(),
+            Settled::Failed {
+                reason: reason.into(),
+            },
+        ))
+    };
+    for i in [1, 2, 3] {
+        assert!(failed(&ids[i], "invalid_object"), "write {i}: {settled:?}");
+    }
+    assert!(failed(&ids[5], "read_only"));
+    assert!(failed(&ids[6], "unknown_collection"));
+    assert_eq!(
+        w.a.local
+            .blobs
+            .get(&tenant(), &BlobHash::of(&method))
+            .await
+            .unwrap(),
+        None,
+        "a refused object is never kept on the owner"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

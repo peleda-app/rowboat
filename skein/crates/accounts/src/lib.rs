@@ -19,7 +19,8 @@ use skein_oauth::{Client, OAuthError, TokenManager};
 use skein_pim::{PimError, PimProvider};
 use skein_send::{SendError, Sender};
 use skein_storage::{
-    ControlStore, Expect, Migrate, ObjectKey, Objects, StorageError, decode_record, encode_record,
+    ControlStore, Expect, Migrate, ObjectKey, Objects, StorageError, Version, decode_record,
+    encode_record,
 };
 use tracing::warn;
 
@@ -265,6 +266,44 @@ impl Accounts {
         match self.control.get(tenant, &record_path(account)).await? {
             None => Ok(None),
             Some((bytes, _)) => Ok(Some(decode_record(&bytes)?)),
+        }
+    }
+
+    /// The account with the version of its record, for [`Accounts::replace`]; `None` when
+    /// missing.
+    pub async fn get_versioned(
+        &self,
+        tenant: &TenantId,
+        account: &AccountId,
+    ) -> Result<Option<(AccountRecord, Version)>, AccountError> {
+        match self.control.get(tenant, &record_path(account)).await? {
+            None => Ok(None),
+            Some((bytes, version)) => Ok(Some((decode_record(&bytes)?, version))),
+        }
+    }
+
+    /// Replaces the account record only while it still holds `version` (from
+    /// [`Accounts::get_versioned`]): [`AccountError::Conflict`] when it changed or was deleted
+    /// meanwhile, and nothing is written.
+    pub async fn replace(
+        &self,
+        tenant: &TenantId,
+        record: &AccountRecord,
+        version: Version,
+    ) -> Result<(), AccountError> {
+        match self
+            .control
+            .put(
+                tenant,
+                &record_path(&record.account),
+                encode_record(record)?,
+                Expect::Version(version),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(StorageError::Conflict) => Err(AccountError::Conflict),
+            Err(e) => Err(e.into()),
         }
     }
 

@@ -22,6 +22,7 @@ rowboat-api.workspace = true
 skein-core.workspace = true
 skein-storage.workspace = true
 skein-engine.workspace = true
+skein-itip.workspace = true
 skein-keyring.workspace = true
 baton-core.workspace = true
 baton-command.workspace = true

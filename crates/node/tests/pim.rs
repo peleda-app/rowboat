@@ -264,6 +264,69 @@ async fn a_setup_is_stored_only_after_signing_in() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_setup_keeps_what_changed_while_it_signed_in() {
+    let t = node().await;
+    let account = add(&t, "ada").await;
+    let api = t.node.api();
+    let gate = t.fakes.hold_pim_sign_ins();
+    let setting = {
+        let (api, account) = (api.clone(), account.clone());
+        tokio::spawn(async move { api.set_calendars(&account, Some(dav()), None).await })
+    };
+    until("the sign-in to wait", || async { gate.waiting() > 0 }).await;
+    api.update_account(
+        &account,
+        AccountPatch {
+            paused: Some(true),
+            ..AccountPatch::default()
+        },
+    )
+    .await
+    .unwrap();
+    gate.open();
+    setting.await.unwrap().unwrap();
+    let info = api
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == account)
+        .unwrap();
+    assert!(info.paused, "the pause made during the sign-in stays");
+    wait_collections(&*api, &account, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_setup_never_brings_back_an_account_removed_while_it_signed_in() {
+    let t = node().await;
+    let account = add(&t, "ada").await;
+    let api = t.node.api();
+    let gate = t.fakes.hold_pim_sign_ins();
+    let setting = {
+        let (api, account) = (api.clone(), account.clone());
+        tokio::spawn(async move { api.set_calendars(&account, Some(dav()), None).await })
+    };
+    until("the sign-in to wait", || async { gate.waiting() > 0 }).await;
+    api.remove_account(&account).await.unwrap();
+    gate.open();
+    assert!(setting.await.unwrap().is_err());
+    assert!(
+        api.list_accounts()
+            .await
+            .unwrap()
+            .iter()
+            .all(|a| a.id != account),
+        "the removed account stays removed"
+    );
+    api.sync_now(None).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        t.fakes.pim("ada").connects() <= 1,
+        "nothing syncs the removed account's calendars"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_go_through_the_owner_and_hostile_objects_never_leave() {
     let t = node().await;
     let (account, pim) = with_calendars(&t).await;
@@ -422,13 +485,23 @@ async fn an_invitation_in_a_calendar_is_answered_from_the_account() {
 }
 
 fn invitation_mail(n: usize, uid: &str, auth: Option<&str>) -> Vec<u8> {
+    revised_invitation(n, uid, auth, 0, "090000")
+}
+
+fn revised_invitation(
+    n: usize,
+    uid: &str,
+    auth: Option<&str>,
+    sequence: u32,
+    start: &str,
+) -> Vec<u8> {
     let mut m = String::new();
     if let Some(a) = auth {
         m.push_str(&format!("Authentication-Results: {a}\r\n"));
         m.push_str("DKIM-Signature: v=1; a=rsa-sha256; d=example.org; s=s1; h=from:to:subject; bh=AAAA; b=AAAA\r\n");
     }
     m.push_str(&format!(
-        "From: Bob Example <bob@example.org>\r\nTo: ada@example.com\r\nSubject: Invitation: Visit {n}\r\nMessage-ID: <inv{n}@example.org>\r\nDate: Mon, 30 Nov 2026 09:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b{n}\"\r\n\r\n--b{n}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYou are invited to a visit.\r\n--b{n}\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\nContent-Disposition: attachment; filename=invite.ics\r\n\r\nBEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261101T000000Z\r\nSEQUENCE:0\r\nDTSTART:20261210T090000Z\r\nDTEND:20261210T100000Z\r\nSUMMARY:Visit {n}\r\nLOCATION:Office\r\nORGANIZER;CN=Bob:mailto:bob@example.org\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:ada@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--b{n}--\r\n"
+        "From: Bob Example <bob@example.org>\r\nTo: ada@example.com\r\nSubject: Invitation: Visit {n}\r\nMessage-ID: <inv{n}@example.org>\r\nDate: Mon, 30 Nov 2026 09:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b{n}\"\r\n\r\n--b{n}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYou are invited to a visit.\r\n--b{n}\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\nContent-Disposition: attachment; filename=invite.ics\r\n\r\nBEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261101T000000Z\r\nSEQUENCE:{sequence}\r\nDTSTART:20261210T{start}Z\r\nDTEND:20261210T235900Z\r\nSUMMARY:Visit {n}\r\nLOCATION:Office\r\nORGANIZER;CN=Bob:mailto:bob@example.org\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:ada@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--b{n}--\r\n"
     ));
     m.into_bytes()
 }
@@ -788,4 +861,331 @@ async fn contact_candidates_join_only_authenticated_addresses_and_wait_for_the_p
             .await
             .unwrap()
     );
+}
+
+async fn proposal_of(api: &dyn NodeApi, account: &AccountId, message: &MessageId) -> EventProposal {
+    within("the proposal", async {
+        loop {
+            let found = api
+                .event_proposals(Some(account))
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|p| &p.message == message);
+            if let Some(p) = found {
+                return p;
+            }
+            api.sync_now(Some(account)).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_proposal_replaces_the_accepted_event() {
+    let t = node().await;
+    let (account, pim) = with_calendars(&t).await;
+    let server = t.fakes.server("ada");
+    server
+        .add(
+            "INBOX",
+            &invitation_mail(1, "visit-1@example.org", Some(ALIGNED)),
+            Flags::default(),
+        )
+        .await;
+    let api = t.node.api();
+    let mut stream = api.events();
+    let first = message_with_subject(&*api, &account, "Invitation: Visit 1").await;
+    let p = proposal_of(&*api, &account, &first).await;
+    let added = api
+        .accept_event_proposal(&account, &p.id, &calendar())
+        .await
+        .unwrap();
+    assert_eq!(
+        settled(&t, &mut stream, &account, &added).await,
+        CommandOutcome::Applied
+    );
+    wait_events(&*api, &account, 1).await;
+    server
+        .add(
+            "INBOX",
+            &revised_invitation(2, "visit-1@example.org", Some(ALIGNED), 1, "110000"),
+            Flags::default(),
+        )
+        .await;
+    let second = message_with_subject(&*api, &account, "Invitation: Visit 2").await;
+    let update = proposal_of(&*api, &account, &second).await;
+    assert_eq!(update.change, "update");
+    assert!(update.in_calendar);
+    let replaced = api
+        .accept_event_proposal(&account, &update.id, &calendar())
+        .await
+        .unwrap();
+    assert_ne!(
+        replaced, added,
+        "the update is written, not the first accept answered"
+    );
+    assert_eq!(
+        settled(&t, &mut stream, &account, &replaced).await,
+        CommandOutcome::Applied
+    );
+    let held = pim.contents(CALENDAR).await;
+    assert_eq!(held.len(), 1, "one event with the UID");
+    let held = String::from_utf8(held[0].to_vec()).unwrap();
+    assert!(held.contains("UID:visit-1@example.org\r\n"));
+    assert!(held.contains("DTSTART:20261210T110000Z\r\n"), "{held}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_accept_can_be_accepted_again() {
+    let t = node().await;
+    let (account, pim) = with_calendars(&t).await;
+    t.fakes
+        .server("ada")
+        .add(
+            "INBOX",
+            &invitation_mail(1, "visit-1@example.org", Some(ALIGNED)),
+            Flags::default(),
+        )
+        .await;
+    let api = t.node.api();
+    let mut stream = api.events();
+    let first = message_with_subject(&*api, &account, "Invitation: Visit 1").await;
+    let p = proposal_of(&*api, &account, &first).await;
+    let refused = loop {
+        pim.set_read_only(CALENDAR, true);
+        match api
+            .accept_event_proposal(&account, &p.id, &calendar())
+            .await
+        {
+            Ok(command) => break command,
+            Err(NodeError::Forbidden) => {
+                pim.set_read_only(CALENDAR, false);
+                until("the calendar to be writable again", || async {
+                    api.sync_now(Some(&account)).await.unwrap();
+                    api.list_collections(&account)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|c| c.id == calendar() && !c.read_only)
+                })
+                .await;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    };
+    assert!(matches!(
+        settled(&t, &mut stream, &account, &refused).await,
+        CommandOutcome::Failed { .. }
+    ));
+    pim.set_read_only(CALENDAR, false);
+    until("the calendar to be writable again", || async {
+        api.sync_now(Some(&account)).await.unwrap();
+        api.list_collections(&account)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.id == calendar() && !c.read_only)
+    })
+    .await;
+    let again = within("a second accept", async {
+        loop {
+            let c = api
+                .accept_event_proposal(&account, &p.id, &calendar())
+                .await
+                .unwrap();
+            if c != refused {
+                return c;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        settled(&t, &mut stream, &account, &again).await,
+        CommandOutcome::Applied
+    );
+    assert_eq!(pim.contents(CALENDAR).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_event_deleted_later_can_be_accepted_again() {
+    let t = node().await;
+    let (account, pim) = with_calendars(&t).await;
+    t.fakes
+        .server("ada")
+        .add(
+            "INBOX",
+            &invitation_mail(1, "visit-1@example.org", Some(ALIGNED)),
+            Flags::default(),
+        )
+        .await;
+    let api = t.node.api();
+    let mut stream = api.events();
+    let first = message_with_subject(&*api, &account, "Invitation: Visit 1").await;
+    let p = proposal_of(&*api, &account, &first).await;
+    let added = api
+        .accept_event_proposal(&account, &p.id, &calendar())
+        .await
+        .unwrap();
+    assert_eq!(
+        settled(&t, &mut stream, &account, &added).await,
+        CommandOutcome::Applied
+    );
+    let held = wait_events(&*api, &account, 1).await;
+    let name = held[0]
+        .object
+        .item
+        .as_str()
+        .strip_prefix(CALENDAR)
+        .unwrap()
+        .to_owned();
+    pim.remove(CALENDAR, &name).await;
+    wait_events(&*api, &account, 0).await;
+    let back = proposal_of(&*api, &account, &first).await;
+    let again = within("the accept to be written again", async {
+        loop {
+            let c = api
+                .accept_event_proposal(&account, &back.id, &calendar())
+                .await
+                .unwrap();
+            if c != added {
+                return c;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        settled(&t, &mut stream, &account, &again).await,
+        CommandOutcome::Applied
+    );
+    assert_eq!(pim.contents(CALENDAR).await.len(), 1);
+}
+
+fn calendar_mail(n: usize, parts: &[(&str, &str)]) -> Vec<u8> {
+    let mut m = format!(
+        "From: Bob Example <bob@example.org>\r\nTo: ada@example.com\r\nSubject: Invitation: Visit {n}\r\nMessage-ID: <cal{n}@example.org>\r\nDate: Mon, 30 Nov 2026 09:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b{n}\"\r\n\r\n--b{n}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYou are invited.\r\n"
+    );
+    for (head, body) in parts {
+        m.push_str(&format!("--b{n}\r\n{head}\r\n\r\n{body}"));
+    }
+    m.push_str(&format!("--b{n}--\r\n"));
+    m.into_bytes()
+}
+
+fn request(component: &str, uid: &str, organizer: &str, attendee: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//EN\r\nMETHOD:REQUEST\r\nBEGIN:{component}\r\nUID:{uid}\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261210T090000Z\r\nSUMMARY:Visit\r\nORGANIZER:mailto:{organizer}\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{attendee}\r\nEND:{component}\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+const CALENDAR_PART: &str = "Content-Type: text/calendar; charset=utf-8; method=REQUEST";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vuln_an_invitation_is_answered_from_the_part_the_facts_were_read_from() {
+    let t = node().await;
+    let server = t.fakes.server("ada");
+    let todo = request(
+        "VTODO",
+        "chore-1@evil.example",
+        "eve@evil.example",
+        "ada@example.com",
+    );
+    let event = request(
+        "VEVENT",
+        "visit-1@example.org",
+        "bob@example.org",
+        "ada@example.com",
+    );
+    server
+        .add(
+            "INBOX",
+            &calendar_mail(1, &[(CALENDAR_PART, &todo), (CALENDAR_PART, &event)]),
+            Flags::default(),
+        )
+        .await;
+    let attached = request(
+        "VEVENT",
+        "visit-2@example.org",
+        "bob@example.org",
+        "ada@example.com",
+    );
+    server
+        .add(
+            "INBOX",
+            &calendar_mail(
+                2,
+                &[(
+                    "Content-Type: application/octet-stream; name=invite.ics\r\nContent-Disposition: attachment; filename=invite.ics",
+                    &attached,
+                )],
+            ),
+            Flags::default(),
+        )
+        .await;
+    let account = add(&t, "ada").await;
+    let api = t.node.api();
+    let mut stream = api.events();
+    let mixed = message_with_subject(&*api, &account, "Invitation: Visit 1").await;
+    let command = api
+        .respond_invitation(&account, &mixed, InvitationAnswer::Accepted, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        settled(&t, &mut stream, &account, &command).await,
+        CommandOutcome::Applied
+    );
+    let octet = message_with_subject(&*api, &account, "Invitation: Visit 2").await;
+    let command = api
+        .respond_invitation(&account, &octet, InvitationAnswer::Tentative, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        settled(&t, &mut stream, &account, &command).await,
+        CommandOutcome::Applied
+    );
+    let sent = t.fakes.sender().deliveries();
+    assert_eq!(sent.len(), 2);
+    for (delivery, uid) in sent
+        .iter()
+        .zip(["visit-1@example.org", "visit-2@example.org"])
+    {
+        assert_eq!(delivery.recipients, vec!["bob@example.org"]);
+        let reply = skein_itip::imip::find(&delivery.bytes).expect("an iMIP reply");
+        let text = String::from_utf8_lossy(&reply.calendar).into_owned();
+        assert!(text.contains(uid), "{text}");
+        assert!(!text.contains("evil.example"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_to_another_address_is_refused_before_anything_is_queued() {
+    let t = node().await;
+    let server = t.fakes.server("ada");
+    let event = request(
+        "VEVENT",
+        "visit-1@example.org",
+        "bob@example.org",
+        "ada-alias@relay.example.net",
+    );
+    server
+        .add(
+            "INBOX",
+            &calendar_mail(1, &[(CALENDAR_PART, &event)]),
+            Flags::default(),
+        )
+        .await;
+    let account = add(&t, "ada").await;
+    let api = t.node.api();
+    let invite = message_with_subject(&*api, &account, "Invitation: Visit 1").await;
+    assert_eq!(
+        api.respond_invitation(&account, &invite, InvitationAnswer::Accepted, None)
+            .await,
+        Err(NodeError::NotFound)
+    );
+    api.sync_now(Some(&account)).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(t.fakes.sender().deliveries().is_empty());
 }

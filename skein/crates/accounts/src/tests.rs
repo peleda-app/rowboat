@@ -153,6 +153,68 @@ async fn records_hold_no_secrets_and_passwords_are_sealed() {
 }
 
 #[tokio::test]
+async fn a_replace_never_overwrites_a_newer_or_deleted_record() {
+    let s = setup();
+    let t = TenantId::new("t1").unwrap();
+    let r = record("a", Auth::Password);
+    s.accounts.put(&t, &r).await.unwrap();
+    let (mut stale, version) = s
+        .accounts
+        .get_versioned(&t, &r.account)
+        .await
+        .unwrap()
+        .unwrap();
+    let paused = AccountRecord {
+        paused: true,
+        ..r.clone()
+    };
+    s.accounts.put(&t, &paused).await.unwrap();
+    stale.exclude.clear();
+    assert!(matches!(
+        s.accounts.replace(&t, &stale, version.clone()).await,
+        Err(AccountError::Conflict)
+    ));
+    assert_eq!(
+        s.accounts.get(&t, &r.account).await.unwrap().unwrap(),
+        paused
+    );
+    let (mut fresh, version) = s
+        .accounts
+        .get_versioned(&t, &r.account)
+        .await
+        .unwrap()
+        .unwrap();
+    fresh.exclude.clear();
+    s.accounts
+        .replace(&t, &fresh, version.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.accounts.get(&t, &r.account).await.unwrap().unwrap(),
+        fresh
+    );
+    let (_, version) = s
+        .accounts
+        .get_versioned(&t, &r.account)
+        .await
+        .unwrap()
+        .unwrap();
+    s.accounts.delete(&t, &r.account).await.unwrap();
+    assert!(matches!(
+        s.accounts.replace(&t, &fresh, version).await,
+        Err(AccountError::Conflict)
+    ));
+    assert!(s.accounts.get(&t, &r.account).await.unwrap().is_none());
+    assert!(
+        s.accounts
+            .get_versioned(&t, &r.account)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn the_directory_resolves_credentials_only_when_connecting() {
     let s = setup();
     let t1 = TenantId::new("t1").unwrap();

@@ -33,6 +33,7 @@ pub struct FakeProviders {
     pim_by_user: Arc<Mutex<BTreeMap<String, skein_pim::testing::FakePim>>>,
     password: Arc<Mutex<Option<String>>>,
     pim_password: Arc<Mutex<Option<String>>>,
+    pim_gate: Arc<Mutex<Option<Arc<PimGate>>>>,
     sender: FakeSender,
     aliases: rowboat_aliases_memory::MemoryAliases,
 }
@@ -44,6 +45,7 @@ impl Default for FakeProviders {
             pim_by_user: Arc::default(),
             password: Arc::default(),
             pim_password: Arc::default(),
+            pim_gate: Arc::default(),
             sender: FakeSender::default(),
             aliases: rowboat_aliases_memory::MemoryAliases::new(ALIAS_KEY),
         }
@@ -91,6 +93,16 @@ impl FakeProviders {
     /// is set).
     pub fn require_pim_password(&self, password: &str) {
         *self.pim_password.lock().unwrap() = Some(password.to_owned());
+    }
+
+    /// Holds every calendars and contacts sign-in until the returned gate is opened.
+    pub fn hold_pim_sign_ins(&self) -> Arc<PimGate> {
+        let gate = Arc::new(PimGate {
+            open: tokio::sync::Semaphore::new(0),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+        });
+        *self.pim_gate.lock().unwrap() = Some(gate.clone());
+        gate
     }
 
     /// The fake calendars and contacts server for the user name `username` (the setup's user
@@ -179,6 +191,45 @@ impl ProviderFactory for FakeProviders {
 
 struct RefusingPim;
 
+/// A gate calendars and contacts sign-ins wait at ([`FakeProviders::hold_pim_sign_ins`]).
+pub struct PimGate {
+    open: tokio::sync::Semaphore,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl PimGate {
+    /// How many sign-ins wait at the gate now.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Lets every sign-in through, now and later.
+    pub fn open(&self) {
+        self.open
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+    }
+}
+
+struct GatedPim {
+    gate: Arc<PimGate>,
+    inner: Arc<dyn skein_pim::PimProvider>,
+}
+
+#[async_trait]
+impl skein_pim::PimProvider for GatedPim {
+    async fn connect(&self) -> Result<Box<dyn skein_pim::PimSession>, skein_pim::PimError> {
+        self.gate
+            .waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let permit = self.gate.open.acquire().await;
+        self.gate
+            .waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        drop(permit);
+        self.inner.connect().await
+    }
+}
+
 #[async_trait]
 impl skein_pim::PimProvider for RefusingPim {
     async fn connect(&self) -> Result<Box<dyn skein_pim::PimSession>, skein_pim::PimError> {
@@ -215,7 +266,11 @@ impl skein_accounts::PimFactory for FakeProviders {
             .filter(|u| !u.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| Self::username(record));
-        Ok(Arc::new(self.pim(&user)))
+        let inner: Arc<dyn skein_pim::PimProvider> = Arc::new(self.pim(&user));
+        Ok(match self.pim_gate.lock().unwrap().clone() {
+            Some(gate) => Arc::new(GatedPim { gate, inner }),
+            None => inner,
+        })
     }
 }
 

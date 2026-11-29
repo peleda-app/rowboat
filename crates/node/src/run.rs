@@ -138,6 +138,7 @@ impl Node {
             hub: core.hub.clone(),
             overlay: core.overlay.clone(),
             sends: core.sends.clone(),
+            accepts: core.accepts.clone(),
             chores: core.chores.clone(),
             synced: core.synced.clone(),
         });
@@ -625,6 +626,19 @@ async fn housekeeping(
                         && let Err(e) = crate::api::settle_draft(&core, &command, sent).await
                     {
                         warn!(command = %command, error = %e, "settling a draft failed");
+                    }
+                }
+                Some(Chore::Accepted { account, command, done }) => {
+                    let settled = crate::proposals::settle_accept(
+                        &*core.local.control,
+                        &core.tenant,
+                        &account,
+                        &command,
+                        done,
+                    )
+                    .await;
+                    if let Err(e) = settled {
+                        warn!(command = %command, error = %e, "settling an accept failed");
                     }
                 }
                 Some(Chore::Arrived { account, checkpoint, added }) => {
