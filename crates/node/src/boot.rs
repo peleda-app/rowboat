@@ -248,6 +248,7 @@ pub struct NodeBuilder {
     fallback: Option<crate::FallbackTiming>,
     label: Option<String>,
     advertise: Vec<std::net::SocketAddr>,
+    relay_tickets: Option<crate::RelayTickets>,
     #[cfg(feature = "testing")]
     flush: bool,
 }
@@ -326,6 +327,8 @@ pub(crate) struct Core {
     pub aliases: crate::aliases::Aliases,
     /// The Original view's fetcher, cache and the content permits.
     pub original: crate::original::Original,
+    /// The relay ticket source and the ticket it last gave.
+    pub relay: crate::relay::Relay,
 }
 
 impl Core {
@@ -431,6 +434,7 @@ impl Node {
             flush: true,
             label: None,
             advertise: Vec::new(),
+            relay_tickets: None,
         }
     }
 
@@ -627,6 +631,16 @@ impl NodeBuilder {
     /// (`rename_node`) takes its place.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// Where the node gets relay tickets for its link and the edge key they must verify under
+    /// (NODE.md, "Relays"). The node fetches one at start, checks it with
+    /// `rowboat_relay::accept` under Peleda's edge domain, hands it to its endpoints (which show
+    /// it to Peleda's fleet relays, never to the group's own) and renews it before it expires.
+    /// Without it, or with endpoints that have no relays, the node uses relays on their free tier.
+    pub fn relay_tickets(mut self, tickets: crate::RelayTickets) -> Self {
+        self.relay_tickets = Some(tickets);
         self
     }
 
@@ -1137,6 +1151,7 @@ impl NodeBuilder {
                 self.profile.content_workers(),
                 self.profile.view_cache_bytes(),
             ),
+            relay: crate::relay::Relay::new(self.relay_tickets),
         });
         crate::activity::load(&core).await;
         let _ = core

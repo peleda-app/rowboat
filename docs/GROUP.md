@@ -156,7 +156,7 @@ Each is a test in the crate that owns the check (TEST-5):
 
 **B4. Revocation notices.** A node that refuses a peer because the log revoked it answers on one link protocol only, `revoked` (ALPN `peleda/revoked/1` with Peleda's prefix), with the log suffix from the peer's last known head to the `RevokeNode` entry, plus any `wipe` command for that node. Only keys the log ever certified and then revoked may use it, and the answer is the same signed entries anyone could verify; no new authority is created.
 
-Address hints travel in signed heartbeats (`liveness-mesh`); no DNS-based discovery is used by default (`baton-link-iroh`'s `Discovery::Disabled`). Relays are configured per group: the server's relay URL is part of its node record in the group (an application value in the server's heartbeats), Peleda's relay is the fallback the app ships. Tests run iroh with relays disabled or against a local relay on loopback.
+Address hints travel in signed heartbeats (`liveness-mesh`); no DNS-based discovery is used by default (`baton-link-iroh`'s `Discovery::Disabled`). Relays are configured per group: the server's relay URL is part of its node record in the group (an application value in the server's heartbeats), Peleda's fleet relays (a signed fleet document, rendezvous hashing of the group id) follow it. Since 2026-11-29 the client side is built (NODE.md, "Relays"): the plan, failover, relay tickets with renewal, `link_status`, and invites carrying the relay the pairing endpoint uses, so devices on different networks pair through it. Tests run iroh with relays disabled or against a local relay on loopback (`baton-relay-local`).
 
 ## Journal replication
 

@@ -605,6 +605,39 @@ async fn reopen_timed(
     clock: Arc<dyn crate::Clock>,
     endpoints: Option<Arc<dyn rowboat_endpoint::Endpoints>>,
 ) -> Result<Node, BuildError> {
+    reopen_full(dir, fakes, keystore, timing, clock, endpoints, None).await
+}
+
+/// [`reopen_on`] with a relay ticket source ([`crate::NodeBuilder::relay_tickets`]).
+pub async fn reopen_with_tickets(
+    dir: &tempfile::TempDir,
+    fakes: &FakeProviders,
+    keystore: &MemoryKeystore,
+    clock: Arc<dyn crate::Clock>,
+    endpoints: Arc<dyn rowboat_endpoint::Endpoints>,
+    tickets: crate::RelayTickets,
+) -> Result<Node, BuildError> {
+    reopen_full(
+        dir,
+        fakes,
+        keystore,
+        fast(0),
+        clock,
+        Some(endpoints),
+        Some(tickets),
+    )
+    .await
+}
+
+async fn reopen_full(
+    dir: &tempfile::TempDir,
+    fakes: &FakeProviders,
+    keystore: &MemoryKeystore,
+    timing: TestTiming,
+    clock: Arc<dyn crate::Clock>,
+    endpoints: Option<Arc<dyn rowboat_endpoint::Endpoints>>,
+    tickets: Option<crate::RelayTickets>,
+) -> Result<Node, BuildError> {
     let content: Arc<dyn Content> = Arc::new(rinse_mail_direct::DirectContent::new());
     let keystore: Arc<dyn Keystore> = Arc::new(keystore.clone());
     let mut builder = Node::builder()
@@ -618,6 +651,9 @@ async fn reopen_timed(
         .without_flush();
     if let Some(e) = endpoints {
         builder = builder.endpoints(e);
+    }
+    if let Some(t) = tickets {
+        builder = builder.relay_tickets(t);
     }
     let node = builder.build().await?;
     node.start().await;

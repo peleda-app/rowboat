@@ -1,0 +1,22 @@
+[package]
+name = "baton-relay-local"
+description = "An iroh relay server on loopback for tests, with an admission policy that sees each client's proven key and bearer token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.dojo]
+kind = "test"
+
+[dependencies]
+baton-link.workspace = true
+iroh-relay.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

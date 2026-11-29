@@ -59,11 +59,26 @@ impl Discovery {
 /// Configuration of an [`IrohLink`](crate::IrohLink).
 #[derive(Debug, Clone)]
 pub struct IrohConfig {
-    /// Relays to keep a home connection to and to reach peers through. Empty (the default)
-    /// disables relays: only direct paths work. No public relay is used unless its URL is listed
-    /// here. Plain `http` relays (here and in hints) are refused unless the host is a loopback
+    /// The group's own relays (its server's), tried first and never shown a ticket. With
+    /// [`IrohConfig::fleet_relays`] they form the [`crate::RelayPlan`]: the link keeps one home
+    /// connection to the first relay of the plan that answers. When both are empty (the default)
+    /// relays are disabled: only direct paths work. No public relay is used unless its URL is
+    /// listed. Plain `http` relays (here and in hints) are refused unless the host is a loopback
     /// address.
     pub relays: Vec<RelayUrl>,
+    /// The fleet's relays in failover order, usually from [`crate::RelayPlan::from_fleet`]; the
+    /// relay ticket is presented to these. Empty by default.
+    pub fleet_relays: Vec<RelayUrl>,
+    /// The relay ticket presented to fleet relays as a bearer token (see
+    /// [`crate::relay_token`]), if any. `None` by default.
+    pub relay_ticket: Option<Vec<u8>>,
+    /// How long the home relay may stay unconnected before the link moves to the next relay of
+    /// the plan (wrapping around after the last). 15 seconds by default.
+    pub relay_failover: std::time::Duration,
+    /// Whether direct paths are used. `true` by default; `false` binds no UDP socket, so every
+    /// connection goes through a relay (a device behind a network that blocks UDP, and tests of
+    /// two separate networks).
+    pub direct: bool,
     /// How peers without hints are found. Disabled by default.
     pub discovery: Discovery,
     /// Local socket addresses to bind. Empty (the default) binds every interface on IPv4 and,
@@ -115,6 +130,10 @@ impl Default for IrohConfig {
     fn default() -> Self {
         Self {
             relays: Vec::new(),
+            fleet_relays: Vec::new(),
+            relay_ticket: None,
+            relay_failover: Duration::from_secs(15),
+            direct: true,
             discovery: Discovery::Disabled,
             bind: Vec::new(),
             post_quantum: PostQuantum::Required,

@@ -37,6 +37,9 @@ baton-identity = { path = "baton/crates/identity" }
 baton-link = { path = "baton/crates/link" }
 baton-link-memory = { path = "baton/crates/link-memory" }
 baton-link-iroh = { path = "baton/crates/link-iroh" }
+baton-ticket = { path = "baton/crates/ticket" }
+baton-relay-local = { path = "baton/crates/relay-local" }
+baton-fleet = { path = "baton/crates/fleet" }
 baton-mesh = { path = "baton/crates/mesh" }
 baton-mesh-memory = { path = "baton/crates/mesh-memory" }
 baton-mesh-link = { path = "baton/crates/mesh-link" }
@@ -99,6 +102,9 @@ skein-pim-jmap = { path = "skein/crates/pim-jmap", version = "0.0.0" }
 skein-throttle = { path = "skein/crates/throttle", version = "0.0.0" }
 
 rowboat-api = { path = "crates/api" }
+rowboat-edge = { path = "crates/edge" }
+rowboat-relay = { path = "crates/relay" }
+rowboat-relay-memory = { path = "crates/relay-memory" }
 rowboat-keystore = { path = "crates/keystore" }
 rowboat-keystore-memory = { path = "crates/keystore-memory" }
 rowboat-keystore-file = { path = "crates/keystore-file" }
@@ -177,6 +183,7 @@ hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "s
 iroh = { version = "1.5", default-features = false, features = ["tls-aws-lc-rs"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 mail-parser = "1"
+iroh-relay = { version = "1.5", default-features = false, features = ["server"] }
 noq = { version = "1.5", default-features = false, features = ["rustls"] }
 object_store = { version = "0.14", features = ["aws"] }
 opentelemetry = "0.33"

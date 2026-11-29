@@ -251,3 +251,76 @@ mod tests {
         }
     }
 }
+
+/// Which relay this node keeps its home connection to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayKind {
+    /// Relays are off: only direct paths work.
+    None,
+    /// The group's own relay (its server's): free.
+    Own,
+    /// One of Peleda's fleet relays: free for rendezvous, traffic needs a ticket.
+    Fleet,
+}
+
+/// The relay ticket, as this node holds and uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum RelayTicket {
+    /// No ticket source is configured, or it has given no ticket yet.
+    None,
+    /// The source says there is no entitlement (no subscription): traffic through Peleda's
+    /// relays is capped to the free tier.
+    NoEntitlement,
+    /// A valid ticket is held and presented to fleet relays.
+    Valid {
+        /// When it expires, milliseconds since the Unix epoch; renewal starts well before.
+        expires_at: i64,
+    },
+    /// The held ticket expired and renewal has not succeeded yet.
+    Expired,
+    /// The ticket source gave a ticket this node refuses (another signer, key or domain, a closed
+    /// window, no relay grant) and no valid one is held: the node is on the free tier and asks
+    /// again with backoff. Relays never say whether they pay for a ticket, so this is the node's
+    /// own check, the same one relays run.
+    Refused,
+}
+
+/// How traffic to one node of the group flows right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerPath {
+    /// Directly between the two devices.
+    Direct,
+    /// Through a relay.
+    Relay,
+    /// No live connection at the moment.
+    Idle,
+}
+
+/// One other node of the group and how this node reaches it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerLink {
+    /// The node's id.
+    pub node_id: String,
+    /// How traffic flows to it now.
+    pub path: PeerPath,
+}
+
+/// How this node is connected: its relay, its ticket and the path to each other node, so the app
+/// can say what is happening (directly, through the group's server, through Peleda's relay on the
+/// free tier or with a subscription).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkStatus {
+    /// Which relay is in use.
+    pub relay: RelayKind,
+    /// The relay's URL, `None` when relays are off.
+    pub relay_url: Option<String>,
+    /// Whether the node is connected to its relay now.
+    pub relay_connected: bool,
+    /// The relay ticket.
+    pub ticket: RelayTicket,
+    /// Every other counting node of the group, by node id.
+    pub peers: Vec<PeerLink>,
+}

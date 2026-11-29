@@ -263,10 +263,12 @@ pub async fn announce(
 }
 
 /// Serves exchanges on `link` until the link closes or the task is aborted, at most 8 at once.
+/// Each exchange answers with the latest value of `hint`, so a node whose relay or sockets changed
+/// tells its peers where it is now.
 pub async fn serve(
     m: Arc<Membership>,
     link: Arc<dyn Link>,
-    hint: WireHint,
+    hint: tokio::sync::watch::Receiver<WireHint>,
     limit: Duration,
 ) -> Result<JoinHandle<()>, MembershipError> {
     let mut incoming = link
@@ -280,7 +282,7 @@ pub async fn serve(
                 continue;
             };
             let m = m.clone();
-            let hint = hint.clone();
+            let hint = hint.borrow().clone();
             tokio::spawn(async move {
                 let _ = exchange(inc.stream, &m, &inc.peer, &hint, limit).await;
                 drop(slot);

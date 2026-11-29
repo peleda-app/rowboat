@@ -458,6 +458,25 @@ async fn group(api: &dyn NodeApi, info: &NodeInfo) {
     accounts.dedup();
     assert_eq!(accounts.len(), status.leaders.len(), "each account once");
 
+    let link = api.link_status().await.unwrap();
+    assert!(
+        link.peers.iter().all(|p| p.node_id != info.node_id),
+        "the link status lists other nodes only"
+    );
+    let mut ids: Vec<_> = link.peers.iter().map(|p| p.node_id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), link.peers.len(), "each peer once");
+    assert!(
+        link.peers.windows(2).all(|w| w[0].node_id < w[1].node_id),
+        "peers sorted by node id"
+    );
+    assert_eq!(
+        link.relay == RelayKind::None,
+        link.relay_url.is_none(),
+        "a relay kind exactly when a relay is named"
+    );
+
     let nodes = api.list_nodes().await.unwrap();
     let mine: Vec<_> = nodes.iter().filter(|n| n.this_node).collect();
     assert_eq!(mine.len(), 1, "exactly one node is this one");

@@ -97,7 +97,7 @@ fn class_name(class: NodeClass) -> &'static str {
 
 struct Net {
     link: Arc<dyn Link>,
-    hint: WireHint,
+    hint: tokio::sync::watch::Sender<WireHint>,
     serve: JoinHandle<()>,
     notices: JoinHandle<()>,
 }
@@ -301,6 +301,11 @@ impl NodeGroup {
         .boxed()
     }
 
+    /// The relay side of the node's endpoints, when they have one.
+    pub(crate) fn relays(&self) -> Option<Arc<dyn rowboat_endpoint::Relays>> {
+        self.endpoints.as_ref().and_then(|e| e.relays())
+    }
+
     pub(crate) fn membership(&self) -> Result<Arc<Membership>, NodeError> {
         if self.moved.load(Ordering::SeqCst) {
             return Err(NodeError::Busy);
@@ -346,7 +351,7 @@ impl NodeGroup {
     async fn ensure_net(self: &Arc<Self>) -> Result<(Arc<dyn Link>, WireHint), NodeError> {
         let mut net = self.net.lock().await;
         if let Some(n) = net.as_ref() {
-            return Ok((n.link.clone(), n.hint.clone()));
+            return Ok((n.link.clone(), self.hint_now(n)));
         }
         let endpoints = self
             .endpoints
@@ -358,7 +363,8 @@ impl NodeGroup {
             .await
             .map_err(|_| NodeError::ServerUnreachable)?;
         let hint = WireHint::from_peer(&bound.hint);
-        let serve = sync::serve(m.clone(), bound.link.clone(), hint.clone(), SYNC_LIMIT)
+        let (current, watched) = tokio::sync::watch::channel(hint.clone());
+        let serve = sync::serve(m.clone(), bound.link.clone(), watched, SYNC_LIMIT)
             .await
             .map_err(err)?;
         let notices = rowboat_group::notice::serve(
@@ -376,11 +382,43 @@ impl NodeGroup {
         }
         *net = Some(Net {
             link: bound.link.clone(),
-            hint: hint.clone(),
+            hint: current,
             serve,
             notices,
         });
         Ok((bound.link, hint))
+    }
+
+    fn hint_now(&self, n: &Net) -> WireHint {
+        if let Some(h) = self.relays().and_then(|r| r.hint(&n.link.local())) {
+            let now = WireHint::from_peer(&h);
+            n.hint.send_if_modified(|held| {
+                let changed = *held != now;
+                if changed {
+                    *held = now;
+                }
+                changed
+            });
+        }
+        n.hint.borrow().clone()
+    }
+
+    /// Picks up where the link is reached now (its relay after a failover, its sockets after a
+    /// rebind) and, when that changed, announces it to the group so peers dial the new place.
+    /// Returns whether it changed.
+    pub(crate) async fn refresh_hint(&self) -> bool {
+        let changed = {
+            let net = self.net.lock().await;
+            let Some(n) = net.as_ref() else {
+                return false;
+            };
+            let before = n.hint.borrow().clone();
+            self.hint_now(n) != before
+        };
+        if changed {
+            self.announce_later();
+        }
+        changed
     }
 
     /// Exchanges heads with every peer it can reach; brings the link up first when the group has
@@ -646,7 +684,7 @@ impl NodeGroup {
             .net
             .try_lock()
             .ok()
-            .and_then(|n| n.as_ref().map(|n| (n.link.clone(), n.hint.clone())));
+            .and_then(|n| n.as_ref().map(|n| (n.link.clone(), self.hint_now(n))));
         if let Some((link, hint)) = net {
             self.tasks.spawn(async move {
                 let _ = sync::announce(&m, &link, &hint, SYNC_LIMIT).await;

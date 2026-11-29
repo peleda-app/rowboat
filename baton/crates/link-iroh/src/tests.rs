@@ -74,7 +74,10 @@ async fn endpoint_id_is_the_identity_key() {
         .await
         .unwrap();
     assert_eq!(link.local(), id.public());
-    assert_eq!(link.inner.endpoint.id().as_bytes(), &id.public().to_bytes());
+    assert_eq!(
+        link.inner.ep().unwrap().id().as_bytes(),
+        &id.public().to_bytes()
+    );
     link.close().await;
 }
 

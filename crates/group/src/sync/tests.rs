@@ -20,19 +20,22 @@ struct Net {
     m: Arc<Membership>,
     link: Arc<dyn Link>,
     hint: WireHint,
+    current: tokio::sync::watch::Sender<WireHint>,
     task: JoinHandle<()>,
 }
 
 async fn up(endpoints: &dyn Endpoints, m: Arc<Membership>) -> Net {
     let bound = endpoints.bind(&m.keys().identity, m.trust()).await.unwrap();
     let hint = WireHint::from_peer(&bound.hint);
-    let task = serve(m.clone(), bound.link.clone(), hint.clone(), LIMIT)
+    let (current, watched) = tokio::sync::watch::channel(hint.clone());
+    let task = serve(m.clone(), bound.link.clone(), watched, LIMIT)
         .await
         .unwrap();
     Net {
         m,
         link: bound.link,
         hint,
+        current,
         task,
     }
 }
@@ -147,6 +150,24 @@ async fn three_nodes_follow_and_revoke(endpoints: Arc<dyn Endpoints>) {
         !b.m.is_revoked(),
         "the revoked node has not heard (revocation notices are B4)"
     );
+    for n in [&a, &b, &c] {
+        n.task.abort();
+        n.link.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_node_answers_with_its_hint_of_now() {
+    let (_clock, _, [a, b, c]) = trio(&MemoryEndpoints::new()).await;
+    let moved = WireHint {
+        direct: a.hint.direct.clone(),
+        relay: Some("https://moved.relay.example.net".into()),
+    };
+    a.current.send_replace(moved.clone());
+    exchange_with(&b.m, &b.link, &a.m.node(), &b.hint, LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(b.m.peer(&a.m.node()).unwrap().hint, moved);
     for n in [&a, &b, &c] {
         n.task.abort();
         n.link.close().await;

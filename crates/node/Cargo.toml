@@ -86,6 +86,8 @@ rowboat-push-send.workspace = true
 rowboat-push-send-link.workspace = true
 skein-storage-tiered.workspace = true
 rowboat-endpoint.workspace = true
+rowboat-relay.workspace = true
+rowboat-edge.workspace = true
 rowboat-endpoint-iroh.workspace = true
 baton-lease.workspace = true
 baton-lease-cas.workspace = true
@@ -113,6 +115,11 @@ rinse-mail-direct = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+rowboat-relay-memory.workspace = true
+baton-relay-local.workspace = true
+baton-ticket.workspace = true
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
 baton-core = { workspace = true, features = ["tokio-clock"] }
 rowboat-api = { workspace = true, features = ["testing"] }
 rowboat-endpoint-memory.workspace = true
@@ -182,6 +189,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "original"
+required-features = ["testing"]
+
+[[test]]
+name = "relay"
 required-features = ["testing"]
 
 [lints]

@@ -1923,6 +1923,10 @@ impl NodeApi for Api {
         Ok(GroupStatus { server, leaders })
     }
 
+    async fn link_status(&self) -> Result<rowboat_api::LinkStatus, NodeError> {
+        Ok(crate::relay::status(self.core()))
+    }
+
     async fn takeover_delay(&self) -> Result<rowboat_api::TakeoverDelay, NodeError> {
         crate::push::takeover(self.core()).await
     }

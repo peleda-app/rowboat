@@ -124,6 +124,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "baton-fleet"
+version = "0.0.0"
+dependencies = [
+ "baton-ticket",
+ "blake3",
+ "data-encoding",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "baton-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -131,6 +144,7 @@ dependencies = [
  "baton-core",
  "baton-drop",
  "baton-fetch",
+ "baton-fleet",
  "baton-group",
  "baton-group-server",
  "baton-identity",
@@ -143,6 +157,7 @@ dependencies = [
  "baton-seal",
  "baton-state",
  "baton-state-memory",
+ "baton-ticket",
  "bytes",
  "futures",
  "libfuzzer-sys",
@@ -332,6 +347,17 @@ dependencies = [
  "baton-state",
  "bytes",
  "zeroize",
+]
+
+[[package]]
+name = "baton-ticket"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "postcard",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]

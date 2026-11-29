@@ -12,7 +12,7 @@ pub mod testing;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use baton_identity::Identity;
+use baton_identity::{Identity, PublicKey};
 use baton_link::{Link, PeerHint, Trust};
 
 /// Why an endpoint could not be bound. Carries no address or key.
@@ -44,6 +44,76 @@ impl std::fmt::Debug for Endpoint {
     }
 }
 
+/// How traffic to one peer flows right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficPath {
+    /// Directly between the two endpoints.
+    Direct,
+    /// Through a relay.
+    Relay,
+}
+
+/// How the relay ticket is used with the current relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TicketUse {
+    /// No ticket, or the current relay is the group's own relay, which is never shown one.
+    #[default]
+    None,
+    /// Presented to the current relay. A relay that does not pay for a ticket admits the endpoint
+    /// on its free tier without saying so, so the node checks a ticket before it sets it.
+    Presented,
+}
+
+/// The state of the relay the factory's endpoints keep their home connection to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RelayState {
+    /// The relay in use, `None` when relays are off.
+    pub relay: Option<String>,
+    /// Whether it is the group's own relay (free) rather than one of the fleet's.
+    pub own: bool,
+    /// Whether the endpoint is connected to it now.
+    pub connected: bool,
+    /// Whether a ticket is held for the node's link.
+    pub ticket_held: bool,
+    /// How the ticket is used with the current relay.
+    pub ticket: TicketUse,
+}
+
+/// The relay side of an endpoint factory: what the node sees and steers about relays.
+///
+/// Guarantees (checked by [`testing::relays`]): `status`, `path` and `hint` answer at once and
+/// never fail; `hint` follows the endpoint (its relay after a failover, its sockets after a
+/// rebind); `set_ticket` and `set_group` apply to every endpoint the factory has bound and to
+/// every later one, are idempotent, try every endpoint even when one fails, and leave the
+/// endpoints usable when they fail.
+#[async_trait]
+pub trait Relays: Send + Sync {
+    /// The state of the home relay of the factory's longest-lived endpoint.
+    fn status(&self) -> RelayState;
+
+    /// How traffic to `peer` flows on any of the factory's endpoints: `Direct` when one has a
+    /// direct path, `Relay` when only relayed paths exist, `None` without a live connection.
+    fn path(&self, peer: &PublicKey) -> Option<TrafficPath>;
+
+    /// Where peers reach the live endpoint whose key is `key` now: the [`Endpoint::hint`] it was
+    /// bound with, updated for the relay it moved to and the sockets it holds. `None` when the
+    /// factory holds no live endpoint for `key`.
+    fn hint(&self, key: &PublicKey) -> Option<PeerHint>;
+
+    /// Sets the relay ticket of the endpoint whose key is `subject` (the node's link), or clears
+    /// it with `None`. Only that endpoint presents it, and only to fleet relays (never to the
+    /// group's own); endpoints for other keys (pairing endpoints) never see it.
+    async fn set_ticket(
+        &self,
+        subject: &PublicKey,
+        ticket: Option<Vec<u8>>,
+    ) -> Result<(), EndpointError>;
+
+    /// Sets the group whose id picks the fleet relay by rendezvous hashing, so every device of
+    /// the group lands on the same relay.
+    async fn set_group(&self, group: &[u8]) -> Result<(), EndpointError>;
+}
+
 /// Binds endpoints.
 ///
 /// Guarantees (checked by [`testing::endpoints`]):
@@ -61,6 +131,12 @@ pub trait Endpoints: Send + Sync {
         identity: &Identity,
         trust: Arc<dyn Trust>,
     ) -> Result<Endpoint, EndpointError>;
+
+    /// The relay side of this factory, when its transport uses relays; `None` (the default) for
+    /// transports without them.
+    fn relays(&self) -> Option<Arc<dyn Relays>> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -408,6 +408,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "baton-fleet"
+version = "0.0.0"
+dependencies = [
+ "baton-ticket",
+ "blake3",
+ "data-encoding",
+ "ed25519-dalek 2.2.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "baton-group"
 version = "0.0.0"
 dependencies = [
@@ -517,8 +530,11 @@ name = "baton-link-iroh"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "baton-fleet",
  "baton-identity",
  "baton-link",
+ "baton-ticket",
+ "data-encoding",
  "futures",
  "iroh",
  "noq",
@@ -596,6 +612,17 @@ dependencies = [
  "baton-state",
  "bytes",
  "zeroize",
+]
+
+[[package]]
+name = "baton-ticket"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "postcard",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4376,6 +4403,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowboat-edge"
+version = "0.0.0"
+dependencies = [
+ "baton-fleet",
+ "baton-ticket",
+]
+
+[[package]]
 name = "rowboat-endpoint"
 version = "0.0.0"
 dependencies = [
@@ -4390,10 +4425,15 @@ name = "rowboat-endpoint-iroh"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "baton-fleet",
  "baton-identity",
  "baton-link",
  "baton-link-iroh",
+ "baton-ticket",
+ "futures",
  "rowboat-endpoint",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -4519,6 +4559,7 @@ dependencies = [
  "rowboat-discover-net",
  "rowboat-discover-srv",
  "rowboat-discover-table",
+ "rowboat-edge",
  "rowboat-endpoint",
  "rowboat-endpoint-iroh",
  "rowboat-group",
@@ -4526,6 +4567,7 @@ dependencies = [
  "rowboat-push",
  "rowboat-push-send",
  "rowboat-push-send-link",
+ "rowboat-relay",
  "rowboat-remote",
  "rowboat-remote-http",
  "rowboat-rules",
@@ -4635,6 +4677,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "rowboat-relay"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "baton-ticket",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -179,6 +179,30 @@ impl Node {
             timing.heartbeat,
             self.stop.subscribe(),
         )));
+        if let Some(relays) = core.group.relays() {
+            let _ = relays.set_group(core.tenant.as_str().as_bytes()).await;
+            let hint_tick = match core.profile {
+                crate::Profile::Test(t) => t.poll,
+                _ => crate::relay::HINT_EVERY,
+            };
+            tasks.push(tokio::spawn(crate::relay::follow_hint(
+                core.group.clone(),
+                hint_tick,
+                self.stop.subscribe(),
+            )));
+            if core.relay.tickets.is_some() {
+                let tick = match core.profile {
+                    crate::Profile::Test(t) => t.poll,
+                    _ => Duration::from_secs(60),
+                };
+                tasks.push(tokio::spawn(crate::relay::keep_ticket(
+                    Arc::downgrade(&core),
+                    relays,
+                    tick,
+                    self.stop.subscribe(),
+                )));
+            }
+        }
         let group = core.group.clone();
         let group_every = match core.profile {
             crate::Profile::Test(t) => t.poll * 4,

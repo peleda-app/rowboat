@@ -559,3 +559,35 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn the_link_status_has_a_stable_json_shape_for_the_app() {
+    let s = LinkStatus {
+        relay: RelayKind::Fleet,
+        relay_url: Some("https://eu1.relay.example.net".into()),
+        relay_connected: true,
+        ticket: RelayTicket::Valid {
+            expires_at: 1_800_000_000_000,
+        },
+        peers: vec![PeerLink {
+            node_id: "n1".into(),
+            path: PeerPath::Relay,
+        }],
+    };
+    let json = serde_json::to_string(&s).unwrap();
+    assert_eq!(
+        json,
+        r#"{"relay":"fleet","relay_url":"https://eu1.relay.example.net","relay_connected":true,"ticket":{"state":"valid","expires_at":1800000000000},"peers":[{"node_id":"n1","path":"relay"}]}"#
+    );
+    assert_eq!(serde_json::from_str::<LinkStatus>(&json).unwrap(), s);
+    for (t, j) in [
+        (RelayTicket::None, r#"{"state":"none"}"#),
+        (RelayTicket::NoEntitlement, r#"{"state":"no_entitlement"}"#),
+        (RelayTicket::Expired, r#"{"state":"expired"}"#),
+        (RelayTicket::Refused, r#"{"state":"refused"}"#),
+    ] {
+        assert_eq!(serde_json::to_string(&t).unwrap(), j);
+    }
+    assert_eq!(serde_json::to_string(&PeerPath::Idle).unwrap(), r#""idle""#);
+    assert_eq!(serde_json::to_string(&RelayKind::Own).unwrap(), r#""own""#);
+}
