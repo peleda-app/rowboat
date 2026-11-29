@@ -1,0 +1,27 @@
+[package]
+name = "rowboat-relay-memory"
+description = "rowboat-relay in memory: a ticket source that signs relay tickets with a key it holds, for tests and development"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "implementation"
+implements = "rowboat-relay"
+
+[dependencies]
+rowboat-relay.workspace = true
+baton-ticket.workspace = true
+async-trait.workspace = true
+ed25519-dalek.workspace = true
+
+[dev-dependencies]
+rowboat-relay = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

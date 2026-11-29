@@ -1,0 +1,26 @@
+[package]
+name = "baton-fleet"
+description = "The signed fleet document (regions, servers, health) and rendezvous hashing of a group over the healthy servers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.dojo]
+kind = "library"
+
+[dependencies]
+baton-ticket.workspace = true
+blake3.workspace = true
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

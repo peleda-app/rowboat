@@ -40,9 +40,9 @@ pub use events::{
     MAX_NEW_MAIL, NewMail, NodeEvent, SendOutcome,
 };
 pub use group::{
-    AccountLeader, GroupStatus, InviteInfo, InviteKind, MAX_TAKEOVER_DELAY_MS,
-    MIN_TAKEOVER_DELAY_MS, MembershipStatus, NodeSummary, PairingInvite, PairingResult, Revoked,
-    ServerState, TakeoverDelay, WipeMode, Withdrawn,
+    AccountLeader, GroupStatus, InviteInfo, InviteKind, LinkStatus, MAX_TAKEOVER_DELAY_MS,
+    MIN_TAKEOVER_DELAY_MS, MembershipStatus, NodeSummary, PairingInvite, PairingResult, PeerLink,
+    PeerPath, RelayKind, RelayTicket, Revoked, ServerState, TakeoverDelay, WipeMode, Withdrawn,
 };
 pub use ids::{
     AccountId, CollectionId, CommandId, DraftId, EmailAddress, ItemId, MAX_ADDRESS, MailboxId,
@@ -397,6 +397,14 @@ pub trait NodeApi: Send + Sync {
     /// Asks the arbiter for each account, so it may take up to its timeout when the arbiter is
     /// silent.
     async fn group_status(&self) -> Result<GroupStatus, NodeError>;
+
+    /// How this node is connected (NODE.md, "Relays"): the relay it keeps its home connection to
+    /// (the group's own server's first, else Peleda's fleet relay its group hashes to), whether it
+    /// is connected, the relay ticket (none, no entitlement, valid until, expired, refused) and,
+    /// for every other counting node of the group, whether traffic flows directly, through a
+    /// relay or not at all right now. Answers at once from the node's state, locked or not; a
+    /// node without a network reports no relay and idle peers.
+    async fn link_status(&self) -> Result<LinkStatus, NodeError>;
 
     /// The group's takeover delay and the one this node uses now (GROUP.md, "When the server is
     /// silent").

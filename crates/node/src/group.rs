@@ -301,6 +301,11 @@ impl NodeGroup {
         .boxed()
     }
 
+    /// The relay side of the node's endpoints, when they have one.
+    pub(crate) fn relays(&self) -> Option<Arc<dyn rowboat_endpoint::Relays>> {
+        self.endpoints.as_ref().and_then(|e| e.relays())
+    }
+
     pub(crate) fn membership(&self) -> Result<Arc<Membership>, NodeError> {
         if self.moved.load(Ordering::SeqCst) {
             return Err(NodeError::Busy);

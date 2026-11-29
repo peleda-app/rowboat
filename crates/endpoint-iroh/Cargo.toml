@@ -18,11 +18,16 @@ rowboat-endpoint.workspace = true
 baton-identity.workspace = true
 baton-link.workspace = true
 baton-link-iroh.workspace = true
+baton-fleet.workspace = true
+baton-ticket.workspace = true
 async-trait.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
 
 [dev-dependencies]
 rowboat-endpoint = { workspace = true, features = ["testing"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+baton-relay-local.workspace = true
 
 [lints]
 workspace = true

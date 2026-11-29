@@ -29,6 +29,8 @@ baton-drop = { path = "../crates/drop" }
 baton-mailbox = { path = "../crates/mailbox" }
 baton-lease-server = { path = "../crates/lease-server" }
 baton-group-server = { path = "../crates/group-server" }
+baton-ticket = { path = "../crates/ticket" }
+baton-fleet = { path = "../crates/fleet" }
 tokio = { version = "1", features = ["rt", "time"] }
 bytes = "1"
 futures = { version = "0.3", features = ["executor"] }
@@ -143,3 +145,21 @@ path = "fuzz_targets/fetch_request.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ticket_verify"
+path = "fuzz_targets/ticket_verify.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "revocations_verify"
+path = "fuzz_targets/revocations_verify.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fleet_verify"
+path = "fuzz_targets/fleet_verify.rs"
+test = false
+doc = false

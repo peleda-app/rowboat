@@ -7,13 +7,19 @@
 - `IrohLink::bind(identity, trust, config)`: binds an endpoint whose secret key is the node's identity. The 32 secret bytes go from `Identity::secret_bytes()` (zeroized on drop) straight into iroh's `SecretKey` (an `ed25519_dalek::SigningKey`, built with the `zeroize` feature in this workspace); the endpoint id equals the node's public key.
 - `IrohLink::bound_addrs()`: local socket addresses, to hand to peers as hints (an unspecified IP means every interface).
 - `IrohLink` implements `Link`.
+- `IrohLink::current_relay()`, `relay_status()` (`RelayStatus`: relay, own or fleet, connected, ticket held, `TicketUse::{None, Presented, Refused}`, position in the plan), `path(peer)` (`PathKind::{Direct, Relay}` from the selected path of the live connections, `None` without one), `set_relay_plan(RelayPlan)`, `set_relay_ticket(Option<Vec<u8>>)`: see "Relays" below.
+- `RelayPlan::from_fleet(own, domain, fleet, group, latencies)`, `RelayPlan::order()`, `server_relay(server)` (`https://<host>`), `relay_token(ticket)` (unpadded base64url).
 - `alpn(prefix, protocol)` = `<prefix>/<protocol>/1`; `generic_alpn(prefix)` = `<prefix>/link/1`; the prefix comes from `IrohConfig::alpn_prefix` (`AlpnPrefix`, 1–16 bytes of `[a-z0-9-]`, `baton` by default), so different applications on Baton never land on each other's protocols.
 
 ## Configuration (`IrohConfig`)
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `relays` | empty: relays disabled | relay URLs (the application's, the person's own, or the node itself). No public relay is used unless listed. Plain `http` relays (here and in hints) are refused unless the host is loopback (`127.0.0.0/8`, `::1`, `localhost`): over plain HTTP the relay protocol shows on-path observers the endpoint id and each packet's destination id |
+| `relays` | empty | the group's own relays (its server's): first in the plan, never shown a ticket. With `fleet_relays` also empty, relays are disabled. No public relay is used unless listed. Plain `http` relays (here, in `fleet_relays` and in hints) are refused unless the host is loopback (`127.0.0.0/8`, `::1`, `localhost`): over plain HTTP the relay protocol shows on-path observers the endpoint id and each packet's destination id |
+| `fleet_relays` | empty | the fleet's relays in failover order, usually `RelayPlan::from_fleet(..).fleet`; the ticket is presented to these |
+| `relay_ticket` | `None` | the relay ticket's bytes, sent to fleet relays as `Authorization: Bearer <relay_token(ticket)>` |
+| `relay_failover` | 15 s | how long the home relay may stay unconnected before the link moves to the next relay of the plan (wrapping after the last) |
+| `direct` | `true` | `false` binds no UDP socket: every connection goes through a relay (networks that block UDP, tests of separate networks) |
 | `discovery` | `Discovery::Disabled` | `Disabled` uses only `add_hint`; `Pkarr { relay, dns_origin }` publishes signed address records to that pkarr relay and resolves through it (and DNS under `dns_origin`). The relay operator learns which keys exist and their addresses. Plain `http` is refused unless the host is loopback |
 | `bind` | empty: all interfaces, IPv4 and IPv6, random ports | explicit socket addresses, for example `127.0.0.1:0` in tests |
 | `post_quantum` | `PostQuantum::Required` | `Required`: a peer connection that did not negotiate X25519MLKEM768 is closed before any stream; `Preferred`: hybrid first, classical accepted |
@@ -29,6 +35,14 @@
 ## Trust
 
 Checked four times: before dialing (`open` returns `Untrusted`), in an endpoint hook before an outgoing connection starts, in an endpoint hook right after every TLS handshake in both directions (the connection is closed with 403 before any stream is accepted), and for every stream on the accepting side (refused with `0`). So a revocation applies to the next stream even on a pooled connection. `disconnect_untrusted` closes every live connection to peers the trust no longer allows.
+
+## Relays
+
+- **Plan.** The own relays come first, then the fleet's, a URL listed twice keeping its first place (`RelayPlan::order`, property-tested). `RelayPlan::from_fleet` takes a fleet verified with `baton-fleet` and lists every healthy server as `https://<host>` in `baton_fleet::route` order: regions by the measured latencies, servers by rendezvous hashing of the group id, so every device of a group lands on the same relay and fails over in the same order.
+- **One home relay.** The endpoint's relay map holds only the plan's current relay, so iroh's own latency choice never overrides the plan. Peers reach the link through it: hints and invites carry `current_relay()`.
+- **Failover.** A watcher polls the endpoint's home relay status every 100 ms. When the current relay stays unconnected for `relay_failover`, the link moves to the next relay of the plan (wrapping around) by swapping the relay map entry. `set_relay_plan` with a new plan moves the link to its first relay; the same plan again changes nothing. A link bound with relays off refuses a plan (`InvalidHint`).
+- **Tickets.** iroh 1.5 sends a relay's auth token as a bearer header and fixes it when it first dials that relay, so a new token (renewal, a refusal, clearing) for the relay in use rebuilds the endpoint: same key, same sockets where they can be bound again, the new token; live connections close and are redialed by the next `open`. Own relays never get the token. When a fleet relay denies the connection while a token is presented (an expired, revoked or foreign ticket), the link reconnects to the same relay without the token (`TicketUse::Refused`, the free tier) instead of failing over; a new ticket clears the refusal.
+- **What a relay checks.** The relay handshake proves the endpoint key; a relay decodes the token and verifies the ticket offline (`baton_ticket::Verifier::check` with the endpoint key as member or node subject and service `RELAY`). The relay itself (a private repository) is not part of this crate.
 
 ## Post-quantum key exchange
 
@@ -46,7 +60,7 @@ Fallback plan, if a target platform cannot build aws-lc (so only `ring` would be
 
 ## Dependencies and licenses
 
-iroh, iroh-base, noq (MIT OR Apache-2.0); rustls (Apache-2.0 OR ISC OR MIT); aws-lc-rs (ISC AND (Apache-2.0 OR ISC)); aws-lc-sys (ISC, Apache-2.0, MIT, BSD-3-Clause combinations); url (MIT OR Apache-2.0). The rest of the tree is MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0 and CDLA-Permissive-2.0 (webpki roots), with a few Unlicense crates used only on wasm. aws-lc-sys compiles C code with the `cc` crate at build time (no CMake needed on macOS).
+iroh, iroh-base, noq (MIT OR Apache-2.0); `baton-fleet`, `baton-ticket` and `data-encoding` (MIT) for the plan and the token; `iroh-relay` with its `server` feature only as a dev-dependency through `baton-relay-local` (it builds rustls with `ring` too, in test builds only; every TLS configuration in the workspace passes its provider explicitly, so both providers present changes nothing); rustls (Apache-2.0 OR ISC OR MIT); aws-lc-rs (ISC AND (Apache-2.0 OR ISC)); aws-lc-sys (ISC, Apache-2.0, MIT, BSD-3-Clause combinations); url (MIT OR Apache-2.0). The rest of the tree is MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0 and CDLA-Permissive-2.0 (webpki roots), with a few Unlicense crates used only on wasm. aws-lc-sys compiles C code with the `cc` crate at build time (no CMake needed on macOS).
 
 ## Limits and platform notes
 
@@ -58,4 +72,4 @@ iroh, iroh-base, noq (MIT OR Apache-2.0); rustls (Apache-2.0 OR ISC OR MIT); aws
 
 ## Tests
 
-`cargo test -p baton-link-iroh` runs on loopback only, with relays and discovery disabled: the conformance suite, endpoint id equals the identity key, hybrid group negotiated under both policies, a classical-only peer refused under `Required` and served under `Preferred` in both directions (dialing it and being dialed by it), hint merging and relay URL checks, discovery URL checks, plain `http` relay and pkarr URLs allowed only to loopback.
+`cargo test -p baton-link-iroh` runs on loopback only, with discovery disabled. Relay tests (`src/relay_tests.rs`) run a real iroh relay server on `127.0.0.1` over plain HTTP (`baton-relay-local`) with relay-only links (`direct: false`): two links talk through the relay and report `PathKind::Relay`, links on one network report `Direct`, the ticket goes to a fleet relay and never to an own relay, a refused ticket falls back to the free tier without failing over and a good ticket then lifts it again, setting, renewing (new bytes reach the relay) and clearing a ticket reconnect with and without it, a dead relay fails over to the next in order and a new plan returns to its own relay, a first relay down at bind sends the link to the second, a link without relays refuses a plan, plain `http` fleet relays off loopback are refused, and the plan's order and the fleet's rendezvous order are property-tested. The rest, with relays disabled: the conformance suite, endpoint id equals the identity key, hybrid group negotiated under both policies, a classical-only peer refused under `Required` and served under `Preferred` in both directions (dialing it and being dialed by it), hint merging and relay URL checks, discovery URL checks, plain `http` relay and pkarr URLs allowed only to loopback.

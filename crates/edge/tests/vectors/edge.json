@@ -1,0 +1,938 @@
+{
+  "note": "Shared test vectors of Peleda's edge formats (baton-ticket, baton-fleet under the domain peleda-edge). Keys are test seeds; hex is lowercase; scores are decimal u64.",
+  "domain": "peleda-edge",
+  "signer_seed": "0707070707070707070707070707070707070707070707070707070707070707",
+  "signer_public": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+  "tickets": [
+    {
+      "name": "solo",
+      "id": "01010101010101010101010101010101",
+      "holder": "02020202020202020202020202020202",
+      "subject_kind": "member",
+      "subject": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+      "plan": "solo",
+      "grants": [
+        [
+          1,
+          [
+            [
+              1,
+              "1000000"
+            ],
+            [
+              2,
+              "50000000000"
+            ]
+          ]
+        ],
+        [
+          3,
+          [
+            [
+              3,
+              "1073741824"
+            ]
+          ]
+        ]
+      ],
+      "issued_at": 1800000000000,
+      "not_before": 1800000000000,
+      "expires_at": 1800604800000,
+      "body": "01010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b334",
+      "signed": "6f01010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b33440c22f2ce41bf0debadcb256409c5b509c6351bdbb441cb6eab47fedc210a69d8706acdbcb8657ec4ab76925aa8a292a45c9530951f93a3aece6e8d8823364030e",
+      "digest": "5d1be922f02d81e46ba4802f99403c85cc5fe6305e8db58b975fba0dc4fccaf3"
+    },
+    {
+      "name": "node",
+      "id": "09090909090909090909090909090909",
+      "holder": "02020202020202020202020202020202",
+      "subject_kind": "node",
+      "subject": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "plan": "team_5-x",
+      "grants": [
+        [
+          1,
+          []
+        ]
+      ],
+      "issued_at": 1799913600000,
+      "not_before": 1800000000000,
+      "expires_at": 1802678400000,
+      "body": "01090909090909090909090909090909090202020202020202020202020202020201ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c087465616d5f352d7801010080e8d799b13480a0f1c2b13480e885c0bb34",
+      "signed": "6001090909090909090909090909090909090202020202020202020202020202020201ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c087465616d5f352d7801010080e8d799b13480a0f1c2b13480e885c0bb344007e5911d36a16bc149703f392f83267cc50d2748f24dec8a445fb0f240f867b9d70a09b831baf841903861f6cd802ac585fc2e76abfa46b3fd1058a2f09a010d",
+      "digest": "d0ad9388a122ea9ff08c23ef4753358f7b26fe4bdfca2c1905d6852e038c606c"
+    },
+    {
+      "name": "largest",
+      "id": "ffffffffffffffffffffffffffffffff",
+      "holder": "02020202020202020202020202020202",
+      "subject_kind": "member",
+      "subject": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+      "plan": "pppppppppppppppppppppppppppppppp",
+      "grants": [
+        [
+          0,
+          [
+            [
+              0,
+              "18446744073709551615"
+            ],
+            [
+              1,
+              "18446744073709551615"
+            ],
+            [
+              2,
+              "18446744073709551615"
+            ],
+            [
+              3,
+              "18446744073709551615"
+            ],
+            [
+              4,
+              "18446744073709551615"
+            ],
+            [
+              5,
+              "18446744073709551615"
+            ],
+            [
+              6,
+              "18446744073709551615"
+            ],
+            [
+              7,
+              "18446744073709551615"
+            ]
+          ]
+        ],
+        [
+          1,
+          [
+            [
+              0,
+              "18446744073709551615"
+            ],
+            [
+              1,
+              "18446744073709551615"
+            ],
+            [
+              2,
+              "18446744073709551615"
+            ],
+            [
+              3,
+              "18446744073709551615"
+            ],
+            [
+              4,
+              "18446744073709551615"
+            ],
+            [
+              5,
+              "18446744073709551615"
+            ],
+            [
+              6,
+              "18446744073709551615"
+            ],
+            [
+              7,
+              "18446744073709551615"
+            ]
+          ]
+        ],
+        [
+          2,
+          [
+            [
+              0,
+              "18446744073709551615"
+            ],
+            [
+              1,
+              "18446744073709551615"
+            ],
+            [
+              2,
+              "18446744073709551615"
+            ],
+            [
+              3,
+              "18446744073709551615"
+            ],
+            [
+              4,
+              "18446744073709551615"
+            ],
+            [
+              5,
+              "18446744073709551615"
+            ],
+            [
+              6,
+              "18446744073709551615"
+            ],
+            [
+              7,
+              "18446744073709551615"
+            ]
+          ]
+        ],
+        [
+          3,
+          [
+            [
+              0,
+              "18446744073709551615"
+            ],
+            [
+              1,
+              "18446744073709551615"
+            ],
+            [
+              2,
+              "18446744073709551615"
+            ],
+            [
+              3,
+              "18446744073709551615"
+            ],
+            [
+              4,
+              "18446744073709551615"
+            ],
+            [
+              5,
+              "18446744073709551615"
+            ],
+            [
+              6,
+              "18446744073709551615"
+            ],
+            [
+              7,
+              "18446744073709551615"
+            ]
+          ]
+        ],
+        [
+          4,
+          [
+            [
+              0,
+              "18446744073709551615"
+            ],
+            [
+              1,
+              "18446744073709551615"
+            ],
+            [
+              2,
+              "18446744073709551615"
+            ],
+            [
+              3,
+              "18446744073709551615"
+            ],
+            [
+              4,
+              "18446744073709551615"
+            ],
+            [
+              5,
+              "18446744073709551615"
+            ],
+            [
+              6,
+              "18446744073709551615"
+            ],
+            [
+              7,
+              "18446744073709551615"
+            ]
+          ]
+        ],
+        [
+          5,
+          [
+            [
+              0,
+              "18446744073709551615"
+            ],
+            [
+              1,
+              "18446744073709551615"
+            ],
+            [
+              2,
+              "18446744073709551615"
+            ],
+            [
+              3,
+              "18446744073709551615"
+            ],
+            [
+              4,
+              "18446744073709551615"
+            ],
+            [
+              5,
+              "18446744073709551615"
+            ],
+            [
+              6,
+              "18446744073709551615"
+            ],
+            [
+              7,
+              "18446744073709551615"
+            ]
+          ]
+        ],
+        [
+          6,
+          [
+            [
+              0,
+              "18446744073709551615"
+            ],
+            [
+              1,
+              "18446744073709551615"
+            ],
+            [
+              2,
+              "18446744073709551615"
+            ],
+            [
+              3,
+              "18446744073709551615"
+            ],
+            [
+              4,
+              "18446744073709551615"
+            ],
+            [
+              5,
+              "18446744073709551615"
+            ],
+            [
+              6,
+              "18446744073709551615"
+            ],
+            [
+              7,
+              "18446744073709551615"
+            ]
+          ]
+        ],
+        [
+          7,
+          [
+            [
+              0,
+              "18446744073709551615"
+            ],
+            [
+              1,
+              "18446744073709551615"
+            ],
+            [
+              2,
+              "18446744073709551615"
+            ],
+            [
+              3,
+              "18446744073709551615"
+            ],
+            [
+              4,
+              "18446744073709551615"
+            ],
+            [
+              5,
+              "18446744073709551615"
+            ],
+            [
+              6,
+              "18446744073709551615"
+            ],
+            [
+              7,
+              "18446744073709551615"
+            ]
+          ]
+        ]
+      ],
+      "issued_at": 1800000000000,
+      "not_before": 1800000000000,
+      "expires_at": 1800604800000,
+      "body": "01ffffffffffffffffffffffffffffffff0202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d120707070707070707070707070707070707070707070707070707070707070707008000800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01010800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01020800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01030800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01040800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01050800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01060800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01070800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff0180a0f1c2b13480a0f1c2b13480a8a3e3b334",
+      "signed": "c60601ffffffffffffffffffffffffffffffff0202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d120707070707070707070707070707070707070707070707070707070707070707008000800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01010800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01020800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01030800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01040800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01050800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01060800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff01070800ffffffffffffffffff0101ffffffffffffffffff0102ffffffffffffffffff0103ffffffffffffffffff0104ffffffffffffffffff0105ffffffffffffffffff0106ffffffffffffffffff0107ffffffffffffffffff0180a0f1c2b13480a0f1c2b13480a8a3e3b334407f6bfc9523c9cb662767900fddb0c3722da65007ef1d9b1ffb0c9a799e003653b3bd0325df198c41982aa14893c6d6dcf6e128fd4df6d1e98fea4b39be3d6d04",
+      "digest": "383e73f512b3ad7e9ac9921ae919d89d0ecb7077091bcf9f423215a4cad00006"
+    }
+  ],
+  "revocations": [
+    {
+      "name": "by-id",
+      "number": 1,
+      "issued_at": 1800000000000,
+      "tickets": [
+        "01010101010101010101010101010101",
+        "05050505050505050505050505050505"
+      ],
+      "holders": [],
+      "signed": "2a010180a0f1c2b1340201010101010101010101010101010101050505050505050505050505050505050040a2869ad8493f944293980c5478d274e17b6ee33ec69a93e5ccfce760f0e247dbea4dc8ba52239a8b5c1593646cebfd8f096f2b95862366ee8c3638e414d24800",
+      "revokes": [
+        "solo"
+      ]
+    },
+    {
+      "name": "by-holder",
+      "number": 7,
+      "issued_at": 1800000000001,
+      "tickets": [],
+      "holders": [
+        [
+          "02020202020202020202020202020202",
+          1800000000000
+        ],
+        [
+          "03030303030303030303030303030303",
+          18446744073709551615
+        ]
+      ],
+      "signed": "3a010781a0f1c2b13400020202020202020202020202020202020280a0f1c2b13403030303030303030303030303030303ffffffffffffffffff0140dfe56f61cacd40bbdcc952d490cdc24938b46de45627d2e28f26ec76c0cbc8f1f5dcb22ce1f1fd437d7ddb5921d7cb1d051498beb5465cf2a1c02179c59fe802",
+      "revokes": [
+        "node"
+      ]
+    }
+  ],
+  "presentations": [
+    {
+      "ticket": "solo",
+      "subject_seed": "0303030303030303030303030303030303030303030303030303030303030303",
+      "challenge": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "audience": "eu1.relay.example.net",
+      "message": "70656c6564612d656467652f70726573656e742f7631005d1be922f02d81e46ba4802f99403c85cc5fe6305e8db58b975fba0dc4fccaf35a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a156575312e72656c61792e6578616d706c652e6e6574",
+      "signature": "548ddb08ab5d6e8cc495b96d459abbf23e0da1a15b1c0425e45365ee559cb4e5df8a6fafdfe12b0cb33afa8c2c64e25095f0e3ed39aeec2bc0165c0403444607"
+    },
+    {
+      "ticket": "node",
+      "subject_seed": "0404040404040404040404040404040404040404040404040404040404040404",
+      "challenge": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "audience": "eu1.relay.example.net",
+      "message": "70656c6564612d656467652f70726573656e742f763100d0ad9388a122ea9ff08c23ef4753358f7b26fe4bdfca2c1905d6852e038c606c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a156575312e72656c61792e6578616d706c652e6e6574",
+      "signature": "d26e3c7b43580097a9f06c0d1b75bbeeb5a91f67ddf349700d6eb2caada1c894ad42ff463120d08893988bbf8673c0fc834bc0e376f917851d86820f64087c0e"
+    }
+  ],
+  "fleets": [
+    {
+      "name": "launch",
+      "serial": 1,
+      "document": "{\"version\":1,\"body\":\"eyJ2ZXJzaW9uIjoxLCJzZXJpYWwiOjEsImlzc3VlZF9hdCI6MTgwMDAwMDAwMDAwMCwicmVnaW9ucyI6W3siaWQiOiJldSIsInNlcnZlcnMiOlt7ImlkIjoiZXUxIiwiaG9zdCI6ImV1MS5yZWxheS5leGFtcGxlLm5ldCIsImhlYWx0aHkiOnRydWV9LHsiaWQiOiJldTIiLCJob3N0IjoiZXUyLnJlbGF5LmV4YW1wbGUubmV0IiwiaGVhbHRoeSI6dHJ1ZX0seyJpZCI6ImV1MyIsImhvc3QiOiJldTMucmVsYXkuZXhhbXBsZS5uZXQiLCJoZWFsdGh5Ijp0cnVlfSx7ImlkIjoiZXU0IiwiaG9zdCI6ImV1NC5yZWxheS5leGFtcGxlLm5ldCIsImhlYWx0aHkiOnRydWV9LHsiaWQiOiJldTUiLCJob3N0IjoiZXU1LnJlbGF5LmV4YW1wbGUubmV0IiwiaGVhbHRoeSI6dHJ1ZX1dfSx7ImlkIjoidXMiLCJzZXJ2ZXJzIjpbeyJpZCI6InVzMSIsImhvc3QiOiJ1czEucmVsYXkuZXhhbXBsZS5uZXQiLCJoZWFsdGh5Ijp0cnVlfSx7ImlkIjoidXMyIiwiaG9zdCI6InVzMi5yZWxheS5leGFtcGxlLm5ldCIsImhlYWx0aHkiOnRydWV9LHsiaWQiOiJ1czMiLCJob3N0IjoidXMzLnJlbGF5LmV4YW1wbGUubmV0IiwiaGVhbHRoeSI6dHJ1ZX1dfV19\",\"signature\":\"6w9YTMVbqKbgUpX0wcXGxQxtA6oPlWlzzBRvE7SmUmtct6jc9_IcU64R55oybswPkbEsJK92tfwfiT9TmF2rBw\"}"
+    },
+    {
+      "name": "degraded",
+      "serial": 2,
+      "document": "{\"version\":1,\"body\":\"eyJ2ZXJzaW9uIjoxLCJzZXJpYWwiOjIsImlzc3VlZF9hdCI6MTgwMDA4NjQwMDAwMCwicmVnaW9ucyI6W3siaWQiOiJldSIsInNlcnZlcnMiOlt7ImlkIjoiZXUxIiwiaG9zdCI6ImV1MS5yZWxheS5leGFtcGxlLm5ldCIsImhlYWx0aHkiOnRydWV9LHsiaWQiOiJldTIiLCJob3N0IjoiZXUyLnJlbGF5LmV4YW1wbGUubmV0IiwiaGVhbHRoeSI6ZmFsc2V9LHsiaWQiOiJldTMiLCJob3N0IjoiZXUzLnJlbGF5LmV4YW1wbGUubmV0IiwiaGVhbHRoeSI6dHJ1ZX0seyJpZCI6ImV1NCIsImhvc3QiOiJldTQucmVsYXkuZXhhbXBsZS5uZXQiLCJoZWFsdGh5IjpmYWxzZX0seyJpZCI6ImV1NSIsImhvc3QiOiJldTUucmVsYXkuZXhhbXBsZS5uZXQiLCJoZWFsdGh5Ijp0cnVlfV19LHsiaWQiOiJ1cyIsInNlcnZlcnMiOlt7ImlkIjoidXMxIiwiaG9zdCI6InVzMS5yZWxheS5leGFtcGxlLm5ldCIsImhlYWx0aHkiOmZhbHNlfSx7ImlkIjoidXMyIiwiaG9zdCI6InVzMi5yZWxheS5leGFtcGxlLm5ldCIsImhlYWx0aHkiOmZhbHNlfSx7ImlkIjoidXMzIiwiaG9zdCI6InVzMy5yZWxheS5leGFtcGxlLm5ldCIsImhlYWx0aHkiOmZhbHNlfV19XX0\",\"signature\":\"yyywQ8xjugwOGK7aza5NqXxW4cR2NGg8Ro9GbkY23s81xQ2it7_pIA9aOW4ZdV-5xmajZYhIQ4Tgn9Egf9goBQ\"}"
+    }
+  ],
+  "scores": [
+    {
+      "group": "",
+      "server": "eu1",
+      "score": "687965733966422741"
+    },
+    {
+      "group": "",
+      "server": "eu2",
+      "score": "17502709983501043004"
+    },
+    {
+      "group": "",
+      "server": "us3",
+      "score": "12086396282490575570"
+    },
+    {
+      "group": "67",
+      "server": "eu1",
+      "score": "8588400794989686092"
+    },
+    {
+      "group": "67",
+      "server": "eu2",
+      "score": "5527370097139465365"
+    },
+    {
+      "group": "67",
+      "server": "us3",
+      "score": "9828665979380499402"
+    },
+    {
+      "group": "67726f75702d31",
+      "server": "eu1",
+      "score": "7510604312457714997"
+    },
+    {
+      "group": "67726f75702d31",
+      "server": "eu2",
+      "score": "1596084106717970658"
+    },
+    {
+      "group": "67726f75702d31",
+      "server": "us3",
+      "score": "357648547780048055"
+    },
+    {
+      "group": "abababababababababababababababababababababababababababababababab",
+      "server": "eu1",
+      "score": "8979592541267610369"
+    },
+    {
+      "group": "abababababababababababababababababababababababababababababababab",
+      "server": "eu2",
+      "score": "12856628626804412343"
+    },
+    {
+      "group": "abababababababababababababababababababababababababababababababab",
+      "server": "us3",
+      "score": "755999529930733854"
+    }
+  ],
+  "routes": [
+    {
+      "fleet": "launch",
+      "group": "",
+      "latencies": [],
+      "order": [
+        "eu5",
+        "eu2",
+        "eu4",
+        "eu3",
+        "eu1",
+        "us2",
+        "us1",
+        "us3"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "67",
+      "latencies": [],
+      "order": [
+        "eu3",
+        "eu5",
+        "eu1",
+        "eu2",
+        "eu4",
+        "us2",
+        "us1",
+        "us3"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "67726f75702d31",
+      "latencies": [],
+      "order": [
+        "eu5",
+        "eu4",
+        "eu1",
+        "eu2",
+        "eu3",
+        "us2",
+        "us1",
+        "us3"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "abababababababababababababababababababababababababababababababab",
+      "latencies": [],
+      "order": [
+        "eu4",
+        "eu2",
+        "eu5",
+        "eu1",
+        "eu3",
+        "us2",
+        "us1",
+        "us3"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "",
+      "latencies": [
+        [
+          "us",
+          20
+        ],
+        [
+          "eu",
+          90
+        ]
+      ],
+      "order": [
+        "us2",
+        "us1",
+        "us3",
+        "eu5",
+        "eu2",
+        "eu4",
+        "eu3",
+        "eu1"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "67",
+      "latencies": [
+        [
+          "us",
+          20
+        ],
+        [
+          "eu",
+          90
+        ]
+      ],
+      "order": [
+        "us2",
+        "us1",
+        "us3",
+        "eu3",
+        "eu5",
+        "eu1",
+        "eu2",
+        "eu4"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "67726f75702d31",
+      "latencies": [
+        [
+          "us",
+          20
+        ],
+        [
+          "eu",
+          90
+        ]
+      ],
+      "order": [
+        "us2",
+        "us1",
+        "us3",
+        "eu5",
+        "eu4",
+        "eu1",
+        "eu2",
+        "eu3"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "abababababababababababababababababababababababababababababababab",
+      "latencies": [
+        [
+          "us",
+          20
+        ],
+        [
+          "eu",
+          90
+        ]
+      ],
+      "order": [
+        "us2",
+        "us1",
+        "us3",
+        "eu4",
+        "eu2",
+        "eu5",
+        "eu1",
+        "eu3"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "",
+      "latencies": [
+        [
+          "eu",
+          12
+        ],
+        [
+          "eu",
+          10
+        ],
+        [
+          "nowhere",
+          1
+        ]
+      ],
+      "order": [
+        "eu5",
+        "eu2",
+        "eu4",
+        "eu3",
+        "eu1",
+        "us2",
+        "us1",
+        "us3"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "67",
+      "latencies": [
+        [
+          "eu",
+          12
+        ],
+        [
+          "eu",
+          10
+        ],
+        [
+          "nowhere",
+          1
+        ]
+      ],
+      "order": [
+        "eu3",
+        "eu5",
+        "eu1",
+        "eu2",
+        "eu4",
+        "us2",
+        "us1",
+        "us3"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "67726f75702d31",
+      "latencies": [
+        [
+          "eu",
+          12
+        ],
+        [
+          "eu",
+          10
+        ],
+        [
+          "nowhere",
+          1
+        ]
+      ],
+      "order": [
+        "eu5",
+        "eu4",
+        "eu1",
+        "eu2",
+        "eu3",
+        "us2",
+        "us1",
+        "us3"
+      ]
+    },
+    {
+      "fleet": "launch",
+      "group": "abababababababababababababababababababababababababababababababab",
+      "latencies": [
+        [
+          "eu",
+          12
+        ],
+        [
+          "eu",
+          10
+        ],
+        [
+          "nowhere",
+          1
+        ]
+      ],
+      "order": [
+        "eu4",
+        "eu2",
+        "eu5",
+        "eu1",
+        "eu3",
+        "us2",
+        "us1",
+        "us3"
+      ]
+    },
+    {
+      "fleet": "degraded",
+      "group": "",
+      "latencies": [
+        [
+          "us",
+          1
+        ],
+        [
+          "eu",
+          50
+        ]
+      ],
+      "order": [
+        "eu5",
+        "eu3",
+        "eu1"
+      ]
+    },
+    {
+      "fleet": "degraded",
+      "group": "67",
+      "latencies": [
+        [
+          "us",
+          1
+        ],
+        [
+          "eu",
+          50
+        ]
+      ],
+      "order": [
+        "eu3",
+        "eu5",
+        "eu1"
+      ]
+    },
+    {
+      "fleet": "degraded",
+      "group": "67726f75702d31",
+      "latencies": [
+        [
+          "us",
+          1
+        ],
+        [
+          "eu",
+          50
+        ]
+      ],
+      "order": [
+        "eu5",
+        "eu1",
+        "eu3"
+      ]
+    },
+    {
+      "fleet": "degraded",
+      "group": "abababababababababababababababababababababababababababababababab",
+      "latencies": [
+        [
+          "us",
+          1
+        ],
+        [
+          "eu",
+          50
+        ]
+      ],
+      "order": [
+        "eu5",
+        "eu1",
+        "eu3"
+      ]
+    }
+  ],
+  "refusals": [
+    {
+      "name": "expired",
+      "kind": "ticket",
+      "bytes": "6f01010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b33440c22f2ce41bf0debadcb256409c5b509c6351bdbb441cb6eab47fedc210a69d8706acdbcb8657ec4ab76925aa8a292a45c9530951f93a3aece6e8d8823364030e",
+      "now": 1800604800000,
+      "error": "expired"
+    },
+    {
+      "name": "not-yet-valid",
+      "kind": "ticket",
+      "bytes": "6f01010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b33440c22f2ce41bf0debadcb256409c5b509c6351bdbb441cb6eab47fedc210a69d8706acdbcb8657ec4ab76925aa8a292a45c9530951f93a3aece6e8d8823364030e",
+      "now": 1799999699999,
+      "error": "not yet valid"
+    },
+    {
+      "name": "bit-flip",
+      "kind": "ticket",
+      "bytes": "6f01010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b33440c22f2ce41bf0debadcb256409c5b509c6351bdbb441cb6eab47fedc210a69d8706acdbcb8657ec4ab76925aa8a292a45c9530951f93a3aece6e8d8823364030f",
+      "now": 1800000000000,
+      "error": "bad signature"
+    },
+    {
+      "name": "trailing-byte",
+      "kind": "ticket",
+      "bytes": "6f01010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b33440c22f2ce41bf0debadcb256409c5b509c6351bdbb441cb6eab47fedc210a69d8706acdbcb8657ec4ab76925aa8a292a45c9530951f93a3aece6e8d8823364030e00",
+      "now": 1800000000000,
+      "error": "malformed"
+    },
+    {
+      "name": "forged",
+      "kind": "ticket",
+      "bytes": "6f01010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b33440de65fb7a3f0f7a10c4a0dce5003cb86aee8a2b6acbdbc8f54d5bbf308a10fdd44139559ae659add999f6afe363f89ab76e31901d0e1adbdc206f934c90a45803",
+      "now": 1800000000000,
+      "error": "bad signature"
+    },
+    {
+      "name": "revocations-context",
+      "kind": "ticket",
+      "bytes": "6f01010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b33440ad852ae460b7517ec0e0a4946d164c77e777317068a371570cde2a2f92b060dde9617094bd8c139cd8ade81d57311424b6233f1144b11fe0c61fec7992fa5b06",
+      "now": 1800000000000,
+      "error": "bad signature"
+    },
+    {
+      "name": "fleet-context",
+      "kind": "ticket",
+      "bytes": "6f01010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b3344016b1572f6ad023f413b11bb6cea0a5983d91e5bcdbc1af42a3750cadf0a21d0700b7f2b581922718c0cec5bc8ca23568194395edc29b9b9ee911de2e95c1ce0f",
+      "now": 1800000000000,
+      "error": "bad signature"
+    },
+    {
+      "name": "unknown-version",
+      "kind": "ticket",
+      "bytes": "6f02010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b334402f626028fb6a7787fe3049aaf057412f676766875ab341928956d8db98a15f499f25b6a7b859e122c913f13226cb38a98fc46b0c409e9692990435cea5b3f604",
+      "now": 1800000000000,
+      "error": "unknown version 2"
+    },
+    {
+      "name": "snapshot-as-ticket",
+      "kind": "ticket",
+      "bytes": "2a010180a0f1c2b1340201010101010101010101010101010101050505050505050505050505050505050040a2869ad8493f944293980c5478d274e17b6ee33ec69a93e5ccfce760f0e247dbea4dc8ba52239a8b5c1593646cebfd8f096f2b95862366ee8c3638e414d24800",
+      "now": 1800000000000,
+      "error": "bad signature"
+    },
+    {
+      "name": "ticket-as-snapshot",
+      "kind": "revocations",
+      "bytes": "6f01010101010101010101010101010101010202020202020202020202020202020200ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d104736f6c6f02010201c0843d0280e8eda1ba01030103808080800480a0f1c2b13480a0f1c2b13480a8a3e3b33440c22f2ce41bf0debadcb256409c5b509c6351bdbb441cb6eab47fedc210a69d8706acdbcb8657ec4ab76925aa8a292a45c9530951f93a3aece6e8d8823364030e",
+      "now": 1800000000000,
+      "error": "bad signature"
+    },
+    {
+      "name": "fleet-unknown-field",
+      "kind": "fleet",
+      "bytes": "7b226578747261223a312c2276657273696f6e223a312c22626f6479223a2265794a325a584a7a61573975496a6f784c434a7a5a584a70595777694f6a4573496d6c7a6333566c5a463968644349364d5467774d4441774d4441774d4441774d437769636d566e615739756379493657337369615751694f694a6c64534973496e4e6c636e5a6c636e4d694f6c7437496d6c6b496a6f695a585578496977696147397a64434936496d56314d5335795a5778686553356c654746746347786c4c6d356c64434973496d686c5957783061486b694f6e5279645756394c487369615751694f694a6c645449694c434a6f62334e30496a6f695a5855794c6e4a6c624746354c6d56345957317762475575626d563049697769614756686248526f6553493664484a315a58307365794a705a434936496d56314d794973496d6876633351694f694a6c64544d75636d567359586b755a586868625842735a5335755a5851694c434a6f5a57467364476835496a7030636e566c66537837496d6c6b496a6f695a585530496977696147397a64434936496d56314e4335795a5778686553356c654746746347786c4c6d356c64434973496d686c5957783061486b694f6e5279645756394c487369615751694f694a6c645455694c434a6f62334e30496a6f695a5855314c6e4a6c624746354c6d56345957317762475575626d563049697769614756686248526f6553493664484a315a58316466537837496d6c6b496a6f6964584d694c434a7a5a584a325a584a7a496a706265794a705a434936496e567a4d534973496d6876633351694f694a31637a4575636d567359586b755a586868625842735a5335755a5851694c434a6f5a57467364476835496a7030636e566c66537837496d6c6b496a6f6964584d79496977696147397a64434936496e567a4d6935795a5778686553356c654746746347786c4c6d356c64434973496d686c5957783061486b694f6e5279645756394c487369615751694f694a31637a4d694c434a6f62334e30496a6f6964584d7a4c6e4a6c624746354c6d56345957317762475575626d563049697769614756686248526f6553493664484a315a58316466563139222c227369676e6174757265223a2236773959544d5662714b626755705830776358477851787441366f506c576c7a7a4252764537536d556d746374366a63395f49635536345235356f79627377506b6245734a4b393274667766695439546d4632724277227d",
+      "now": 1800000000000,
+      "error": "malformed"
+    },
+    {
+      "name": "fleet-version-2",
+      "kind": "fleet",
+      "bytes": "7b2276657273696f6e223a322c22626f6479223a2265794a325a584a7a61573975496a6f784c434a7a5a584a70595777694f6a4573496d6c7a6333566c5a463968644349364d5467774d4441774d4441774d4441774d437769636d566e615739756379493657337369615751694f694a6c64534973496e4e6c636e5a6c636e4d694f6c7437496d6c6b496a6f695a585578496977696147397a64434936496d56314d5335795a5778686553356c654746746347786c4c6d356c64434973496d686c5957783061486b694f6e5279645756394c487369615751694f694a6c645449694c434a6f62334e30496a6f695a5855794c6e4a6c624746354c6d56345957317762475575626d563049697769614756686248526f6553493664484a315a58307365794a705a434936496d56314d794973496d6876633351694f694a6c64544d75636d567359586b755a586868625842735a5335755a5851694c434a6f5a57467364476835496a7030636e566c66537837496d6c6b496a6f695a585530496977696147397a64434936496d56314e4335795a5778686553356c654746746347786c4c6d356c64434973496d686c5957783061486b694f6e5279645756394c487369615751694f694a6c645455694c434a6f62334e30496a6f695a5855314c6e4a6c624746354c6d56345957317762475575626d563049697769614756686248526f6553493664484a315a58316466537837496d6c6b496a6f6964584d694c434a7a5a584a325a584a7a496a706265794a705a434936496e567a4d534973496d6876633351694f694a31637a4575636d567359586b755a586868625842735a5335755a5851694c434a6f5a57467364476835496a7030636e566c66537837496d6c6b496a6f6964584d79496977696147397a64434936496e567a4d6935795a5778686553356c654746746347786c4c6d356c64434973496d686c5957783061486b694f6e5279645756394c487369615751694f694a31637a4d694c434a6f62334e30496a6f6964584d7a4c6e4a6c624746354c6d56345957317762475575626d563049697769614756686248526f6553493664484a315a58316466563139222c227369676e6174757265223a2236773959544d5662714b626755705830776358477851787441366f506c576c7a7a4252764537536d556d746374366a63395f49635536345235356f79627377506b6245734a4b393274667766695439546d4632724277227d",
+      "now": 1800000000000,
+      "error": "unknown version 2"
+    }
+  ]
+}

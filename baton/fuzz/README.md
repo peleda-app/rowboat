@@ -18,6 +18,9 @@ Fuzz targets for every decoder of untrusted bytes, on the pinned nightly in `rus
 | `command` | `Command::decode` and `CommandResult::decode`: never panic; decoded values re-encode identically |
 | `keys_box` | `KemPublic::from_bytes` and `open_box` on boxes cut from arbitrary bytes: never panic; forged boxes never open; short plaintexts sealed to a key open back only with the same associated data |
 | `fetch_request` | `baton_fetch::fuzz_decoders`: a serving node's request header (length, then the versioned request with its locator) and a fetching node's reply header: never panic; an accepted reply length is within `max_object` |
+| `ticket_verify` | `baton_ticket::verify_ticket`, `Verifier::check`, `check_presented` and `presentation_message` on arbitrary bytes: never panic; whatever verifies passes `Ticket::check` and its window holds |
+| `revocations_verify` | `verify_revocations` and `Verifier::install_revocations` with a floor: never panic; a refused snapshot changes nothing |
+| `fleet_verify` | `baton_fleet::verify_fleet`, `FleetState::accept` and `route`: never panic; a refused document changes nothing; routes hold healthy servers only |
 | `names` | `RecordName` and `NodeId` construction and deserialization: no path traversal ever passes |
 
 Every crash becomes a regression test next to the code and a corpus entry here before it is fixed.

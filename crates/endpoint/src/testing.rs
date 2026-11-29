@@ -131,3 +131,75 @@ pub async fn endpoints(factory: &dyn Endpoints) {
         e.link.close().await;
     }
 }
+
+/// The suite for a factory with relays ([`Endpoints::relays`] is `Some`): `status` and `path`
+/// answer at once, a round trip between two of its endpoints leaves a path to the peer, setting
+/// and clearing a ticket and setting a group are idempotent and keep the endpoints usable, and a
+/// ticket stays held while other endpoints are bound (`ticket_held`).
+pub async fn relays(factory: &dyn Endpoints) {
+    let relays = factory.relays().expect("a factory with relays");
+    let protocol = Protocol::new("relays-suite").unwrap();
+    let a_id = Identity::generate();
+    let b_id = Identity::generate();
+    let trust: Arc<dyn Trust> = Arc::new(Everyone);
+    let a = within("bind a", factory.bind(&a_id, trust.clone()))
+        .await
+        .unwrap();
+    let b = within("bind b", factory.bind(&b_id, trust.clone()))
+        .await
+        .unwrap();
+    let _ = relays.status();
+    assert_eq!(relays.path(&Identity::generate().public()), None);
+
+    a.link.add_hint(&b.link.local(), b.hint.clone()).unwrap();
+    b.link.add_hint(&a.link.local(), a.hint.clone()).unwrap();
+    let served = echo_once(&b, &protocol).await;
+    round_trip(&a, &b, &protocol).await;
+    within("served", served).await.unwrap();
+    assert!(
+        relays.path(&b_id.public()).is_some(),
+        "a live connection has a path"
+    );
+
+    within(
+        "set ticket",
+        relays.set_ticket(&a_id.public(), Some(b"suite ticket".to_vec())),
+    )
+    .await
+    .unwrap();
+    within(
+        "set ticket again",
+        relays.set_ticket(&a_id.public(), Some(b"suite ticket".to_vec())),
+    )
+    .await
+    .unwrap();
+    assert!(relays.status().ticket_held);
+    within("set group", relays.set_group(b"suite-group"))
+        .await
+        .unwrap();
+    within("set group again", relays.set_group(b"suite-group"))
+        .await
+        .unwrap();
+    let c_id = Identity::generate();
+    let c = within("bind c", factory.bind(&c_id, trust.clone()))
+        .await
+        .unwrap();
+    assert!(
+        relays.status().ticket_held,
+        "the ticket stays for later endpoints"
+    );
+    within("clear ticket", relays.set_ticket(&a_id.public(), None))
+        .await
+        .unwrap();
+    assert!(!relays.status().ticket_held);
+    assert_eq!(relays.status().ticket, crate::TicketUse::None);
+
+    a.link.add_hint(&b.link.local(), b.hint.clone()).unwrap();
+    let served = echo_once(&b, &Protocol::new("relays-after").unwrap()).await;
+    round_trip(&a, &b, &Protocol::new("relays-after").unwrap()).await;
+    within("served after changes", served).await.unwrap();
+
+    for e in [a, b, c] {
+        e.link.close().await;
+    }
+}

@@ -7,6 +7,7 @@
 
 mod config;
 mod gate;
+mod relays;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -30,6 +31,9 @@ use tokio::task::JoinHandle;
 
 pub use config::{AlpnPrefix, Discovery, IrohConfig, PostQuantum};
 use gate::{CODE_PQ, CODE_UNTRUSTED, Gate, to_baton, to_iroh};
+pub use relays::{
+    PathKind, PlannedRelay, RelayPlan, RelayStatus, TicketUse, relay_token, server_relay,
+};
 
 const HELLO: u8 = 0x50;
 const ACCEPT: u8 = 1;
@@ -63,7 +67,8 @@ type Listeners = Mutex<HashMap<Protocol, (u64, mpsc::UnboundedSender<Incoming>)>
 type Slot = Arc<tokio::sync::Mutex<Option<Connection>>>;
 
 struct Inner {
-    endpoint: Endpoint,
+    endpoint: std::sync::RwLock<Endpoint>,
+    accept: Mutex<Option<JoinHandle<()>>>,
     key: PublicKey,
     trust: Arc<dyn Trust>,
     config: IrohConfig,
@@ -73,6 +78,9 @@ struct Inner {
     pool: Mutex<HashMap<(PublicKey, Protocol), Slot>>,
     live: Mutex<HashMap<usize, (PublicKey, Connection)>>,
     closed: AtomicBool,
+    relays_on: bool,
+    relays: Mutex<relays::State>,
+    relay_swap: tokio::sync::Mutex<()>,
 }
 
 /// A [`Link`] on an iroh endpoint whose key is the node's identity.
@@ -95,12 +103,17 @@ struct Inner {
 /// - Outgoing connections are reused per peer and protocol; every stream still asks the trust.
 pub struct IrohLink {
     inner: Arc<Inner>,
-    accept: JoinHandle<()>,
+    watch: Option<JoinHandle<()>>,
 }
 
 impl Drop for IrohLink {
     fn drop(&mut self) {
-        self.accept.abort();
+        if let Some(a) = self.inner.accept.lock().expect("accept lock").take() {
+            a.abort();
+        }
+        if let Some(w) = &self.watch {
+            w.abort();
+        }
     }
 }
 
@@ -118,32 +131,26 @@ impl IrohLink {
         config: IrohConfig,
     ) -> Result<Self, LinkError> {
         let secret = SecretKey::from_bytes(&identity.secret_bytes());
-        let gate = Gate::new(trust.clone(), config.post_quantum);
-        let mut builder = Endpoint::builder(iroh::endpoint::presets::Empty)
-            .crypto_provider(config::crypto_provider())
-            .secret_key(secret)
-            .alpns(vec![generic_alpn(&config.alpn_prefix)])
-            .hooks(gate);
-        builder = match config.relays.is_empty() {
-            true => builder.relay_mode(RelayMode::Disabled),
-            false => builder.relay_mode(RelayMode::custom(
-                config
-                    .relays
-                    .iter()
-                    .map(config::relay_url)
-                    .collect::<Result<Vec<_>, _>>()?,
-            )),
+        let plan = RelayPlan {
+            own: config.relays.clone(),
+            fleet: config.fleet_relays.clone(),
         };
-        builder = config.discovery.apply(builder)?;
-        if !config.bind.is_empty() {
-            builder = builder.clear_ip_transports();
-            for addr in &config.bind {
-                builder = builder.bind_addr(*addr).map_err(LinkError::backend)?;
-            }
+        let mut state = relays::State {
+            order: plan.order(),
+            ticket: config.relay_ticket.clone(),
+            ..relays::State::default()
+        };
+        for p in &state.order {
+            config::relay_url(&p.url)?;
         }
+        let relays_on = !state.order.is_empty();
+        let relay = state.current().map(|p| (p.url.clone(), state.token()));
+        state.installed = relay.clone();
+        let builder = endpoint_builder(&config, secret, &trust, relay, &config.bind)?;
         let endpoint = builder.bind().await.map_err(LinkError::backend)?;
         let inner = Arc::new(Inner {
-            endpoint,
+            endpoint: std::sync::RwLock::new(endpoint),
+            accept: Mutex::new(None),
             key: identity.public(),
             trust,
             config,
@@ -153,15 +160,306 @@ impl IrohLink {
             pool: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            relays_on,
+            relays: Mutex::new(state),
+            relay_swap: tokio::sync::Mutex::new(()),
         });
-        let accept = tokio::spawn(accept_loop(Arc::downgrade(&inner), inner.endpoint.clone()));
-        Ok(Self { inner, accept })
+        inner.start_accepting();
+        let watch = relays_on.then(|| tokio::spawn(watch_relays(Arc::downgrade(&inner))));
+        Ok(Self { inner, watch })
     }
 
     /// The local socket addresses the endpoint is bound to. Addresses on an unspecified IP
     /// (`0.0.0.0`, `::`) mean every interface.
     pub fn bound_addrs(&self) -> Vec<SocketAddr> {
-        self.inner.endpoint.bound_sockets()
+        self.inner.ep().bound_sockets()
+    }
+
+    /// The relay the link uses as its home now (the plan's current entry), `None` with relays
+    /// off. Peers reach this link through it, so it is what hints and invites carry.
+    pub fn current_relay(&self) -> Option<baton_link::RelayUrl> {
+        self.inner
+            .relays
+            .lock()
+            .expect("relays lock")
+            .current()
+            .map(|p| p.url.clone())
+    }
+
+    /// The state of the home relay: which one, own or fleet, connected or not, and how the
+    /// ticket is used. Cheap; reads the endpoint's latest relay status.
+    pub fn relay_status(&self) -> RelayStatus {
+        let (current, position, held, token, refused) = {
+            let st = self.inner.relays.lock().expect("relays lock");
+            (
+                st.current().cloned(),
+                st.index,
+                st.ticket.is_some(),
+                st.token().is_some(),
+                st.refused,
+            )
+        };
+        let Some(current) = current else {
+            return RelayStatus {
+                ticket_held: held,
+                ..RelayStatus::default()
+            };
+        };
+        let connected = relays::probe(&self.inner.ep(), &current.url).connected;
+        RelayStatus {
+            own: !current.fleet,
+            connected,
+            ticket_held: held,
+            ticket: match (current.fleet, token, refused && held) {
+                (true, true, _) => TicketUse::Presented,
+                (true, false, true) => TicketUse::Refused,
+                _ => TicketUse::None,
+            },
+            position,
+            relay: Some(current.url),
+        }
+    }
+
+    /// How traffic to `peer` flows now, judged by the selected path of the live connections to
+    /// it: [`PathKind::Direct`] when any uses a direct path, [`PathKind::Relay`] when they all go
+    /// through a relay, `None` without a live connection.
+    pub fn path(&self, peer: &PublicKey) -> Option<PathKind> {
+        let live: Vec<Connection> = self
+            .inner
+            .live
+            .lock()
+            .expect("live lock")
+            .values()
+            .filter(|(p, c)| p == peer && c.close_reason().is_none())
+            .map(|(_, c)| c.clone())
+            .collect();
+        let mut seen = None;
+        for conn in live {
+            let paths = conn.paths();
+            if let Some(selected) = paths.iter().find(|p| p.is_selected()) {
+                if selected.is_ip() {
+                    return Some(PathKind::Direct);
+                }
+                seen = Some(PathKind::Relay);
+            }
+        }
+        seen
+    }
+
+    /// Replaces the relay plan (a new fleet document, a group id learned, an own server added)
+    /// and moves the home connection to the plan's first relay; the same plan again changes
+    /// nothing. [`LinkError::InvalidHint`] for a
+    /// URL the configuration rules refuse, or when the link was bound with relays off (an empty
+    /// plan at bind), or for an empty plan; nothing changes then.
+    pub async fn set_relay_plan(&self, plan: RelayPlan) -> Result<(), LinkError> {
+        self.inner.ensure_open()?;
+        let order = plan.order();
+        if !self.inner.relays_on || order.is_empty() {
+            return Err(LinkError::InvalidHint);
+        }
+        for p in &order {
+            config::relay_url(&p.url)?;
+        }
+        let _guard = self.inner.relay_swap.lock().await;
+        {
+            let mut st = self.inner.relays.lock().expect("relays lock");
+            if st.order == order {
+                return Ok(());
+            }
+            st.order = order;
+            st.index = 0;
+            st.refused = false;
+        }
+        self.inner.install_current().await
+    }
+
+    /// Sets or clears the relay ticket. A fleet relay in use is reconnected with the new token
+    /// (or without one); an own relay is never shown it. A refusal recorded for the old ticket is
+    /// forgotten.
+    pub async fn set_relay_ticket(&self, ticket: Option<Vec<u8>>) -> Result<(), LinkError> {
+        self.inner.ensure_open()?;
+        let _guard = self.inner.relay_swap.lock().await;
+        let changed = {
+            let mut st = self.inner.relays.lock().expect("relays lock");
+            let before = st.token();
+            st.ticket = ticket;
+            st.refused = false;
+            before != st.token()
+        };
+        if changed {
+            self.inner.install_current().await?;
+        }
+        Ok(())
+    }
+}
+
+const RELAY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+const RELAY_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Inner {
+    fn ep(&self) -> Endpoint {
+        self.endpoint.read().expect("endpoint lock").clone()
+    }
+
+    fn start_accepting(self: &Arc<Self>) {
+        let task = tokio::spawn(accept_loop(Arc::downgrade(self), self.ep()));
+        if let Some(old) = self.accept.lock().expect("accept lock").replace(task) {
+            old.abort();
+        }
+    }
+
+    async fn install_current(self: &Arc<Self>) -> Result<(), LinkError> {
+        let (old, new) = {
+            let st = self.relays.lock().expect("relays lock");
+            (
+                st.installed.clone(),
+                st.current().map(|p| (p.url.clone(), st.token())),
+            )
+        };
+        let same_url = matches!((&old, &new), (Some((a, _)), Some((b, _))) if a == b);
+        if same_url {
+            let changed = old.as_ref().map(|(_, t)| t) != new.as_ref().map(|(_, t)| t);
+            if changed {
+                self.rebuild(new.clone()).await?;
+            }
+        } else {
+            relays::swap(
+                &self.ep(),
+                old.as_ref().map(|(u, _)| u),
+                new.as_ref().map(|(u, t)| (u, t.clone())),
+                RELAY_SETTLE,
+            )
+            .await?;
+        }
+        self.relays.lock().expect("relays lock").installed = new;
+        Ok(())
+    }
+
+    /// Replaces the endpoint with a new one for the same key on the same sockets, connected to
+    /// `relay` with its token: iroh fixes a relay connection's token when it first dials, so a
+    /// new token for the same relay needs a new endpoint. Live connections close and are redialed
+    /// by the next `open`.
+    async fn rebuild(
+        self: &Arc<Self>,
+        relay: Option<(baton_link::RelayUrl, Option<String>)>,
+    ) -> Result<(), LinkError> {
+        self.ensure_open()?;
+        let old = self.ep();
+        let secret = old.secret_key().clone();
+        let sockets = if self.config.direct {
+            old.bound_sockets()
+        } else {
+            Vec::new()
+        };
+        old.close().await;
+        let fresh = match endpoint_builder(
+            &self.config,
+            secret.clone(),
+            &self.trust,
+            relay.clone(),
+            &sockets,
+        )?
+        .bind()
+        .await
+        {
+            Ok(e) => e,
+            Err(_) => {
+                endpoint_builder(&self.config, secret, &self.trust, relay, &self.config.bind)?
+                    .bind()
+                    .await
+                    .map_err(LinkError::backend)?
+            }
+        };
+        *self.endpoint.write().expect("endpoint lock") = fresh;
+        self.live.lock().expect("live lock").clear();
+        self.pool.lock().expect("pool lock").clear();
+        if self.closed.load(Ordering::SeqCst) {
+            self.ep().close().await;
+            return Err(LinkError::Closed);
+        }
+        self.update_alpns();
+        self.start_accepting();
+        Ok(())
+    }
+}
+
+fn endpoint_builder(
+    config: &IrohConfig,
+    secret: SecretKey,
+    trust: &Arc<dyn Trust>,
+    relay: Option<(baton_link::RelayUrl, Option<String>)>,
+    binds: &[SocketAddr],
+) -> Result<iroh::endpoint::Builder, LinkError> {
+    let mut builder = Endpoint::builder(iroh::endpoint::presets::Empty)
+        .crypto_provider(config::crypto_provider())
+        .secret_key(secret)
+        .alpns(vec![generic_alpn(&config.alpn_prefix)])
+        .hooks(Gate::new(trust.clone(), config.post_quantum));
+    builder = match relay {
+        None => builder.relay_mode(RelayMode::Disabled),
+        Some((url, token)) => {
+            let (_, c) = relays::relay_config(&url, token)?;
+            builder.relay_mode(RelayMode::Custom(iroh::RelayMap::from_iter([c])))
+        }
+    };
+    builder = config.discovery.apply(builder)?;
+    if !config.direct {
+        builder = builder.clear_ip_transports();
+    } else if !binds.is_empty() {
+        builder = builder.clear_ip_transports();
+        for addr in binds {
+            builder = builder.bind_addr(*addr).map_err(LinkError::backend)?;
+        }
+    }
+    Ok(builder)
+}
+
+async fn watch_relays(weak: std::sync::Weak<Inner>) {
+    let mut down_since: Option<tokio::time::Instant> = None;
+    loop {
+        tokio::time::sleep(RELAY_POLL).await;
+        let Some(inner) = weak.upgrade() else { return };
+        if inner.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let _guard = inner.relay_swap.lock().await;
+        let (current, tokened, many, stale) = {
+            let st = inner.relays.lock().expect("relays lock");
+            let wanted = st.current().map(|p| (p.url.clone(), st.token()));
+            (
+                st.current().cloned(),
+                st.token().is_some(),
+                st.order.len() > 1,
+                wanted != st.installed,
+            )
+        };
+        if stale {
+            let _ = inner.install_current().await;
+            continue;
+        }
+        let Some(current) = current else { continue };
+        let probe = relays::probe(&inner.ep(), &current.url);
+        if probe.connected {
+            down_since = None;
+            continue;
+        }
+        if probe.denied && tokened {
+            inner.relays.lock().expect("relays lock").refused = true;
+            let _ = inner.install_current().await;
+            down_since = None;
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        let since = *down_since.get_or_insert(now);
+        if many && now.duration_since(since) >= inner.config.relay_failover {
+            {
+                let mut st = inner.relays.lock().expect("relays lock");
+                st.index = (st.index + 1) % st.order.len();
+                st.refused = false;
+            }
+            let _ = inner.install_current().await;
+            down_since = None;
+        }
     }
 }
 
@@ -183,7 +481,7 @@ impl Inner {
             .map(|p| alpn(&self.config.alpn_prefix, p))
             .collect();
         alpns.push(generic_alpn(&self.config.alpn_prefix));
-        self.endpoint.set_alpns(alpns);
+        self.ep().set_alpns(alpns);
     }
 
     fn track(self: &Arc<Self>, peer: PublicKey, conn: &Connection) {
@@ -227,7 +525,7 @@ impl Inner {
             .with_additional_alpns(vec![generic_alpn(&self.config.alpn_prefix)]);
         let fut = async {
             let connecting = self
-                .endpoint
+                .ep()
                 .connect_with_opts(addr, &alpn, opts)
                 .await
                 .map_err(|e| self.map_connect(e))?;
@@ -616,10 +914,18 @@ impl Link for IrohLink {
             conn.close(VarInt::from_u32(CODE_CLOSED), b"closed");
         }
         inner.pool.lock().expect("pool lock").clear();
-        self.accept.abort();
-        inner.endpoint.close().await;
+        if let Some(a) = inner.accept.lock().expect("accept lock").take() {
+            a.abort();
+        }
+        if let Some(w) = &self.watch {
+            w.abort();
+        }
+        inner.ep().close().await;
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod relay_tests;

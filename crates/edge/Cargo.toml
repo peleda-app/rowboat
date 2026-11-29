@@ -1,0 +1,26 @@
+[package]
+name = "rowboat-edge"
+description = "Peleda's edge domain for baton-ticket and baton-fleet and the shared test vectors of tickets, revocation snapshots, presentations and fleet documents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "library"
+
+[dependencies]
+baton-ticket.workspace = true
+baton-fleet.workspace = true
+
+[dev-dependencies]
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

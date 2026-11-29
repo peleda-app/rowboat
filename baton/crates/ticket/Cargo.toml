@@ -1,0 +1,24 @@
+[package]
+name = "baton-ticket"
+description = "Edge tickets, signed revocation snapshots, challenge presentations and the offline verifier, under a domain the application names"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.dojo]
+kind = "library"
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
