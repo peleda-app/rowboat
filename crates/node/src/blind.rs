@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use baton_core::Timestamp;
-use baton_group::{GroupLog, Op};
+use baton_group::{GroupLog, NodeCert, Op};
 use baton_identity::PublicKey;
 use baton_lease::NodeClass;
 use baton_mailbox::Mailbox;
@@ -77,10 +77,49 @@ fn error(e: ClientError) -> NodeError {
     }
 }
 
-fn certified_blind(log: &GroupLog, node: &PublicKey, now: Timestamp) -> bool {
-    log.state()
+/// How long before its expiry a device of the certifying member renews the instance's
+/// certificate.
+pub const BLIND_RENEW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Standing {
+    Never,
+    Counts(NodeCert),
+    Expired(NodeCert),
+    MemberGone,
+    Revoked,
+}
+
+fn latest_cert(log: &GroupLog, node: &PublicKey) -> Option<NodeCert> {
+    log.entries()
+        .iter()
+        .filter_map(|e| match e.op() {
+            Op::CertifyNode { cert } | Op::RenewNode { cert }
+                if cert.node == *node && cert.class == NodeClass::Blind =>
+            {
+                Some(cert.clone())
+            }
+            _ => None,
+        })
+        .next_back()
+}
+
+fn standing(log: &GroupLog, node: &PublicKey, now: Timestamp) -> Standing {
+    let state = log.state();
+    if state.is_revoked(node) {
+        return Standing::Revoked;
+    }
+    if let Some(c) = state
         .node(node, now)
-        .is_some_and(|c| c.class == NodeClass::Blind)
+        .filter(|c| c.class == NodeClass::Blind)
+    {
+        return Standing::Counts(c.clone());
+    }
+    match latest_cert(log, node) {
+        None => Standing::Never,
+        Some(c) if state.role(&c.member).is_none() => Standing::MemberGone,
+        Some(c) => Standing::Expired(c),
+    }
 }
 
 async fn client(core: &Core, config: &BlindSync) -> Result<Arc<BlindClient>, NodeError> {
@@ -153,6 +192,60 @@ fn state_only(realm: &str, state: BlindState) -> BlindSyncStatus {
     }
 }
 
+fn confirmed_gone(e: &ClientError) -> bool {
+    matches!(
+        e,
+        ClientError::Refused(BlindError::Gone | BlindError::UnknownTenant)
+    )
+}
+
+/// Sends a revoked instance the log until it answers that the group is gone.
+async fn tell_revoked(c: &BlindClient, log: &GroupLog) -> Result<(), ClientError> {
+    match c.usage().await {
+        Ok(_) => {}
+        Err(e) if confirmed_gone(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    match catch_up(c, log, None).await {
+        Err(e) if confirmed_gone(&e) => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(ClientError::Unexpected),
+    }
+}
+
+/// Appends a renewal of the instance's certificate when it ends within [`BLIND_RENEW_MS`] (or
+/// ended) and this device belongs to the member who certified it. Returns whether it did.
+async fn renew_if_due(
+    core: &Core,
+    c: &BlindClient,
+    config: &BlindSync,
+    now: Timestamp,
+) -> Result<bool, NodeError> {
+    let m = core.group.membership()?;
+    let Some(member) = m.keys().member.as_ref() else {
+        return Ok(false);
+    };
+    let cert = match m.with_log(|l| standing(l, &c.info().node, now)) {
+        Standing::Counts(cert) | Standing::Expired(cert) => cert,
+        _ => return Ok(false),
+    };
+    if cert.member != member.public() || cert.expires.0 > now.0.saturating_add(BLIND_RENEW_MS) {
+        return Ok(false);
+    }
+    let renewed = certificate(
+        &*config.transport,
+        c.info(),
+        member,
+        Timestamp(now.0.saturating_add(BLIND_CERT_MS)),
+    )
+    .await
+    .map_err(error)?;
+    m.append(vec![Op::RenewNode { cert: renewed }])
+        .await
+        .map_err(|_| NodeError::Forbidden)?;
+    Ok(true)
+}
+
 /// The group's blind sync status.
 pub(crate) async fn status(core: &Core) -> Result<BlindSyncStatus, NodeError> {
     let Some(config) = core.blind.config.clone() else {
@@ -166,22 +259,31 @@ pub(crate) async fn status(core: &Core) -> Result<BlindSyncStatus, NodeError> {
     let m = core.group.membership()?;
     let now = Timestamp(core.clock.now_ms());
     let instance = c.info().node;
-    if !m.with_log(|l| certified_blind(l, &instance, now)) {
-        let state = if m.with_log(|l| l.state().is_revoked(&instance)) {
-            BlindState::Gone
-        } else {
-            BlindState::Off
-        };
-        return Ok(state_only(&config.realm, state));
-    }
-    let usage = match c.usage().await {
-        Ok(u) if u.head_seq < m.log().head_seq() => {
-            refresh(core).await?;
-            c.usage().await
+    match m.with_log(|l| standing(l, &instance, now)) {
+        Standing::Never => return Ok(state_only(&config.realm, BlindState::Off)),
+        Standing::Revoked => {
+            let state = match tell_revoked(&c, &m.log()).await {
+                Ok(()) => BlindState::Gone,
+                Err(_) => BlindState::Revoking,
+            };
+            return Ok(state_only(&config.realm, state));
         }
+        Standing::Counts(_) | Standing::Expired(_) | Standing::MemberGone => {}
+    }
+    let _ = renew_if_due(core, &c, &config, now).await;
+    let usage = match c.usage().await {
+        Ok(u) if u.head_seq < m.log().head_seq() => match refresh(core).await {
+            Ok(()) => c.usage().await,
+            Err(_) => Err(ClientError::Unreachable),
+        },
         other => other,
     };
+    let suspended = matches!(
+        m.with_log(|l| standing(l, &instance, now)),
+        Standing::Expired(_)
+    );
     Ok(match usage {
+        Ok(_) if suspended => state_only(&config.realm, BlindState::Suspended),
         Ok(u) => status_of(&config.realm, u),
         Err(ClientError::Refused(BlindError::Gone)) => state_only(&config.realm, BlindState::Gone),
         Err(ClientError::Refused(BlindError::Suspended)) => {
@@ -198,7 +300,8 @@ pub(crate) async fn status(core: &Core) -> Result<BlindSyncStatus, NodeError> {
 }
 
 /// Brings the instance's copy of the group's log up to this node's (after members or nodes
-/// changed). Does nothing without an instance or while the log does not certify it.
+/// changed), renews its certificate when due, and tells a revoked instance until it confirms.
+/// Does nothing without an instance or one the log never certified.
 pub(crate) async fn refresh(core: &Core) -> Result<(), NodeError> {
     let Some(config) = core.blind.config.clone() else {
         return Ok(());
@@ -206,12 +309,15 @@ pub(crate) async fn refresh(core: &Core) -> Result<(), NodeError> {
     let c = client(core, &config).await?;
     let m = core.group.membership()?;
     let now = Timestamp(core.clock.now_ms());
-    if !m.with_log(|l| certified_blind(l, &c.info().node, now)) {
-        return Ok(());
+    match m.with_log(|l| standing(l, &c.info().node, now)) {
+        Standing::Never => return Ok(()),
+        Standing::Revoked => return tell_revoked(&c, &m.log()).await.map_err(error),
+        Standing::Counts(_) | Standing::Expired(_) | Standing::MemberGone => {}
     }
+    renew_if_due(core, &c, &config, now).await?;
     match catch_up(&c, &m.log(), None).await {
-        Ok(CaughtUp::Appended { .. } | CaughtUp::Behind(_)) => Ok(()),
-        Ok(CaughtUp::Enrolled(_)) => Ok(()),
+        Ok(_) => Ok(()),
+        Err(e) if confirmed_gone(&e) => Ok(()),
         Err(e) => Err(error(e)),
     }
 }
@@ -228,21 +334,24 @@ pub(crate) async fn enable(
     let c = client(core, &config).await?;
     let now = Timestamp(core.clock.now_ms());
     let instance = c.info().node;
-    if m.with_log(|l| l.state().is_revoked(&instance)) {
-        return Err(NodeError::Forbidden);
-    }
-    if !m.with_log(|l| certified_blind(l, &instance, now)) {
-        let cert = certificate(
-            &*config.transport,
-            c.info(),
-            member,
-            Timestamp(now.0.saturating_add(BLIND_CERT_MS)),
-        )
-        .await
-        .map_err(error)?;
-        m.append(vec![Op::CertifyNode { cert }])
+    match m.with_log(|l| standing(l, &instance, now)) {
+        Standing::Revoked | Standing::MemberGone => return Err(NodeError::Forbidden),
+        Standing::Never => {
+            let cert = certificate(
+                &*config.transport,
+                c.info(),
+                member,
+                Timestamp(now.0.saturating_add(BLIND_CERT_MS)),
+            )
             .await
-            .map_err(|_| NodeError::Forbidden)?;
+            .map_err(error)?;
+            m.append(vec![Op::CertifyNode { cert }])
+                .await
+                .map_err(|_| NodeError::Forbidden)?;
+        }
+        Standing::Counts(_) | Standing::Expired(_) => {
+            renew_if_due(core, &c, &config, now).await?;
+        }
     }
     let caught = catch_up(&c, &m.log(), ticket.map(<[u8]>::to_vec))
         .await
@@ -255,7 +364,8 @@ pub(crate) async fn enable(
     status(core).await
 }
 
-/// Turns blind sync off: revokes the instance and tells it.
+/// Turns blind sync off: revokes the instance and tells it; [`BlindState::Revoking`] while it has
+/// not confirmed.
 pub(crate) async fn disable(core: &Core) -> Result<BlindSyncStatus, NodeError> {
     let config = core.blind.config.clone().ok_or(NodeError::Unavailable)?;
     let m = core.group.membership()?;
@@ -270,9 +380,18 @@ pub(crate) async fn disable(core: &Core) -> Result<BlindSyncStatus, NodeError> {
             .await
             .map_err(|_| NodeError::Forbidden)?;
     }
-    match catch_up(&c, &m.log(), None).await {
-        Ok(_) | Err(ClientError::Refused(BlindError::Gone | BlindError::UnknownTenant)) => {}
+    let state = match tell_revoked(&c, &m.log()).await {
+        Ok(()) => BlindState::Gone,
+        Err(
+            ClientError::Unreachable
+            | ClientError::Mailbox
+            | ClientError::TimedOut
+            | ClientError::Unexpected
+            | ClientError::Refused(
+                BlindError::Busy | BlindError::Unavailable | BlindError::RateLimited,
+            ),
+        ) => BlindState::Revoking,
         Err(e) => return Err(error(e)),
-    }
-    Ok(state_only(&config.realm, BlindState::Gone))
+    };
+    Ok(state_only(&config.realm, state))
 }

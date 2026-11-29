@@ -2,16 +2,20 @@
 //!
 //! The inviting node opens a slot and shows a code: the slot's locator and a secret it picked
 //! (`rowboat_blind::code`). The joiner sends only the locator to the instance. In the slot the
-//! two run CPace over the secret: the joiner's hello carries its PAKE message and a proof of work
-//! over the locator and that message; the inviter answers with its PAKE message, its key
-//! confirmation and the invite sealed under the PAKE session; the joiner checks the confirmation,
-//! opens the invite and confirms its side. The invite (the inviter's full pairing invite) then
-//! runs the normal pairing, where CPace and the fingerprint check still decide.
+//! two run CPace over the secret: the joiner's hello carries its PAKE message; the inviter answers
+//! with its PAKE message, its key confirmation and the invite sealed under the PAKE session; the
+//! joiner checks the confirmation, opens the invite and confirms its side. The invite (the
+//! inviter's full pairing invite) then runs the normal pairing, where CPace and the fingerprint
+//! check still decide.
 //!
 //! One attempt per code: the instance binds the slot to the first joiner, and the inviter answers
-//! one hello only and closes the slot after a failed confirmation, a hello without its proof of
-//! work, or the slot's time-to-live. The instance sees the locator and PAKE messages and can make
-//! one online guess per code, never an offline one.
+//! one hello only and closes the slot after a failed confirmation or the slot's time-to-live. The
+//! instance sees the locator and PAKE messages and can make one online guess per code, never an
+//! offline one. Nothing here stops a stranger who hits a live locator from binding the slot with
+//! garbage and burning the code: the locator's 40 bits and the instance's rate limits are the
+//! defense (a proof of work checked only by the inviter, after the slot is bound, cost honest
+//! joiners alone and was dropped). A joiner that lost the reply to its hello sends the same bytes
+//! again; the inviter skips the copies.
 
 use std::sync::Arc;
 
@@ -29,7 +33,6 @@ use crate::drafts::decode_exact;
 use crate::{BlindClient, ClientError, Clock, Random, Transport};
 
 const FORMAT: u8 = 1;
-const WORK: &str = "rowboat/blind/pair-work/1";
 const INVITE_KEY: &str = "rowboat/blind/pair/invite";
 const INVITE_PURPOSE: &str = "rowboat/blind/pair/invite/1";
 const INVITER_AD: &[u8] = b"rowboat/blind/pair/inviter";
@@ -41,16 +44,11 @@ pub const MAX_INVITE: usize = 3 * 1024;
 /// How long the inviter waits for the joiner's confirmation after its answer.
 pub const CONFIRM_MS: i64 = 60_000;
 
-/// The most work bits a code may ask for.
-pub const MAX_WORK_BITS: u8 = 24;
-
 /// How a code is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeParams {
     /// Characters of the secret (5 bits each), within the code module's bounds. Default 8.
     pub secret_chars: usize,
-    /// Leading zero bits the joiner's proof of work needs, at most [`MAX_WORK_BITS`]. Default 16.
-    pub work_bits: u8,
     /// How long the slot lives; 0 or above the instance's cap means the cap. Default 10 minutes.
     pub ttl_ms: u64,
 }
@@ -59,7 +57,6 @@ impl Default for CodeParams {
     fn default() -> Self {
         Self {
             secret_chars: 8,
-            work_bits: 16,
             ttl_ms: 10 * 60 * 1000,
         }
     }
@@ -69,7 +66,6 @@ impl Default for CodeParams {
 enum Msg {
     Hello {
         v: u8,
-        work: u64,
         pake: [u8; 32],
     },
     Answer {
@@ -86,39 +82,6 @@ enum Msg {
 
 fn encode(m: &Msg) -> Vec<u8> {
     postcard::to_stdvec(m).expect("pairing messages encode")
-}
-
-fn leading_zeros(h: &[u8; 32]) -> u32 {
-    let mut n = 0;
-    for b in h {
-        if *b == 0 {
-            n += 8;
-        } else {
-            return n + b.leading_zeros();
-        }
-    }
-    n
-}
-
-fn work_hash(locator: &Locator, pake: &[u8; 32], nonce: u64) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key(WORK);
-    h.update(locator);
-    h.update(pake);
-    h.update(&nonce.to_le_bytes());
-    *h.finalize().as_bytes()
-}
-
-/// Whether `nonce` is a proof of `bits` of work over `locator` and `pake`.
-pub fn work_ok(locator: &Locator, pake: &[u8; 32], nonce: u64, bits: u8) -> bool {
-    leading_zeros(&work_hash(locator, pake, nonce)) >= u32::from(bits)
-}
-
-/// The first nonce proving `bits` of work over `locator` and `pake`.
-pub fn solve(locator: &Locator, pake: &[u8; 32], bits: u8) -> u64 {
-    let bits = bits.min(MAX_WORK_BITS);
-    (0u64..)
-        .find(|n| work_ok(locator, pake, *n, bits))
-        .expect("a proof exists within u64")
 }
 
 fn invite_key(session: &PakeSession) -> Key {
@@ -140,7 +103,7 @@ pub enum InviteStep {
     Waiting,
     /// The joiner opened the invite and confirmed the key: go on with the pairing.
     Delivered,
-    /// The attempt failed (wrong code, no proof of work, a malformed message) or the code
+    /// The attempt failed (wrong code, a malformed message, no confirmation in time) or the code
     /// expired; the slot is closed and the code is used up.
     Failed,
 }
@@ -156,8 +119,8 @@ pub struct CodeInvite {
     locator: Locator,
     secret: Zeroizing<Vec<u8>>,
     expires_at: Timestamp,
-    work_bits: u8,
     invite: Zeroizing<Vec<u8>>,
+    hello: Vec<u8>,
     session: Option<PakeSession>,
     answered_at: Timestamp,
     state: InviteStep,
@@ -182,9 +145,7 @@ impl CodeInvite {
         if invite.len() > MAX_INVITE {
             return Err(ClientError::TooLarge);
         }
-        if !(MIN_SECRET_CHARS..=MAX_SECRET_CHARS).contains(&params.secret_chars)
-            || params.work_bits > MAX_WORK_BITS
-        {
+        if !(MIN_SECRET_CHARS..=MAX_SECRET_CHARS).contains(&params.secret_chars) {
             return Err(ClientError::CodeRejected);
         }
         let mut secret = Zeroizing::new(vec![0u8; params.secret_chars]);
@@ -198,8 +159,8 @@ impl CodeInvite {
             locator,
             secret,
             expires_at,
-            work_bits: params.work_bits,
             invite: Zeroizing::new(invite.to_vec()),
+            hello: Vec::new(),
             session: None,
             answered_at: Timestamp(0),
             state: InviteStep::Waiting,
@@ -252,14 +213,15 @@ impl CodeInvite {
             Err(ClientError::Refused(BlindError::NotFound)) => return Ok(self.fail().await),
             Err(e) => return Err(e),
         };
-        let Some(first) = messages.into_iter().next() else {
+        let Some(first) = messages
+            .into_iter()
+            .find(|m| self.session.is_none() || m.bytes != self.hello)
+        else {
             return Ok(InviteStep::Waiting);
         };
         match (self.session.is_some(), decode_exact::<Msg>(&first.bytes)) {
-            (false, Some(Msg::Hello { v, work, pake })) if v == FORMAT && first.index == 0 => {
-                if !work_ok(&self.locator, &pake, work, self.work_bits) {
-                    return Ok(self.fail().await);
-                }
+            (false, Some(Msg::Hello { v, pake })) if v == FORMAT && first.index == 0 => {
+                self.hello = first.bytes.clone();
                 let realm = self.client.info().realm.clone();
                 let own = start(PakeRole::Responder, &self.secret, &realm, &self.locator);
                 let message = own.message();
@@ -286,7 +248,7 @@ impl CodeInvite {
                 }
                 Ok(InviteStep::Waiting)
             }
-            (true, Some(Msg::Done { v, confirm })) if v == FORMAT && first.index == 1 => {
+            (true, Some(Msg::Done { v, confirm })) if v == FORMAT && first.index >= 1 => {
                 let ok = self
                     .session
                     .as_ref()
@@ -306,15 +268,17 @@ impl CodeInvite {
 
 /// The joining node's side of a short code.
 ///
-/// Guarantees: sends the instance only the locator, the PAKE message and the proof of work;
-/// returns the invite only after the inviter's key confirmation checked and the invite opened
-/// under the session, and confirms its own side only then; a wrong code is
-/// [`ClientError::CodeRejected`], indistinguishable from a used, withdrawn or unknown one.
+/// Guarantees: sends the instance only the locator and the PAKE message; returns the invite only
+/// after the inviter's key confirmation checked and the invite opened under the session, and
+/// confirms its own side only then; a hello sent again after a lost reply carries the same bytes;
+/// a wrong code is [`ClientError::CodeRejected`], indistinguishable from a used, withdrawn or
+/// unknown one.
 pub struct CodeJoin {
     joiner: Joiner,
     realm: String,
     pake: Option<Pake>,
-    work_bits: u8,
+    hello: Option<Vec<u8>>,
+    posted: bool,
     secret: Zeroizing<Vec<u8>>,
 }
 
@@ -325,54 +289,54 @@ impl std::fmt::Debug for CodeJoin {
 }
 
 impl CodeJoin {
-    /// Reads `code` as typed and prepares the attempt on the instance named `realm`;
-    /// `work_bits` must match the inviter's (the app's constant).
+    /// Reads `code` as typed and prepares the attempt on the instance named `realm`.
     pub async fn new(
         transport: Arc<dyn Transport>,
         realm: &str,
         code: &str,
-        work_bits: u8,
         clock: Clock,
         random: Random,
     ) -> Result<Self, ClientError> {
         let (locator, secret) = parse_code(code).ok_or(ClientError::CodeRejected)?;
-        if work_bits > MAX_WORK_BITS {
-            return Err(ClientError::CodeRejected);
-        }
         let joiner = Joiner::connect(transport, realm, locator, clock, random).await?;
         Ok(Self {
             joiner,
             realm: realm.to_owned(),
             pake: None,
-            work_bits,
+            hello: None,
+            posted: false,
             secret: Zeroizing::new(secret),
         })
     }
 
-    /// Posts the hello with its proof of work. A slot that is gone or bound to another joiner is
+    /// Posts the hello; after an error that may have left it stored (the reply lost), call again:
+    /// the same bytes go out. A slot that is gone or bound to another joiner is
     /// [`ClientError::CodeRejected`].
     pub async fn hello(&mut self) -> Result<(), ClientError> {
-        let locator = self.joiner.locator();
-        let pake = start(PakeRole::Initiator, &self.secret, &self.realm, &locator);
-        let message = pake.message();
-        let bits = self.work_bits;
-        let work = tokio::task::spawn_blocking(move || solve(&locator, &message, bits))
-            .await
-            .map_err(|_| ClientError::TimedOut)?;
-        match self
-            .joiner
-            .post(encode(&Msg::Hello {
-                v: FORMAT,
-                work,
-                pake: message,
-            }))
-            .await
-        {
-            Ok(()) => {
+        if self.posted {
+            return Ok(());
+        }
+        let hello = match &self.hello {
+            Some(h) => h.clone(),
+            None => {
+                let locator = self.joiner.locator();
+                let pake = start(PakeRole::Initiator, &self.secret, &self.realm, &locator);
+                let h = encode(&Msg::Hello {
+                    v: FORMAT,
+                    pake: pake.message(),
+                });
                 self.pake = Some(pake);
+                self.hello = Some(h.clone());
+                h
+            }
+        };
+        match self.joiner.post(hello).await {
+            Ok(()) => {
+                self.posted = true;
                 Ok(())
             }
             Err(ClientError::Refused(BlindError::NotFound | BlindError::Denied)) => {
+                self.pake = None;
                 Err(ClientError::CodeRejected)
             }
             Err(e) => Err(e),
@@ -391,7 +355,7 @@ impl CodeJoin {
 
     /// One look for the inviter's answer: `None` while there is none, the invite once it opened.
     pub async fn poll(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>, ClientError> {
-        if self.pake.is_none() {
+        if self.pake.is_none() || !self.posted {
             return Err(ClientError::CodeRejected);
         }
         let messages = match self.joiner.read(0).await {

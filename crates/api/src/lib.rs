@@ -411,7 +411,9 @@ pub trait NodeApi: Send + Sync {
     /// The group's blind sync (docs/BLIND.md): the configured instance's state and usage.
     /// [`BlindState::Off`] when the node has no instance or the group's log does not certify it;
     /// asks the instance for its usage otherwise ([`BlindState::Unreachable`] when it does not
-    /// answer).
+    /// answer), renews its certificate within 30 days of the expiry on a device of the member
+    /// who certified it ([`BlindState::Suspended`] once expired), and sends a revoked instance
+    /// the log again until it confirms ([`BlindState::Revoking`], then [`BlindState::Gone`]).
     async fn blind_sync_status(&self) -> Result<BlindSyncStatus, NodeError> {
         Err(NodeError::Unavailable)
     }
@@ -430,6 +432,8 @@ pub trait NodeApi: Send + Sync {
 
     /// Turns blind sync off: revokes the instance in the group's log and tells it, so it deletes
     /// everything it holds for the group at once and never takes the group again. Idempotent.
+    /// [`BlindState::Gone`] once the instance confirmed, [`BlindState::Revoking`] when it could
+    /// not be told now (status calls keep telling it).
     async fn disable_blind_sync(&self) -> Result<BlindSyncStatus, NodeError> {
         Err(NodeError::Unavailable)
     }

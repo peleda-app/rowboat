@@ -4,7 +4,9 @@
 //! that fit a record, then a manifest naming the sequence number, the length, the chunk count and
 //! the BLAKE3 hash of the whole; a new or long-offline device reads the manifest and the chunks,
 //! checks every binding and the hash, and installs the snapshot instead of replaying the journal
-//! from the start. The manifest's revision is the sequence number, so the instance refuses an
+//! from the start. Every write picks a random write id that names its chunks, so a retry, a
+//! write whose reply was lost and two leaders writing the same sequence number never share or
+//! delete each other's chunks. The manifest's revision is the sequence number, so the instance refuses an
 //! older snapshot over a newer one; a reader names the lowest sequence number it accepts, so an
 //! instance that rolled back is caught.
 
@@ -35,6 +37,7 @@ struct Manifest {
     len: u64,
     chunks: u32,
     hash: [u8; 32],
+    write: [u8; 16],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,8 +65,11 @@ pub enum Written {
 /// manifest opens, is at or above the caller's floor, every chunk opens in order and the whole
 /// matches the manifest's length and hash; otherwise [`ClientError::Stale`] (older than the floor,
 /// a chunk missing) or [`ClientError::Sealed`]. A write leaves the previous snapshot readable
-/// until its manifest is replaced, then deletes the previous chunks; a write that fails deletes
-/// the chunks it wrote. Reads look at every epoch the sealer holds and take the newest snapshot.
+/// until its manifest is replaced, then deletes the previous chunks; it deletes only chunks of
+/// its own write id, and those only when the instance refused the write or holds a manifest at
+/// this sequence number or a newer one, never after a request whose outcome it does not know
+/// (chunks left behind expire). Reads look at every epoch the sealer holds and take the newest
+/// snapshot.
 pub struct Snapshots {
     client: Arc<BlindClient>,
     sealer: Sealer,
@@ -84,10 +90,11 @@ impl Snapshots {
         self.sealer.key_at(epoch, MANIFEST, &self.scope)
     }
 
-    fn chunk_key(&self, epoch: u64, seq: u64, index: u32) -> Option<[u8; 32]> {
+    fn chunk_key(&self, epoch: u64, seq: u64, write: &[u8; 16], index: u32) -> Option<[u8; 32]> {
         let mut name = self.scope.clone();
         name.push(0);
         name.extend_from_slice(&seq.to_be_bytes());
+        name.extend_from_slice(write);
         name.extend_from_slice(&index.to_be_bytes());
         self.sealer.key_at(epoch, CHUNK, &name)
     }
@@ -144,9 +151,19 @@ impl Snapshots {
         Ok(self.manifest().await?.map(|(_, m)| m.seq))
     }
 
-    async fn drop_chunks(&self, epoch: u64, seq: u64, chunks: u32) {
+    #[cfg(test)]
+    pub(crate) async fn chunk_keys(&self) -> Result<Vec<[u8; 32]>, ClientError> {
+        let Some((epoch, m)) = self.manifest().await? else {
+            return Ok(Vec::new());
+        };
+        Ok((0..m.chunks)
+            .filter_map(|i| self.chunk_key(epoch, m.seq, &m.write, i))
+            .collect())
+    }
+
+    async fn drop_chunks(&self, epoch: u64, seq: u64, write: &[u8; 16], chunks: u32) {
         for i in 0..chunks {
-            if let Some(key) = self.chunk_key(epoch, seq, i) {
+            if let Some(key) = self.chunk_key(epoch, seq, write, i) {
                 let _ = self
                     .client
                     .delete(Kind::Snapshot, key, seq.saturating_add(1))
@@ -179,10 +196,12 @@ impl Snapshots {
             bytes.chunks(size).collect()
         };
         let epoch = self.sealer.epoch();
+        let mut write = [0u8; 16];
+        (self.client.random())(&mut write);
         for (i, part) in parts.iter().enumerate() {
             let index = i as u32;
             let key = self
-                .chunk_key(epoch, seq, index)
+                .chunk_key(epoch, seq, &write, index)
                 .expect("the current epoch has its key");
             let plain = postcard::to_stdvec(&Chunk {
                 v: FORMAT,
@@ -192,12 +211,9 @@ impl Snapshots {
             })
             .expect("chunks encode");
             let sealed = self.sealer.seal(CHUNK_PURPOSE, &key, &plain);
-            match self.client.put(Kind::Snapshot, key, seq, 0, sealed).await {
-                Ok(()) | Err(ClientError::Refused(BlindError::Conflict)) => {}
-                Err(e) => {
-                    self.drop_chunks(epoch, seq, index).await;
-                    return Err(e);
-                }
+            if let Err(e) = self.client.put(Kind::Snapshot, key, seq, 0, sealed).await {
+                self.drop_chunks(epoch, seq, &write, index).await;
+                return Err(e);
             }
         }
         let key = self
@@ -210,24 +226,26 @@ impl Snapshots {
             len: bytes.len() as u64,
             chunks: chunks as u32,
             hash: *blake3::hash(bytes).as_bytes(),
+            write,
         })
         .expect("manifests encode");
         let sealed = self.sealer.seal(MANIFEST_PURPOSE, &key, &plain);
         match self.client.put(Kind::Snapshot, key, seq, 0, sealed).await {
             Ok(()) => {
                 if let Some((e, p)) = previous {
-                    self.drop_chunks(e, p.seq, p.chunks).await;
+                    self.drop_chunks(e, p.seq, &p.write, p.chunks).await;
                 }
                 Ok(Written::Stored)
             }
             Err(ClientError::Refused(BlindError::Conflict)) => {
-                self.drop_chunks(epoch, seq, chunks as u32).await;
+                self.drop_chunks(epoch, seq, &write, chunks as u32).await;
                 Ok(Written::Superseded)
             }
-            Err(e) => {
-                self.drop_chunks(epoch, seq, chunks as u32).await;
+            Err(e @ ClientError::Refused(_)) => {
+                self.drop_chunks(epoch, seq, &write, chunks as u32).await;
                 Err(e)
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -246,7 +264,7 @@ impl Snapshots {
         }
         let mut out = Vec::with_capacity(usize::try_from(m.len).unwrap_or(0));
         for index in 0..m.chunks {
-            let Some(key) = self.chunk_key(epoch, m.seq, index) else {
+            let Some(key) = self.chunk_key(epoch, m.seq, &m.write, index) else {
                 return Err(ClientError::Sealed);
             };
             let Some(r) = self.client.get(Kind::Snapshot, key).await? else {

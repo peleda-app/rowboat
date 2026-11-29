@@ -4,8 +4,14 @@
 //! the draft's id with the group's key, sealed and bound to that key; deleting or sending a draft
 //! saves a tombstone revision. The instance keeps the highest revision per key and refuses a
 //! lower one, so a draft typed on a phone while the account's owner is away waits on the
-//! instance until the owner (or any node of the group) restores it, and a deleted draft never
-//! comes back from an older copy.
+//! instance until the owner (or any node of the group) restores it, and an honest instance never
+//! brings a deleted draft back from an older copy.
+//!
+//! What a dishonest instance can do: the revision it reports is its word, so it can serve an
+//! older sealed revision it kept (a draft before its tombstone) to a device with no local state,
+//! and the draft comes back there. Sealing stops it from forging or moving a draft, not from
+//! replaying one; a node that holds the owner's draft index merges the restore against it, where
+//! the tombstone wins (BLIND.md, "The node's side").
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -48,6 +54,16 @@ pub struct Mirrored {
     pub deleted: bool,
     /// The caller's payload (the draft entry and its sealed body), empty for a tombstone.
     pub payload: Vec<u8>,
+}
+
+/// What a restore found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Restored {
+    /// Per draft, the highest revision that opens, tombstones included, in id order.
+    pub drafts: Vec<Mirrored>,
+    /// More records of this scope were on the instance than the restore read: some drafts may
+    /// be missing, and the caller should not take an absent draft as deleted.
+    pub truncated: bool,
 }
 
 /// What a save did.
@@ -203,9 +219,17 @@ impl DraftMirror {
     }
 
     /// Every draft of this scope on the instance, the highest revision of each, tombstones
-    /// included, in id order; at most [`MAX_RESTORE`] records are read.
-    pub async fn restore(&self) -> Result<Vec<Mirrored>, ClientError> {
+    /// included, in id order; at most [`MAX_RESTORE`] records are read, and
+    /// [`Restored::truncated`] says when there were more.
+    pub async fn restore(&self) -> Result<Restored, ClientError> {
+        self.restore_at_most(MAX_RESTORE).await
+    }
+
+    /// [`DraftMirror::restore`] reading at most `cap` records (at most [`MAX_RESTORE`]).
+    pub async fn restore_at_most(&self, cap: usize) -> Result<Restored, ClientError> {
+        let cap = cap.min(MAX_RESTORE);
         let mut listed = Vec::new();
+        let mut truncated = false;
         for epoch in self.sealer.epochs() {
             let Some(prefix) = self.prefix(epoch) else {
                 continue;
@@ -213,14 +237,18 @@ impl DraftMirror {
             let mut after = [0u8; 32];
             after[..PREFIX].copy_from_slice(&prefix);
             let mut after = Some(after);
-            'pages: while listed.len() < MAX_RESTORE {
+            'pages: loop {
                 let page = self
                     .client
                     .list(Kind::Draft, after, rowboat_blind::wire::MAX_LIST)
                     .await?;
                 let full = page.len() as u32 >= rowboat_blind::wire::MAX_LIST;
                 for l in page {
-                    if l.key[..PREFIX] != prefix || listed.len() >= MAX_RESTORE {
+                    if l.key[..PREFIX] != prefix {
+                        break 'pages;
+                    }
+                    if listed.len() >= cap {
+                        truncated = true;
                         break 'pages;
                     }
                     after = Some(l.key);
@@ -246,7 +274,10 @@ impl DraftMirror {
                 }
             }
         }
-        Ok(out.into_values().collect())
+        Ok(Restored {
+            drafts: out.into_values().collect(),
+            truncated,
+        })
     }
 }
 

@@ -18,10 +18,17 @@ pub enum BlindState {
     Active,
     /// The ticket expired or was revoked: reads only, until it is renewed or the grace ends.
     Lapsed,
-    /// The instance's certificate in the group's log expired: renew it to write again.
+    /// The instance's certificate in the group's log expired: reads and log updates only. A
+    /// device of the member who certified it renews it on its own within 30 days of the expiry,
+    /// and enabling blind sync on such a device renews it too.
     Suspended,
-    /// The group revoked the instance; it deleted everything it held for the group.
+    /// The group revoked the instance; it confirmed that it deleted everything it held for the
+    /// group.
     Gone,
+    /// The group revoked the instance, but the instance has not confirmed the deletion yet (it
+    /// was unreachable, or the revocation came from another device): every status and refresh
+    /// tells it again until it answers.
+    Revoking,
     /// The instance could not be reached or refused the node.
     Unreachable,
 }

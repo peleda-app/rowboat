@@ -19,13 +19,14 @@ use rowboat_blind::{BlindConfig, BlindError, BlindService, Instance, MemoryStore
 
 use crate::drafts::{DraftMirror, Saved};
 use crate::enroll::{CaughtUp, catch_up, certificate};
-use crate::outbox::{Handler, Outbox, Ran, Settle, reply_seed};
-use crate::pairing::{CodeInvite, CodeJoin, CodeParams, InviteStep, solve, work_ok};
+use crate::outbox::{Collected, Handler, Outbox, Ran, Replies, Settle, reply_seed};
+use crate::pairing::{CodeInvite, CodeJoin, CodeParams, InviteStep};
 use crate::snapshots::{Snapshots, Written};
 use crate::{BlindClient, ClientError, Clock, InProcess, Random, Sealer, Transport};
 
 mod outbox;
 mod pairing;
+mod snapshots;
 
 const REALM: &str = "sync.example.com";
 const T0: i64 = 1_800_000_000_000;
@@ -44,6 +45,64 @@ fn counter_random(seed: u64) -> Random {
         x.update(&i.to_le_bytes());
         x.finalize_xof().fill(buf);
     })
+}
+
+pub(crate) enum Fault {
+    Pass,
+    Refuse(BlindError),
+    LoseReply,
+}
+
+type Rule = Box<dyn FnMut(&Body) -> Fault + Send>;
+
+pub(crate) struct Faulty {
+    inner: InProcess,
+    rule: Mutex<Option<Rule>>,
+    pub yields: std::sync::atomic::AtomicBool,
+}
+
+impl Faulty {
+    pub fn set(&self, rule: impl FnMut(&Body) -> Fault + Send + 'static) {
+        *self.rule.lock().unwrap() = Some(Box::new(rule));
+    }
+
+    pub fn clear(&self) {
+        *self.rule.lock().unwrap() = None;
+    }
+}
+
+#[async_trait]
+impl Transport for Faulty {
+    async fn info(&self) -> Result<Vec<u8>, crate::TransportError> {
+        self.inner.info().await
+    }
+
+    async fn request(&self, raw: Vec<u8>) -> Result<Vec<u8>, crate::TransportError> {
+        if self.yields.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let fault = match wire::open(&raw, REALM, Timestamp(0), i64::MAX, usize::MAX) {
+            Ok(o) => self
+                .rule
+                .lock()
+                .unwrap()
+                .as_mut()
+                .map_or(Fault::Pass, |r| r(&o.body)),
+            Err(_) => Fault::Pass,
+        };
+        match fault {
+            Fault::Pass => self.inner.request(raw).await,
+            Fault::Refuse(e) => Ok(wire::encode_reply(&Err(e))),
+            Fault::LoseReply => {
+                let _ = self.inner.request(raw).await;
+                Err(crate::TransportError::Unreachable)
+            }
+        }
+    }
+
+    async fn proof(&self, request: Vec<u8>) -> Result<Vec<u8>, crate::TransportError> {
+        self.inner.proof(request).await
+    }
 }
 
 struct Gate(Arc<BlindService>);
@@ -68,6 +127,7 @@ pub(crate) struct World {
     pub log: GroupLog,
     pub tenant: [u8; 32],
     pub transport: Arc<dyn Transport>,
+    pub faulty: Arc<Faulty>,
     _roots: (RecoveryRoot, RecoveryRoot),
 }
 
@@ -132,7 +192,12 @@ pub(crate) async fn world_with(max_record: usize) -> World {
         )
         .unwrap(),
     );
-    let transport: Arc<dyn Transport> = Arc::new(InProcess(service.clone()));
+    let faulty = Arc::new(Faulty {
+        inner: InProcess(service.clone()),
+        rule: Mutex::new(None),
+        yields: std::sync::atomic::AtomicBool::new(false),
+    });
+    let transport: Arc<dyn Transport> = faulty.clone();
     let owner = Identity::generate();
     let laptop = Identity::generate();
     let phone = Identity::generate();
@@ -183,6 +248,7 @@ pub(crate) async fn world_with(max_record: usize) -> World {
         tablet,
         log,
         transport,
+        faulty,
         _roots: roots,
     };
     let c = w.client(&w.laptop).await;
@@ -327,7 +393,7 @@ async fn a_draft_typed_while_the_owner_is_away_waits_for_it() {
     );
     w.advance(3 * DAY);
     let laptop = DraftMirror::new(w.client(&w.laptop).await, account_key(), b"acct-1");
-    let restored = laptop.restore().await.unwrap();
+    let restored = laptop.restore().await.unwrap().drafts;
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].revision, 12);
     assert_eq!(restored[0].payload, b"newer text");
@@ -353,7 +419,7 @@ async fn a_draft_typed_while_the_owner_is_away_waits_for_it() {
     assert!(got.deleted && got.payload.is_empty() && got.revision == 13);
     let other = DraftMirror::new(w.client(&w.laptop).await, account_key(), b"acct-2");
     assert!(
-        other.restore().await.unwrap().is_empty(),
+        other.restore().await.unwrap().drafts.is_empty(),
         "scopes stay apart"
     );
     plaintext_absent(&w, b"newer text");
@@ -391,7 +457,7 @@ async fn drafts_the_instance_moved_or_forged_do_not_open() {
     f.save("01J0000000000000000000CCCC", 5, b"forged")
         .await
         .unwrap();
-    let restored = m.restore().await.unwrap();
+    let restored = m.restore().await.unwrap().drafts;
     assert!(restored.is_empty(), "nothing above opens: {restored:?}");
     let big = vec![0u8; m.max_payload() + 1];
     assert_eq!(
@@ -413,7 +479,8 @@ async fn drafts_sealed_at_an_older_epoch_still_restore() {
     let restored = DraftMirror::new(c.clone(), both, b"acct-1")
         .restore()
         .await
-        .unwrap();
+        .unwrap()
+        .drafts;
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].payload, b"old epoch");
     assert!(
@@ -421,6 +488,7 @@ async fn drafts_sealed_at_an_older_epoch_still_restore() {
             .restore()
             .await
             .unwrap()
+            .drafts
             .is_empty(),
         "without the old key it does not open"
     );
@@ -463,7 +531,7 @@ async fn records_of_an_older_epoch_stay_readable_after_a_rotation() {
         (got.revision, got.payload.as_slice()),
         (5, b"after".as_slice())
     );
-    let restored = drafts.restore().await.unwrap();
+    let restored = drafts.restore().await.unwrap().drafts;
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].revision, 5);
     let snaps = Snapshots::new(c.clone(), rotated, b"acct-1");
@@ -496,7 +564,15 @@ async fn a_restore_reads_only_its_own_scope() {
         .unwrap();
     let before = c.usage().await.unwrap();
     let restored = mine.restore().await.unwrap();
-    assert_eq!(restored.len(), 1);
+    assert_eq!((restored.drafts.len(), restored.truncated), (1, false));
+    let capped = other.restore_at_most(29).await.unwrap();
+    assert_eq!(
+        (capped.drafts.len(), capped.truncated),
+        (29, true),
+        "a restore that stops early says so"
+    );
+    let all = other.restore_at_most(30).await.unwrap();
+    assert_eq!((all.drafts.len(), all.truncated), (30, false));
     let listed = c.list_all(Kind::Draft, 1000).await.unwrap();
     assert_eq!(listed.len(), 31);
     assert_eq!(before.items, 31);
@@ -509,6 +585,8 @@ async fn a_new_device_catches_up_from_a_chunked_snapshot() {
     let size = laptop.chunk_size();
     let journal: Vec<u8> = (0..size * 5 / 2).map(|i| (i % 251) as u8).collect();
     assert_eq!(laptop.write(40, &journal).await, Ok(Written::Stored));
+    let old_chunks = laptop.chunk_keys().await.unwrap();
+    assert_eq!(old_chunks.len(), 3);
     w.advance(20 * DAY);
     let tablet = Snapshots::new(w.client(&w.tablet).await, account_key(), b"acct-1");
     assert_eq!(tablet.read(30).await.unwrap(), Some((40, journal.clone())));
@@ -522,20 +600,13 @@ async fn a_new_device_catches_up_from_a_chunked_snapshot() {
     assert_eq!(laptop.write(50, &newer).await, Ok(Written::Stored));
     assert_eq!(tablet.read(0).await.unwrap(), Some((50, newer)));
     let c = w.client(&w.laptop).await;
-    let old_chunk = account_key().key(
-        "snapshot-chunk",
-        &[
-            b"acct-1\x00".as_slice(),
-            &40u64.to_be_bytes(),
-            &0u32.to_be_bytes(),
-        ]
-        .concat(),
-    );
-    assert_eq!(
-        c.get(Kind::Snapshot, old_chunk).await.unwrap(),
-        None,
-        "the previous chunks are deleted"
-    );
+    for old in old_chunks {
+        assert_eq!(
+            c.get(Kind::Snapshot, old).await.unwrap(),
+            None,
+            "the previous chunks are deleted"
+        );
+    }
     w.advance(31 * DAY);
     w.service.sweep().unwrap();
     assert_eq!(tablet.read(0).await, Ok(None), "snapshots expire");
@@ -549,17 +620,8 @@ async fn a_snapshot_with_a_missing_or_tampered_chunk_is_refused() {
     let s = Snapshots::new(c.clone(), account_key(), b"acct-1");
     let journal = vec![5u8; s.chunk_size() * 2];
     s.write(7, &journal).await.unwrap();
-    let chunk = |i: u32| {
-        account_key().key(
-            "snapshot-chunk",
-            &[
-                b"acct-1\x00".as_slice(),
-                &7u64.to_be_bytes(),
-                &i.to_be_bytes(),
-            ]
-            .concat(),
-        )
-    };
+    let keys = s.chunk_keys().await.unwrap();
+    let chunk = |i: u32| keys[i as usize];
     let first = c
         .get(Kind::Snapshot, chunk(0))
         .await
@@ -633,13 +695,6 @@ proptest::proptest! {
         let _ = account_key().open("p", b"o", &bytes);
         crate::pairing::fuzz_message(&bytes);
     }
-
-    #[test]
-    fn proofs_of_work_verify(pake in proptest::prelude::any::<[u8; 32]>(), loc in proptest::prelude::any::<[u8; 5]>()) {
-        let n = solve(&loc, &pake, 8);
-        proptest::prop_assert!(work_ok(&loc, &pake, n, 8));
-        proptest::prop_assert!(!work_ok(&[loc[0] ^ 1, loc[1], loc[2], loc[3], loc[4]], &pake, n, 24) || n == 0);
-    }
 }
 
 pub(crate) struct Ledger {
@@ -694,10 +749,11 @@ pub(crate) struct Issuer {
 
 #[async_trait]
 impl Settle for Issuer {
-    async fn settle(&self, queue: &str, reply: &[u8]) -> bool {
+    async fn settle(&self, scope: &[u8], queue: &str, reply: &[u8]) -> bool {
         if self.refuse.load(Ordering::SeqCst) {
             return false;
         }
+        assert_eq!(scope, b"acct-1");
         self.got
             .lock()
             .unwrap()
@@ -706,14 +762,42 @@ impl Settle for Issuer {
     }
 }
 
-pub(crate) async fn outbox_of(w: &World, node: &Identity, seed: u8) -> Outbox {
+pub(crate) async fn replies_of(w: &World, node: &Identity, seed: u8) -> Arc<Replies> {
+    Arc::new(Replies::new(
+        w.client(node).await,
+        w.mailbox().await,
+        &reply_seed(&[seed; 32]),
+    ))
+}
+
+pub(crate) async fn outbox_with(
+    w: &World,
+    node: &Identity,
+    sealer: Sealer,
+    scope: &[u8],
+    replies: Arc<Replies>,
+) -> Outbox {
     Outbox::new(
         w.client(node).await,
         w.mailbox().await,
-        account_key(),
-        b"acct-1",
-        &reply_seed(&[seed; 32]),
+        sealer,
+        scope,
+        replies,
     )
+}
+
+pub(crate) async fn outbox_of(w: &World, node: &Identity, seed: u8) -> Outbox {
+    let replies = replies_of(w, node, seed).await;
+    outbox_with(w, node, account_key(), b"acct-1", replies).await
+}
+
+pub(crate) async fn collect(outbox: &Outbox, settle: &dyn Settle) -> Collected {
+    let key = account_key();
+    outbox
+        .replies()
+        .collect(&[(b"acct-1".as_slice(), &key)], settle)
+        .await
+        .unwrap()
 }
 
 #[allow(dead_code)]
@@ -743,16 +827,11 @@ pub(crate) async fn put_garbage(
 }
 
 #[allow(dead_code)]
-pub(crate) async fn invite_and_join(
-    w: &World,
-    code: &str,
-    work_bits: u8,
-) -> Result<CodeJoin, ClientError> {
+pub(crate) async fn invite_and_join(w: &World, code: &str) -> Result<CodeJoin, ClientError> {
     CodeJoin::new(
         w.transport.clone(),
         REALM,
         code,
-        work_bits,
         w.clock.clone(),
         counter_random(77),
     )
@@ -760,16 +839,13 @@ pub(crate) async fn invite_and_join(
 }
 
 #[allow(dead_code)]
-pub(crate) fn params(work_bits: u8) -> CodeParams {
-    CodeParams {
-        work_bits,
-        ..CodeParams::default()
-    }
+pub(crate) fn params() -> CodeParams {
+    CodeParams::default()
 }
 
 #[allow(dead_code)]
-pub(crate) async fn open_invite(w: &World, invite: &[u8], work_bits: u8) -> CodeInvite {
-    CodeInvite::open(w.client(&w.laptop).await, invite, params(work_bits))
+pub(crate) async fn open_invite(w: &World, invite: &[u8]) -> CodeInvite {
+    CodeInvite::open(w.client(&w.laptop).await, invite, params())
         .await
         .unwrap()
 }

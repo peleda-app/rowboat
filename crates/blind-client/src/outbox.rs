@@ -3,21 +3,25 @@
 //! When no node that leads an account is reachable, a node parks the command it issued (already
 //! signed and sealed to the account's resource by `baton-command`) in the account's outbox box on
 //! the drop service beside the instance, sealed once more under the account's key together with
-//! the id of the issuer's own reply box. The node that leads the account drains the box, runs each
-//! command through its [`Handler`] (the node's command path, which claims a `cmdkey` record once
-//! per command and answers a repeat from that record, so a command runs at most once also when it
-//! is delivered twice or drained by two nodes across a takeover) and puts the sealed answer in the
-//! issuer's reply box; the issuer collects it and settles the command ([`Settle`]).
+//! the id of the issuer's own reply box and that box's writer seed. The node that leads the
+//! account drains the box, runs each command through its [`Handler`] (the node's command path,
+//! which claims a `cmdkey` record once per command and answers a repeat from that record, so a
+//! command runs at most once also when it is delivered twice or drained by two nodes across a
+//! takeover) and puts the answer, sealed under the account's key, in the issuer's reply box; the
+//! issuer collects it with [`Replies`] and settles the command ([`Settle`]).
 //!
-//! Keys: the outbox box's reader and writer keys derive from the account's key (any node that may
-//! lead or read the account derives them; nobody else), the reply box's reader key from the
-//! issuer's own secret seed, its writer from the account's key. The instance reserves each box for
-//! the tenant with its reader key's consent, and its gate refuses any other creation.
+//! Boxes: one outbox per account and key epoch, its reader and writer keys derived from the
+//! account's key (any node that may lead or read the account derives them; nobody else), and one
+//! reply box per node and tenant for every account and epoch, its reader key and writer seed
+//! derived from the node's own secret seed. A tenant holds accounts × live epochs + nodes boxes.
+//! The instance reserves each box for the tenant with its reader key's consent, and its gate
+//! refuses any other creation.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use baton_identity::PublicKey;
 use baton_mailbox::{
     Admission, BoxId, BoxKey, BoxPolicy, BoxRole, Mailbox, MailboxError, MessageId,
 };
@@ -35,9 +39,10 @@ const PARKED_PURPOSE: &str = "rowboat/blind/outbox/1";
 const SETTLE_PURPOSE: &str = "rowboat/blind/settle/1";
 const READER_SEED: &str = "rowboat/blind/outbox/reader";
 const WRITER_SEED: &str = "rowboat/blind/outbox/writer";
-const REPLY_WRITER_SEED: &str = "rowboat/blind/reply/writer";
+const REPLY_SLOT: &str = "rowboat/blind/reply/slot/1";
+const REPLY_WRITER: &str = "rowboat/blind/reply/writer/1";
 const FORMAT: u8 = 1;
-const FRAMING: usize = 256;
+const FRAMING: usize = 288;
 
 /// The most messages one drain or collect handles.
 pub const MAX_BATCH: u32 = 64;
@@ -51,6 +56,7 @@ struct Parked {
     scope: Vec<u8>,
     queue: String,
     reply: [u8; 32],
+    writer: [u8; 32],
     command: Vec<u8>,
 }
 
@@ -78,7 +84,8 @@ pub enum Ran {
 /// Guarantees an implementation must give: a command reaches the provider at most once per
 /// `queue` id, whoever drains it and however often it is delivered (a `cmdkey` record claimed
 /// before running, answered from on a repeat, moved with the account across a handover or
-/// takeover); a node that does not lead the account answers [`Ran::Later`].
+/// takeover); a node that does not lead the account answers [`Ran::Later`]. The outbox itself
+/// does not keep two drainers apart: deduplication is the handler's.
 #[async_trait]
 pub trait Handler: Send + Sync {
     /// Runs or answers the parked command `command` issued with the queue id `queue`.
@@ -86,12 +93,17 @@ pub trait Handler: Send + Sync {
 }
 
 /// The issuer's side of settling.
+///
+/// Guarantees an implementation must give: an answer for a queue id that is already settled, or
+/// that this node does not know (any more), is taken (`true`), since answers arrive more than
+/// once (a command parked twice, two drainers, a crash before an acknowledgement) and an answer
+/// not taken stops the collect.
 #[async_trait]
 pub trait Settle: Send + Sync {
-    /// The owner's answer `reply` to the command this node issued with `queue`. Returns whether
-    /// the answer was taken (checked and recorded); an answer not taken stays in the reply box
-    /// for the next collect.
-    async fn settle(&self, queue: &str, reply: &[u8]) -> bool;
+    /// The owner's answer `reply` to the command this node issued with `queue` for the account
+    /// `scope`. Returns whether the answer was taken (checked and recorded, or already settled);
+    /// an answer not taken stays in the reply box for the next collect.
+    async fn settle(&self, scope: &[u8], queue: &str, reply: &[u8]) -> bool;
 }
 
 /// What a drain did.
@@ -103,8 +115,8 @@ pub struct Drained {
     pub dropped: u32,
     /// Commands left for later.
     pub left: u32,
-    /// Answered commands whose issuer's reply box is gone or refused this account's writer
-    /// (counted in `answered`; the issuer learns the outcome from the account's journal).
+    /// Answered commands whose issuer's reply box is gone, full or refused this writer (counted
+    /// in `answered`; the issuer learns the outcome from the account's journal).
     pub undelivered: u32,
 }
 
@@ -113,7 +125,7 @@ pub struct Drained {
 pub struct Collected {
     /// Answers settled.
     pub settled: u32,
-    /// Messages that did not open or broke the form, removed.
+    /// Messages that did not open under any account given or broke the form, removed.
     pub dropped: u32,
     /// Answers left for later.
     pub left: u32,
@@ -125,18 +137,207 @@ enum Answer {
     Retry,
 }
 
+fn keyed(seed: &[u8; 32], context: &str, tenant: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(seed);
+    h.update(&(context.len() as u32).to_be_bytes());
+    h.update(context.as_bytes());
+    h.update(tenant);
+    *h.finalize().as_bytes()
+}
+
+async fn reserve_and_create(
+    client: &BlindClient,
+    mailbox: &dyn Mailbox,
+    reader: &BoxKey,
+    id: &BoxId,
+    writers: Vec<PublicKey>,
+    reading: bool,
+) -> Result<bool, ClientError> {
+    let realm = client.info().realm.clone();
+    let consent = reader.sign(
+        RESERVE_CONTEXT,
+        &reserve_message(&realm, &client.tenant(), id.as_bytes()),
+    );
+    match client
+        .reserve_box(*id.as_bytes(), reader.public(), consent)
+        .await
+    {
+        Ok(()) => {}
+        Err(ClientError::Refused(BlindError::Lapsed | BlindError::Suspended)) if reading => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    }
+    let policy = BoxPolicy::new(reader.public(), writers);
+    match mailbox.create(id, &policy, reader, &Admission::None).await {
+        Ok(()) | Err(MailboxError::Exists) => Ok(true),
+        Err(_) => Err(ClientError::Mailbox),
+    }
+}
+
+/// This node's reply box on one instance: the answers to every command it parked, for every
+/// account and key epoch.
+///
+/// Guarantees: one box per node and tenant, its reader key and writer seed derived from the
+/// node's own secret seed, so nobody else takes from it and only nodes that opened one of its
+/// parked commands put into it; [`Replies::collect`] opens each answer under the account it
+/// names among those given, removes answers that open under none of them and stops at the first
+/// answer [`Settle`] does not take. Reads go on while the tenant is lapsed or suspended.
+pub struct Replies {
+    client: Arc<BlindClient>,
+    mailbox: Arc<dyn Mailbox>,
+    reader: BoxKey,
+    id: BoxId,
+    writer_seed: Zeroizing<[u8; 32]>,
+    ready: Mutex<bool>,
+}
+
+impl std::fmt::Debug for Replies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Replies").finish_non_exhaustive()
+    }
+}
+
+impl Replies {
+    /// This node's reply box for the client's tenant; `own_seed` is the node's secret seed for its
+    /// reply boxes ([`reply_seed`], from its secret store, never shared).
+    pub fn new(client: Arc<BlindClient>, mailbox: Arc<dyn Mailbox>, own_seed: &[u8; 32]) -> Self {
+        let tenant = client.tenant();
+        let slot = BoxId(keyed(own_seed, REPLY_SLOT, &tenant));
+        let reader = BoxKey::derive(own_seed, &slot, BoxRole::Reader);
+        let id = BoxId::of_reader(&reader.public());
+        let writer_seed = Zeroizing::new(keyed(own_seed, REPLY_WRITER, &tenant));
+        Self {
+            client,
+            mailbox,
+            reader,
+            id,
+            writer_seed,
+            ready: Mutex::new(false),
+        }
+    }
+
+    /// The reply box's id.
+    pub fn box_id(&self) -> BoxId {
+        self.id
+    }
+
+    fn writer(&self) -> BoxKey {
+        BoxKey::derive(&self.writer_seed, &self.id, BoxRole::Writer)
+    }
+
+    async fn ensure(&self, reading: bool) -> Result<(), ClientError> {
+        let mut ready = self.ready.lock().await;
+        if !*ready {
+            *ready = reserve_and_create(
+                &self.client,
+                &*self.mailbox,
+                &self.reader,
+                &self.id,
+                vec![self.writer().public()],
+                reading,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Forgets that the box exists (after the drop service lost it): the next step reserves and
+    /// creates it again.
+    pub async fn reset(&self) {
+        *self.ready.lock().await = false;
+    }
+
+    /// Collects the owners' answers to commands this node parked and settles each through
+    /// `settle`, oldest first. `accounts` are the scopes and sealers of every account this node
+    /// parks commands for: an answer that opens under none of them is removed.
+    pub async fn collect(
+        &self,
+        accounts: &[(&[u8], &Sealer)],
+        settle: &dyn Settle,
+    ) -> Result<Collected, ClientError> {
+        self.ensure(true).await?;
+        let messages = match self
+            .mailbox
+            .take(&self.id, &self.reader, None, MAX_BATCH, Duration::ZERO)
+            .await
+        {
+            Ok(m) => m,
+            Err(MailboxError::UnknownBox) => {
+                self.reset().await;
+                return Ok(Collected::default());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Collected::default();
+        let mut done: Option<MessageId> = None;
+        let total = messages.len() as u32;
+        for m in messages {
+            let opened = accounts.iter().find_map(|(scope, sealer)| {
+                sealer
+                    .open(SETTLE_PURPOSE, self.id.as_bytes(), &m.bytes)
+                    .ok()
+                    .and_then(|plain| decode_exact::<Settlement>(&plain))
+                    .filter(|s| s.v == FORMAT && s.scope == *scope)
+            });
+            let Some(s) = opened else {
+                out.dropped += 1;
+                done = Some(m.id);
+                continue;
+            };
+            if !settle.settle(&s.scope, &s.queue, &s.reply).await {
+                break;
+            }
+            out.settled += 1;
+            done = Some(m.id);
+        }
+        out.left = total - out.settled - out.dropped;
+        if let Some(up_to) = done {
+            self.mailbox.ack(&self.id, &self.reader, up_to).await?;
+        }
+        Ok(out)
+    }
+
+    /// Gives the reply box up (the node leaves the group or turns blind sync off).
+    pub async fn release(&self) -> Result<(), ClientError> {
+        release(&self.client, &*self.mailbox, &self.id, &self.reader).await?;
+        self.reset().await;
+        Ok(())
+    }
+}
+
+async fn release(
+    client: &BlindClient,
+    mailbox: &dyn Mailbox,
+    id: &BoxId,
+    reader: &BoxKey,
+) -> Result<(), ClientError> {
+    match mailbox.delete_box(id, reader).await {
+        Ok(()) | Err(MailboxError::UnknownBox) => {}
+        Err(e) => return Err(e.into()),
+    }
+    match client.release_box(*id.as_bytes()).await {
+        Ok(()) | Err(ClientError::Refused(BlindError::NotFound)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// One account's outbox on one instance at one key epoch, as one node sees it.
 ///
 /// Box ids and keys derive from the sealer's current epoch, so a parked command and its answer
-/// use one epoch's boxes throughout; after a rotation the owner drains the older epoch's outbox
-/// too, with an outbox over `Sealer::at(older)`.
+/// use one epoch's keys throughout; after a rotation the owner drains the older epoch's outbox
+/// too, with an outbox over `Sealer::at(older)`, and releases it ([`Outbox::release`]) once a
+/// drain leaves nothing in it.
 ///
 /// Guarantees: parked commands and answers are sealed under the account's key and bound to their
 /// box, scope and queue id, so the instance and the drop service read nothing and cannot move an
 /// answer to another command or account; a message that does not open is removed without
-/// reaching the handler; a drain stops at the first command the handler leaves for later and
-/// acknowledges only what came before it, so nothing is lost when the owner goes away mid-drain;
-/// a crash between running and acknowledging redelivers, and the handler answers from its record.
+/// reaching the handler; a drain stops at the first command the handler leaves for later or
+/// whose answer could not be put for a reason that may pass (the drop service busy or
+/// unreachable), and acknowledges only what came before it, so nothing is lost when the owner
+/// goes away mid-drain; an issuer's reply box that is gone, full or refuses the writer does not
+/// stop it; a crash between running and acknowledging redelivers, and the handler answers from
+/// its record. Draining goes on while the tenant is lapsed or suspended.
 pub struct Outbox {
     client: Arc<BlindClient>,
     mailbox: Arc<dyn Mailbox>,
@@ -145,9 +346,8 @@ pub struct Outbox {
     reader: BoxKey,
     writer: BoxKey,
     id: BoxId,
-    reply_reader: BoxKey,
-    reply_id: BoxId,
-    ready: Mutex<(bool, bool)>,
+    replies: Arc<Replies>,
+    ready: Mutex<bool>,
 }
 
 impl std::fmt::Debug for Outbox {
@@ -156,37 +356,23 @@ impl std::fmt::Debug for Outbox {
     }
 }
 
-fn slot(sealer: &Sealer, label: &str, scope: &[u8]) -> BoxId {
-    BoxId(sealer.key(label, scope))
-}
-
-fn reply_writer(sealer: &Sealer, reply: &BoxId) -> BoxKey {
-    BoxKey::derive(&sealer.derive(REPLY_WRITER_SEED), reply, BoxRole::Writer)
-}
-
 impl Outbox {
-    /// The outbox of `scope` (an account id) sealed with `sealer` (the account's key); `own_seed`
-    /// is this node's secret seed for its reply box (from its secret store, never shared).
+    /// The outbox of `scope` (an account id) sealed with `sealer` (the account's key); answers to
+    /// commands this node parks go to `replies`, this node's reply box.
     pub fn new(
         client: Arc<BlindClient>,
         mailbox: Arc<dyn Mailbox>,
         sealer: Sealer,
         scope: &[u8],
-        own_seed: &[u8; 32],
+        replies: Arc<Replies>,
     ) -> Self {
         let reader = BoxKey::derive(
             &sealer.derive(READER_SEED),
-            &slot(&sealer, "outbox-slot", scope),
+            &BoxId(sealer.key("outbox-slot", scope)),
             BoxRole::Reader,
         );
         let id = BoxId::of_reader(&reader.public());
         let writer = BoxKey::derive(&sealer.derive(WRITER_SEED), &id, BoxRole::Writer);
-        let reply_reader = BoxKey::derive(
-            own_seed,
-            &slot(&sealer, "reply-slot", scope),
-            BoxRole::Reader,
-        );
-        let reply_id = BoxId::of_reader(&reply_reader.public());
         Self {
             client,
             mailbox,
@@ -195,9 +381,8 @@ impl Outbox {
             reader,
             writer,
             id,
-            reply_reader,
-            reply_id,
-            ready: Mutex::new((false, false)),
+            replies,
+            ready: Mutex::new(false),
         }
     }
 
@@ -206,9 +391,9 @@ impl Outbox {
         self.id
     }
 
-    /// This node's reply box id.
-    pub fn reply_box_id(&self) -> BoxId {
-        self.reply_id
+    /// This node's reply box.
+    pub fn replies(&self) -> &Arc<Replies> {
+        &self.replies
     }
 
     /// The largest command one parked message carries.
@@ -219,48 +404,18 @@ impl Outbox {
             .saturating_sub(Sealer::OVERHEAD + FRAMING + self.scope.len())
     }
 
-    async fn ensure(
-        &self,
-        reader: &BoxKey,
-        id: &BoxId,
-        writers: Vec<baton_identity::PublicKey>,
-    ) -> Result<(), ClientError> {
-        let realm = self.client.info().realm.clone();
-        let consent = reader.sign(
-            RESERVE_CONTEXT,
-            &reserve_message(&realm, &self.client.tenant(), id.as_bytes()),
-        );
-        self.client
-            .reserve_box(*id.as_bytes(), reader.public(), consent)
+    async fn ensure(&self, reading: bool) -> Result<(), ClientError> {
+        let mut ready = self.ready.lock().await;
+        if !*ready {
+            *ready = reserve_and_create(
+                &self.client,
+                &*self.mailbox,
+                &self.reader,
+                &self.id,
+                vec![self.writer.public()],
+                reading,
+            )
             .await?;
-        let policy = BoxPolicy::new(reader.public(), writers);
-        match self
-            .mailbox
-            .create(id, &policy, reader, &Admission::None)
-            .await
-        {
-            Ok(()) | Err(MailboxError::Exists) => Ok(()),
-            Err(_) => Err(ClientError::Mailbox),
-        }
-    }
-
-    async fn ensure_outbox(&self) -> Result<(), ClientError> {
-        let mut ready = self.ready.lock().await;
-        if !ready.0 {
-            self.ensure(&self.reader, &self.id, vec![self.writer.public()])
-                .await?;
-            ready.0 = true;
-        }
-        Ok(())
-    }
-
-    async fn ensure_reply(&self) -> Result<(), ClientError> {
-        let mut ready = self.ready.lock().await;
-        if !ready.1 {
-            let w = reply_writer(&self.sealer, &self.reply_id);
-            self.ensure(&self.reply_reader, &self.reply_id, vec![w.public()])
-                .await?;
-            ready.1 = true;
         }
         Ok(())
     }
@@ -268,7 +423,8 @@ impl Outbox {
     /// Forgets that the boxes exist (after the drop service lost them): the next step reserves
     /// and creates them again.
     pub async fn reset(&self) {
-        *self.ready.lock().await = (false, false);
+        *self.ready.lock().await = false;
+        self.replies.reset().await;
     }
 
     /// Parks `command` issued with the queue id `queue` for the account's owner. Idempotent per
@@ -280,16 +436,19 @@ impl Outbox {
         if command.len() > self.max_command() {
             return Err(ClientError::TooLarge);
         }
-        self.ensure_reply().await?;
-        self.ensure_outbox().await?;
-        let plain = postcard::to_stdvec(&Parked {
-            v: FORMAT,
-            scope: self.scope.clone(),
-            queue: queue.to_owned(),
-            reply: *self.reply_id.as_bytes(),
-            command: command.to_vec(),
-        })
-        .expect("parked commands encode");
+        self.replies.ensure(false).await?;
+        self.ensure(false).await?;
+        let plain = Zeroizing::new(
+            postcard::to_stdvec(&Parked {
+                v: FORMAT,
+                scope: self.scope.clone(),
+                queue: queue.to_owned(),
+                reply: *self.replies.id.as_bytes(),
+                writer: *self.replies.writer_seed,
+                command: command.to_vec(),
+            })
+            .expect("parked commands encode"),
+        );
         let sealed = self.sealer.seal(PARKED_PURPOSE, self.id.as_bytes(), &plain);
         match self
             .mailbox
@@ -322,7 +481,7 @@ impl Outbox {
     /// issuer's reply box. Call only on the node that leads the account; on another node the
     /// handler answers [`Ran::Later`] and nothing is removed.
     pub async fn drain(&self, handler: &dyn Handler) -> Result<Drained, ClientError> {
-        self.ensure_outbox().await?;
+        self.ensure(true).await?;
         let messages = match self
             .mailbox
             .take(&self.id, &self.reader, None, MAX_BATCH, Duration::ZERO)
@@ -330,7 +489,7 @@ impl Outbox {
         {
             Ok(m) => m,
             Err(MailboxError::UnknownBox) => {
-                self.reset().await;
+                *self.ready.lock().await = false;
                 return Ok(Drained::default());
             }
             Err(e) => return Err(e.into()),
@@ -376,87 +535,28 @@ impl Outbox {
         let sealed = self
             .sealer
             .seal(SETTLE_PURPOSE, reply_id.as_bytes(), &plain);
-        let writer = reply_writer(&self.sealer, &reply_id);
+        let writer = BoxKey::derive(&p.writer, &reply_id, BoxRole::Writer);
         match self
             .mailbox
             .put(&reply_id, &writer, Bytes::from(sealed))
             .await
         {
             Ok(_) => Answer::Delivered,
-            Err(MailboxError::UnknownBox | MailboxError::Denied | MailboxError::TooLarge) => {
-                Answer::Undelivered
-            }
+            Err(
+                MailboxError::UnknownBox
+                | MailboxError::Denied
+                | MailboxError::TooLarge
+                | MailboxError::Quota,
+            ) => Answer::Undelivered,
             Err(_) => Answer::Retry,
         }
     }
 
-    /// Collects the owners' answers to commands this node parked and settles each through
-    /// `settle`, oldest first; stops at the first answer `settle` does not take.
-    pub async fn collect(&self, settle: &dyn Settle) -> Result<Collected, ClientError> {
-        self.ensure_reply().await?;
-        let messages = match self
-            .mailbox
-            .take(
-                &self.reply_id,
-                &self.reply_reader,
-                None,
-                MAX_BATCH,
-                Duration::ZERO,
-            )
-            .await
-        {
-            Ok(m) => m,
-            Err(MailboxError::UnknownBox) => {
-                self.reset().await;
-                return Ok(Collected::default());
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let mut out = Collected::default();
-        let mut done: Option<MessageId> = None;
-        let total = messages.len() as u32;
-        for m in messages {
-            let opened = self
-                .sealer
-                .open(SETTLE_PURPOSE, self.reply_id.as_bytes(), &m.bytes)
-                .ok()
-                .and_then(|plain| decode_exact::<Settlement>(&plain))
-                .filter(|s| s.v == FORMAT && s.scope == self.scope);
-            let Some(s) = opened else {
-                out.dropped += 1;
-                done = Some(m.id);
-                continue;
-            };
-            if !settle.settle(&s.queue, &s.reply).await {
-                break;
-            }
-            out.settled += 1;
-            done = Some(m.id);
-        }
-        out.left = total - out.settled - out.dropped;
-        if let Some(up_to) = done {
-            self.mailbox
-                .ack(&self.reply_id, &self.reply_reader, up_to)
-                .await?;
-        }
-        Ok(out)
-    }
-
-    /// Gives this node's reply box up (the node leaves the group or turns blind sync off).
-    pub async fn release_reply(&self) -> Result<(), ClientError> {
-        match self
-            .mailbox
-            .delete_box(&self.reply_id, &self.reply_reader)
-            .await
-        {
-            Ok(()) | Err(MailboxError::UnknownBox) => {}
-            Err(e) => return Err(e.into()),
-        }
-        match self.client.release_box(*self.reply_id.as_bytes()).await {
-            Ok(()) | Err(ClientError::Refused(BlindError::NotFound)) => {}
-            Err(e) => return Err(e),
-        }
-        self.reset().await;
+    /// Gives the outbox box up: for an older epoch's outbox once a drain left nothing in it
+    /// (a command parked there later reserves it again).
+    pub async fn release(&self) -> Result<(), ClientError> {
+        release(&self.client, &*self.mailbox, &self.id, &self.reader).await?;
+        *self.ready.lock().await = false;
         Ok(())
     }
 }
