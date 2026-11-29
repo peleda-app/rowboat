@@ -25,6 +25,7 @@ rowboat-push-send.workspace = true
 rowboat-push-send-apns.workspace = true
 rowboat-push-send-fcm.workspace = true
 rowboat-push-send-unifiedpush.workspace = true
+rowboat-push-send-gateway.workspace = true
 rowboat-keystore.workspace = true
 rowboat-keystore-file.workspace = true
 rowboat-endpoint.workspace = true

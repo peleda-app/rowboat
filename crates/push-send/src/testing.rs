@@ -60,6 +60,11 @@ pub trait Harness: Send + Sync {
     async fn reply_next(&self, reply: Reply);
     /// The payloads the service accepted or refused so far, decoded, in order.
     async fn received(&self) -> Vec<Vec<u8>>;
+    /// A payload the sender delivers (a sender that carries only sealed notifications gives
+    /// one); arbitrary bytes by default.
+    fn payload(&self) -> Vec<u8> {
+        (0..1651u32).map(|i| (i * 31 % 251) as u8).collect()
+    }
 }
 
 fn delivery<'a>(d: &'a TestDevice, payload: &'a [u8]) -> Delivery<'a> {
@@ -85,7 +90,7 @@ pub async fn conformance(h: &dyn Harness) {
         sender.platforms().contains(&device.platform),
         "the sender handles its harness's platform"
     );
-    let payload: Vec<u8> = (0..1651u32).map(|i| (i * 31 % 251) as u8).collect();
+    let payload = h.payload();
 
     h.reply_next(Reply::Accept).await;
     sender

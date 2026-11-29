@@ -1975,6 +1975,14 @@ impl NodeApi for Api {
         crate::push::open(self.core(), sealed).await
     }
 
+    async fn push_gateway_challenge(&self, payload: &[u8]) -> Result<(), NodeError> {
+        if payload.len() > rowboat_api::push::MAX_GATEWAY_CHALLENGE {
+            return Err(NodeError::InvalidInput);
+        }
+        self.unlocked()?;
+        crate::push::gateway_challenge(self.core(), payload).await
+    }
+
     async fn publish_activity(&self, activity: Activity) -> Result<u32, NodeError> {
         check::activity(&activity)?;
         self.unlocked()?;

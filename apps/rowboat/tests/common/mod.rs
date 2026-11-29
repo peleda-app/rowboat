@@ -136,6 +136,7 @@ impl TestHost {
             blob_cache: None,
             roots: None,
             push_senders: rowboat_node::PushSenders::default(),
+            push_gateway: None,
         };
         Self {
             dir,

@@ -1,0 +1,29 @@
+[package]
+name = "rowboat-push-gateway-mock"
+description = "A loopback copy of the push gateway's API for the gateway client's and the node's tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "test"
+
+[dependencies]
+rowboat-push-gateway.workspace = true
+axum.workspace = true
+bytes.workspace = true
+postcard.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "macros"] }
+
+[lints]
+workspace = true

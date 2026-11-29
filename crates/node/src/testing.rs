@@ -493,7 +493,35 @@ pub async fn reopen_as_with_push(
     spec: &Spec,
     senders: crate::PushSenders,
 ) -> Result<Node, BuildError> {
-    reopen_as_built(dir, keystore, spec, senders, None).await
+    reopen_as_built(dir, keystore, spec, senders, None, None).await
+}
+
+/// [`reopen_as_with_push`] with a push gateway.
+pub async fn reopen_as_with_gateway(
+    dir: &tempfile::TempDir,
+    keystore: &MemoryKeystore,
+    spec: &Spec,
+    senders: crate::PushSenders,
+    gateway: rowboat_push_send_gateway::GatewayConfig,
+) -> Result<Node, BuildError> {
+    reopen_as_built(dir, keystore, spec, senders, None, Some(gateway)).await
+}
+
+/// [`test_node_as_with_push`] with a push gateway.
+pub async fn test_node_as_with_gateway(
+    spec: &Spec,
+    senders: crate::PushSenders,
+    gateway: rowboat_push_send_gateway::GatewayConfig,
+) -> Result<TestNode, BuildError> {
+    let dir = Arc::new(tempfile::tempdir().map_err(|_| BuildError::DataDir)?);
+    let keystore = MemoryKeystore::new();
+    let node = reopen_as_with_gateway(&dir, &keystore, spec, senders, gateway).await?;
+    Ok(TestNode {
+        node,
+        fakes: spec.fakes.clone(),
+        keystore,
+        dir,
+    })
 }
 
 /// [`reopen_as`] with a blob cache.
@@ -509,6 +537,7 @@ pub async fn reopen_as_with_blobs(
         spec,
         crate::PushSenders::default(),
         Some(cache),
+        None,
     )
     .await
 }
@@ -519,6 +548,7 @@ async fn reopen_as_built(
     spec: &Spec,
     senders: crate::PushSenders,
     cache: Option<crate::BlobCache>,
+    gateway: Option<rowboat_push_send_gateway::GatewayConfig>,
 ) -> Result<Node, BuildError> {
     let content: Arc<dyn Content> = Arc::new(rinse_mail_direct::DirectContent::new());
     let ks: Arc<dyn Keystore> = Arc::new(keystore.clone());
@@ -543,6 +573,9 @@ async fn reopen_as_built(
     }
     if let Some(c) = cache {
         builder = builder.blob_cache(c);
+    }
+    if let Some(g) = gateway {
+        builder = builder.push_gateway(g);
     }
     let node = builder.build().await?;
     node.start().await;
@@ -1143,6 +1176,38 @@ impl Node {
             .await
             .ok()?;
         events.first().map(|e| format!("{e:?}"))
+    }
+
+    /// This device's push gateway grant as the records hold it: the nodes its sender key is
+    /// sealed to (node ids), the capability's start and the revoke time it carries.
+    pub async fn gateway_grant_for_tests(&self) -> Option<(Vec<String>, i64, Option<i64>)> {
+        crate::push::ensure_loaded(&self.core).await;
+        let m = self.core.group.membership().ok()?;
+        let reg = self.core.notifier.registration(&m, &m.node())?;
+        let g = reg.gateway?;
+        let cap = rowboat_push_gateway::open_capability(&g.capability).ok()?;
+        let nodes = g
+            .senders
+            .iter()
+            .filter_map(|s| baton_identity::PublicKey::from_bytes(&s.node).ok())
+            .map(|k| k.node_id().to_string())
+            .collect();
+        Some((nodes, cap.not_before_ms, g.revoke_before_ms))
+    }
+
+    /// The gateway capability and opened sender secret this node holds for the device
+    /// `node_id`, as the gateway sender would use them.
+    pub async fn gateway_credential_for_tests(&self, node_id: &str) -> Option<(Vec<u8>, [u8; 32])> {
+        crate::push::ensure_loaded(&self.core).await;
+        let m = self.core.group.membership().ok()?;
+        let (device, _) = self
+            .core
+            .notifier
+            .registrations(&m)
+            .into_iter()
+            .find(|(d, _)| d.node_id().to_string() == node_id)?;
+        let c = crate::push::gateway::credential(&self.core, &device.to_bytes())?;
+        Some((c.capability, c.sender.to_bytes()))
     }
 
     /// The push pipeline's ledger of `account` on this node: the last page decided, how many

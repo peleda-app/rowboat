@@ -169,6 +169,7 @@ pub fn deps(config: &Config, content: Arc<dyn rinse_mail::Content>) -> anyhow::R
         blob_cache,
         roots,
         push_senders: push_senders(&config.notify)?,
+        push_gateway: config.notify.gateway.as_ref().map(|g| g.config()),
     })
 }
 

@@ -1,0 +1,35 @@
+[package]
+name = "rowboat-push-send-gateway"
+description = "Push delivery through Peleda's blind push gateway under a capability the device signed, for nodes without APNs or FCM keys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "implementation"
+implements = "rowboat-push-send"
+
+[dependencies]
+rowboat-push-gateway.workspace = true
+rowboat-push-send.workspace = true
+async-trait.workspace = true
+ed25519-dalek.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+url.workspace = true
+
+[dev-dependencies]
+rowboat-push-send = { workspace = true, features = ["testing"] }
+rowboat-push-gateway-mock.workspace = true
+rowboat-push.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

@@ -23,8 +23,9 @@ pub use notification::{
     MAX_SENDER_GRAPHEMES, Notification, NotifyKey, PUSH_VERSION, notify_key, open, seal,
 };
 pub use registration::{
-    MAX_FCM_TOKEN, MAX_REGISTRATION, MAX_TOPIC, MAX_UNIFIEDPUSH_URL, Platform,
-    REGISTRATION_VERSION, Registration, token_ok,
+    GatewayGrant, MAX_FCM_TOKEN, MAX_GATEWAY_AUDIENCE, MAX_GATEWAY_CAPABILITY, MAX_GATEWAY_SENDERS,
+    MAX_GATEWAY_URL, MAX_REGISTRATION, MAX_SEALED_SENDER_CT, MAX_SEALED_SENDER_ENC, MAX_TOPIC,
+    MAX_UNIFIEDPUSH_URL, Platform, REGISTRATION_VERSION, Registration, SealedSender, token_ok,
 };
 
 #[doc(hidden)]

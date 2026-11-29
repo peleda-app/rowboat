@@ -711,9 +711,13 @@ async fn send(core: &Core, reg: &Registration, e: &mut Outgoing) -> Result<(), P
             Err(_) => {}
         }
     }
-    match core.notifier.senders.for_platform(reg.platform) {
-        Some(sender) => sender.deliver(&delivery).await,
-        None => Err(PushSendError::Unsupported),
+    match (
+        core.notifier.senders.for_platform(reg.platform),
+        core.notifier.gateway.as_ref(),
+    ) {
+        (Some(sender), _) => sender.deliver(&delivery).await,
+        (None, Some(g)) if reg.gateway.is_some() => g.sender.deliver(&delivery).await,
+        (None, _) => Err(PushSendError::Unsupported),
     }
 }
 

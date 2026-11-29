@@ -43,7 +43,7 @@ pub enum CommandClass {
     SendCancel,
     /// `set_notify_rules`.
     NotifyRules,
-    /// `register_push`, `unregister_push`.
+    /// `register_push`, `unregister_push`, `push_gateway_challenge`.
     PushRegister,
     /// `set_takeover_delay`.
     TakeoverDelay,
@@ -193,6 +193,11 @@ pub enum Request {
     },
     /// Withdraw this device's push registration.
     UnregisterPush,
+    /// Confirm a push gateway challenge this device received.
+    PushGatewayChallenge {
+        /// The challenge payload, 1 to [`crate::push::MAX_GATEWAY_CHALLENGE`] bytes.
+        payload: Vec<u8>,
+    },
     /// Set the group's takeover delay.
     SetTakeoverDelay {
         /// The delay in milliseconds, [`crate::MIN_TAKEOVER_DELAY_MS`] to
@@ -349,7 +354,9 @@ impl Request {
             Self::Send { .. } => CommandClass::Send,
             Self::CancelSend { .. } => CommandClass::SendCancel,
             Self::SetNotifyRules { .. } => CommandClass::NotifyRules,
-            Self::RegisterPush { .. } | Self::UnregisterPush => CommandClass::PushRegister,
+            Self::RegisterPush { .. }
+            | Self::UnregisterPush
+            | Self::PushGatewayChallenge { .. } => CommandClass::PushRegister,
             Self::SetTakeoverDelay { .. } => CommandClass::TakeoverDelay,
             Self::ConnectAliasService { .. } | Self::DisconnectAliasService { .. } => {
                 CommandClass::AliasConnect
@@ -386,6 +393,13 @@ impl Request {
             Self::SetNotifyRules { rules } => rules.check().map_err(|_| NodeError::InvalidInput),
             Self::RegisterPush { registration } => registration.check(),
             Self::UnregisterPush => Ok(()),
+            Self::PushGatewayChallenge { payload } => {
+                if payload.is_empty() || payload.len() > crate::push::MAX_GATEWAY_CHALLENGE {
+                    Err(NodeError::InvalidInput)
+                } else {
+                    Ok(())
+                }
+            }
             Self::ConnectAliasService { .. }
             | Self::DisconnectAliasService { .. }
             | Self::RefreshAliases { .. }

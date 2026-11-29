@@ -76,3 +76,9 @@ handback_secs = 15           # how long a stopping tenant waits for devices to t
 [notify.unifiedpush]
 enabled = true
 allow_private = false        # true lets devices use a ntfy server on a private address
+# Without APNs or FCM keys (a self-hosted server), sleeping phones are reached through a blind
+# push gateway: the devices enroll with it and sign a capability naming it, and the server posts
+# sealed payloads or content-free wakes under that capability. Nothing readable reaches it.
+# [notify.gateway]
+# url = "https://alerts.page"      # or your own copy of the gateway
+# audience = "alerts.page"         # the gateway's name the devices' capabilities carry

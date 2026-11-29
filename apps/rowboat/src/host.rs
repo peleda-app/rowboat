@@ -54,6 +54,8 @@ pub struct Deps {
     pub roots: Option<skein_core::TlsRoots>,
     /// The push services notifications go out through.
     pub push_senders: rowboat_node::PushSenders,
+    /// The push gateway for devices without a service above.
+    pub push_gateway: Option<rowboat_push_send_gateway::GatewayConfig>,
 }
 
 /// What an invite shows the operator.
@@ -195,6 +197,9 @@ impl Tenants {
             .class(NodeClass::Server)
             .endpoints(endpoints)
             .push_senders(self.deps.push_senders.clone());
+        if let Some(g) = &self.deps.push_gateway {
+            builder = builder.push_gateway(g.clone());
+        }
         if let Some(p) = &self.deps.providers {
             builder = builder.providers(p.clone());
         }

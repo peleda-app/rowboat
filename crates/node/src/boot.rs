@@ -192,6 +192,9 @@ pub enum BuildError {
     /// A hook could not be built (bento's tables).
     #[error("a hook is unavailable")]
     Hook,
+    /// The push gateway's settings are not usable.
+    #[error("the push gateway settings are not usable")]
+    PushGateway,
 }
 
 impl From<StorageError> for BuildError {
@@ -239,6 +242,7 @@ pub struct NodeBuilder {
     signal: Option<Arc<dyn baton_signal::Signal>>,
     push: Option<Push>,
     push_senders: crate::push::PushSenders,
+    push_gateway: Option<rowboat_push_send_gateway::GatewayConfig>,
     aliases: Vec<Arc<dyn rowboat_aliases::AliasConnector>>,
     remote: Option<Option<Arc<dyn rowboat_remote::RemoteFetcher>>>,
     view_dir: Option<PathBuf>,
@@ -423,6 +427,7 @@ impl Node {
             signal: None,
             push: None,
             push_senders: crate::push::PushSenders::default(),
+            push_gateway: None,
             aliases: Vec::new(),
             remote: None,
             view_dir: None,
@@ -706,6 +711,15 @@ impl NodeBuilder {
     /// to online devices, which is always on. None by default.
     pub fn push_senders(mut self, senders: crate::push::PushSenders) -> Self {
         self.push_senders = senders;
+        self
+    }
+
+    /// The push gateway (PUSH.md "Push gateway") this node uses: as a device, to enroll its push
+    /// target and publish a capability in its registration; as any node, to deliver to devices
+    /// whose registration carries a capability for this gateway when the node has no push
+    /// service of its own for their platform. None by default.
+    pub fn push_gateway(mut self, config: rowboat_push_send_gateway::GatewayConfig) -> Self {
+        self.push_gateway = Some(config);
         self
     }
 
@@ -1098,6 +1112,12 @@ impl NodeBuilder {
             .unwrap_or_else(|| Arc::new(baton_signal_local::LocalSignal::new()));
         let (chores_tx, chores_rx) = mpsc::channel(1024);
         let push_group = group.clone();
+        let push_gateway = match self.push_gateway {
+            Some(c) => {
+                Some(crate::push::gateway::Gateway::new(c).map_err(|_| BuildError::PushGateway)?)
+            }
+            None => None,
+        };
         let core = Arc::new(Core {
             profile: self.profile,
             node_id,
@@ -1132,7 +1152,11 @@ impl NodeBuilder {
             arbiter,
             can_run: std::sync::atomic::AtomicBool::new(true),
             push: self.push,
-            notifier: Arc::new(crate::push::Notifier::new(&push_group, self.push_senders)),
+            notifier: Arc::new(crate::push::Notifier::new(
+                &push_group,
+                self.push_senders,
+                push_gateway,
+            )),
             engine: std::sync::OnceLock::new(),
             background: crate::tasks::Background::default(),
             directory,
@@ -1154,6 +1178,9 @@ impl NodeBuilder {
             relay: crate::relay::Relay::new(self.relay_tickets),
         });
         crate::activity::load(&core).await;
+        if let Some(g) = core.notifier.gateway.as_ref() {
+            g.bind(&core);
+        }
         let _ = core
             .group
             .lost

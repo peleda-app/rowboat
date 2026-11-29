@@ -14,6 +14,7 @@
 //!   the device's keystore. Pushes that arrive over the link (`push`) are offered to the app as
 //!   [`PushEvent::Received`] once they open with that key.
 
+pub(crate) mod gateway;
 pub(crate) mod pipeline;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -91,6 +92,7 @@ pub(crate) struct Notifier {
     records: RwLock<RecordSet>,
     loaded: AtomicBool,
     pub(crate) senders: PushSenders,
+    pub(crate) gateway: Option<gateway::Gateway>,
     pub(crate) link: Arc<dyn PushSender>,
     pub(crate) gate: tokio::sync::Mutex<()>,
     pub(crate) state: Mutex<pipeline::State>,
@@ -101,7 +103,11 @@ pub(crate) struct Notifier {
 }
 
 impl Notifier {
-    pub(crate) fn new(group: &Arc<NodeGroup>, senders: PushSenders) -> Self {
+    pub(crate) fn new(
+        group: &Arc<NodeGroup>,
+        senders: PushSenders,
+        gateway: Option<gateway::Gateway>,
+    ) -> Self {
         let link: Arc<dyn PushSender> = Arc::new(LinkSender::new(
             Arc::new(GroupLink(Arc::downgrade(group))),
             LINK_PUSH_LIMIT,
@@ -110,6 +116,7 @@ impl Notifier {
             records: RwLock::new(RecordSet::new()),
             loaded: AtomicBool::new(false),
             senders,
+            gateway,
             link,
             gate: tokio::sync::Mutex::new(()),
             state: Mutex::new(pipeline::State::default()),
@@ -118,6 +125,10 @@ impl Notifier {
             events: broadcast::channel(PUSH_EVENT_BUFFER).0,
             listeners: tokio::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn subscribe(&self) -> PushEventStream {
@@ -338,7 +349,7 @@ pub(crate) async fn withdraw(
     }
 }
 
-async fn write_at(
+pub(crate) async fn write_at(
     core: &Core,
     key: RecordKey,
     body: Option<Vec<u8>>,
@@ -508,6 +519,7 @@ pub(crate) async fn run(
         crate::notify::release(&core).await;
         pipeline::tick(&core).await;
         crate::lost::renew(&core).await;
+        gateway::maintain(&core).await;
         ticks = ticks.wrapping_add(1);
     }
     for t in core.notifier.listeners.lock().await.drain(..) {
@@ -580,7 +592,14 @@ pub(crate) async fn register(
         now,
     )
     .map_err(|_| NodeError::InvalidInput)?;
+    ensure_loaded(core).await;
     let m = core.group.membership()?;
+    let previous = core.notifier.registration(&m, &m.node());
+    let kept = gateway::carried(core, previous.as_ref(), &registration);
+    let enrolled = kept.is_some();
+    let registration = registration
+        .with_gateway(kept)
+        .map_err(|_| NodeError::InvalidInput)?;
     write_record(
         core,
         RecordKey::PushRegistration(m.node()),
@@ -591,11 +610,15 @@ pub(crate) async fn register(
         platform = registration.platform.as_str(),
         "registered this device for push"
     );
+    if !enrolled && let Err(e) = gateway::enroll(core, &registration).await {
+        warn!(error = %e, "the push gateway did not take the registration");
+    }
     Ok(PushDevice {
         node_id: m.node().node_id().to_string(),
         platform: request.platform,
         registered_at: now,
         own: true,
+        via_gateway: enrolled,
     })
 }
 
@@ -624,6 +647,7 @@ pub(crate) async fn devices(core: &Core) -> Result<Vec<PushDevice>, NodeError> {
             platform: platform_out(r.platform),
             registered_at: r.created_ms,
             own: device == me,
+            via_gateway: r.gateway.is_some(),
         })
         .collect())
 }
@@ -671,6 +695,11 @@ pub(crate) async fn set_takeover(core: &Core, delay_ms: u64) -> Result<(), NodeE
         .follow_group_takeover(core.notifier.takeover(&m));
     info!(takeover_ms = delay_ms, "set the group's takeover delay");
     Ok(())
+}
+
+/// `push_gateway_challenge`.
+pub(crate) async fn gateway_challenge(core: &Core, payload: &[u8]) -> Result<(), NodeError> {
+    gateway::challenge(core, payload).await
 }
 
 /// `push_secret`.
