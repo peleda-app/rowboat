@@ -1,6 +1,6 @@
 //! The blind service's rules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use baton_core::Timestamp;
@@ -8,6 +8,7 @@ use baton_group::{Entry, GroupLog, NodeCert};
 use baton_identity::{Identity, PublicKey};
 use baton_keys::KemPublic;
 use baton_lease::NodeClass;
+use baton_mailbox::BoxId;
 use baton_ticket::{Installed, Subject, TicketError, Verifier, limit, service};
 
 use crate::record::{self, Counters, GoneRecord, Limits, RecordValue, Slot, TenantRecord};
@@ -78,7 +79,8 @@ pub struct BlindConfig {
     pub realm: String,
     /// The freshness window, milliseconds either way (default 5 minutes).
     pub freshness_ms: u32,
-    /// The largest request (default 2 MiB plus overhead).
+    /// The largest request (default 4 MiB plus overhead: a log at its caps fits in one
+    /// enrollment).
     pub max_request: usize,
     /// The largest record (default 1 MiB).
     pub max_record: usize,
@@ -118,12 +120,23 @@ pub struct BlindConfig {
     pub idle_ms: u64,
     /// The most nonces remembered (default 262,144).
     pub replay_capacity: usize,
-    /// The most nonces of one tenant or slot (default 4,096).
+    /// The most nonces of one tenant or slot (default 60,000): enough for the highest request
+    /// rate over the longest a nonce is kept (twice the freshness window).
     pub replay_per_scope: usize,
     /// The most verified logs kept in memory (default 1,024).
     pub log_cache: usize,
     /// The most keys one sweep step touches (default 1,024).
     pub sweep_batch: usize,
+    /// The groups (genesis hashes) that may enroll; `None` admits any group (default).
+    pub enroll_allow: Option<BTreeSet<[u8; 32]>>,
+}
+
+/// Bytes an enrollment may need beyond the log's own: a length prefix per entry, the ticket and
+/// the envelope.
+pub fn enroll_request_bound(max_log_entries: u64, max_log_bytes: u64) -> u64 {
+    max_log_bytes
+        .saturating_add(max_log_entries.saturating_mul(4))
+        .saturating_add(2 * wire::OVERHEAD as u64)
 }
 
 impl BlindConfig {
@@ -132,7 +145,7 @@ impl BlindConfig {
         Self {
             realm: realm.into(),
             freshness_ms: 300_000,
-            max_request: 2 * 1024 * 1024 + wire::OVERHEAD,
+            max_request: enroll_request_bound(4096, 4 * 1024 * 1024) as usize,
             max_record: 1024 * 1024,
             default_quota: Quota {
                 max_bytes: 256 * 1024 * 1024,
@@ -160,9 +173,10 @@ impl BlindConfig {
             grace_ms: 30 * DAY_MS,
             idle_ms: 180 * DAY_MS,
             replay_capacity: 262_144,
-            replay_per_scope: 4096,
+            replay_per_scope: 60_000,
             log_cache: 1024,
             sweep_batch: 1024,
+            enroll_allow: None,
         }
     }
 
@@ -208,6 +222,10 @@ impl BlindConfig {
         if self.max_log_entries == 0 || self.max_log_bytes == 0 {
             return Err(ConfigError("log caps must not be zero"));
         }
+        if enroll_request_bound(self.max_log_entries, self.max_log_bytes) > self.max_request as u64
+        {
+            return Err(ConfigError("a log at its caps must fit in one request"));
+        }
         if self.replay_capacity == 0
             || self.replay_per_scope == 0
             || self.log_cache == 0
@@ -215,6 +233,12 @@ impl BlindConfig {
             || self.max_tenants_per_holder == 0
         {
             return Err(ConfigError("capacities must not be zero"));
+        }
+        let needed = u128::from(m.requests_per_hour) * 2 * u128::from(self.freshness_ms);
+        if (self.replay_per_scope as u128) * (HOUR_MS as u128) < needed {
+            return Err(ConfigError(
+                "the replay share per tenant must cover the highest request rate",
+            ));
         }
         Ok(())
     }
@@ -272,7 +296,10 @@ pub struct BlindService {
     replay: Mutex<ReplayCache>,
     logs: Mutex<BTreeMap<[u8; 32], Arc<GroupLog>>>,
     cursor: Mutex<Vec<u8>>,
+    release_hook: Mutex<Option<ReleaseHook>>,
 }
+
+type ReleaseHook = Arc<dyn Fn() + Send + Sync>;
 
 fn now_ms(t: Timestamp) -> u64 {
     t.0.max(0) as u64
@@ -429,6 +456,7 @@ impl BlindService {
             random,
             logs: Mutex::new(BTreeMap::new()),
             cursor: Mutex::new(Vec::new()),
+            release_hook: Mutex::new(None),
         })
     }
 
@@ -518,18 +546,21 @@ impl BlindService {
         }
     }
 
-    /// Whether the drop service may create the box `box_id` now: it is reserved by a tenant that
-    /// is neither lapsed (recorded, or its ticket no longer verifies) nor being deleted. A store
-    /// failure admits nothing.
-    pub fn box_admits(&self, box_id: &[u8; 32]) -> bool {
+    /// Whether the drop service may create the box `box_id` read by `reader` now: it is reserved
+    /// for that reader by a tenant that is neither lapsed (recorded, or its ticket no longer
+    /// verifies) nor being deleted. A store failure admits nothing.
+    pub fn box_admits(&self, box_id: &[u8; 32], reader: &PublicKey) -> bool {
         let now = (self.clock)();
         let mut ok = false;
         let _ = self.store.read(&mut |txn| {
-            if let Some(owner) = txn.get(&record::box_key(box_id))?
-                && let Some(t) = txn.get(&record::tenant_key(&record::array32(&owner)?))?
-            {
-                let t = record::decode_tenant(&t)?;
-                ok = !t.deleting && t.lapsed_at.is_none() && !self.ticket_lapsed(&t, now);
+            if let Some(v) = txn.get(&record::box_key(box_id))? {
+                let (owner, r) = record::decode_box(&v)?;
+                if r == reader.to_bytes()
+                    && let Some(t) = txn.get(&record::tenant_key(&owner))?
+                {
+                    let t = record::decode_tenant(&t)?;
+                    ok = !t.deleting && t.lapsed_at.is_none() && !self.ticket_lapsed(&t, now);
+                }
             }
             Ok(())
         });
@@ -549,7 +580,8 @@ impl BlindService {
         Ok(out)
     }
 
-    /// Forgets released boxes the drop store deleted; a box reserved again since is kept.
+    /// Forgets released boxes the drop store deleted. A released box cannot be reserved again
+    /// (`Busy`) until it is forgotten.
     pub fn forget_released(&self, boxes: &[[u8; 32]]) -> Result<(), BlindError> {
         self.store.write(&mut |txn| {
             for b in boxes {
@@ -608,8 +640,8 @@ impl BlindService {
         Ok(())
     }
 
-    fn decode_entries(&self, raw: &[Vec<u8>]) -> Result<Vec<Entry>, BlindError> {
-        if raw.len() > wire::MAX_ENTRIES_PER_REQUEST {
+    fn decode_entries(raw: &[Vec<u8>], cap: usize) -> Result<Vec<Entry>, BlindError> {
+        if raw.len() > cap {
             return Err(BlindError::Log);
         }
         raw.iter()
@@ -749,11 +781,12 @@ impl BlindService {
         t: &[u8; 32],
         tenant: &mut TenantRecord,
         now: Timestamp,
-    ) -> Result<(), BlindError> {
+    ) -> Result<bool, BlindError> {
         if tenant.deleting {
-            return Ok(());
+            return Ok(false);
         }
         tenant.deleting = true;
+        let released = self.release_boxes(txn, t, tenant)?;
         save_tenant(txn, t, tenant)?;
         txn.put(&record::deleting_key(t), &[])?;
         txn.put(
@@ -771,7 +804,29 @@ impl BlindService {
         c.tenants = c.tenants.saturating_sub(1);
         put_counters(txn, &c)?;
         self.logs.lock().expect("logs lock").remove(t);
-        Ok(())
+        Ok(released)
+    }
+
+    fn release_boxes(
+        &self,
+        txn: &mut dyn WriteTxn,
+        t: &[u8; 32],
+        tenant: &mut TenantRecord,
+    ) -> Result<bool, BlindError> {
+        let p = record::tenant_boxes_prefix(t);
+        let rows = txn.range(
+            &p,
+            &record::prefix_end(&p),
+            (self.config.max_boxes as usize).max(1),
+        )?;
+        for (k, _) in &rows {
+            let b = record::array32(&k[33..])?;
+            txn.delete(k)?;
+            txn.delete(&record::box_key(&b))?;
+            txn.put(&record::release_key(&b), &[])?;
+        }
+        tenant.boxes = tenant.boxes.saturating_sub(rows.len() as u32);
+        Ok(!rows.is_empty())
     }
 
     fn enroll(
@@ -782,6 +837,14 @@ impl BlindService {
         ticket: Option<&[u8]>,
         now: Timestamp,
     ) -> Result<Reply, BlindError> {
+        if self
+            .config
+            .enroll_allow
+            .as_ref()
+            .is_some_and(|a| !a.contains(&t))
+        {
+            return Err(BlindError::Denied);
+        }
         if raw_log.len() as u64 > self.config.max_log_entries {
             return Err(BlindError::Log);
         }
@@ -789,7 +852,7 @@ impl BlindService {
         if log_bytes > self.config.max_log_bytes {
             return Err(BlindError::Log);
         }
-        let entries = self.decode_entries(raw_log)?;
+        let entries = Self::decode_entries(raw_log, self.config.max_log_entries as usize)?;
         let log = GroupLog::verify(entries).map_err(|_| BlindError::Log)?;
         if log.genesis_hash() != t
             || log
@@ -901,6 +964,7 @@ impl BlindService {
     fn tenant_op(&self, opened: &Opened, t: [u8; 32], now: Timestamp) -> Result<Reply, BlindError> {
         let head = &opened.head;
         let mut appended: Option<Arc<GroupLog>> = None;
+        let mut released = false;
         let reply = self.run(|txn| {
             let Some(mut tenant) = load_tenant(txn, &t)? else {
                 return Err(if txn.get(&record::gone_key(&t))?.is_some() {
@@ -932,7 +996,7 @@ impl BlindService {
             match self.instance_status(&log, &tenant.instance_member, now) {
                 InstanceStatus::Gone => {
                     appended = None;
-                    self.mark_deleted(txn, &t, &mut tenant, now)?;
+                    released = self.mark_deleted(txn, &t, &mut tenant, now)?;
                     return Ok(Step::CommitErr(BlindError::Gone));
                 }
                 InstanceStatus::Expired
@@ -968,12 +1032,73 @@ impl BlindService {
             tenant.used_at = now.0;
             save_tenant(txn, &t, &tenant)?;
             self.remember(head, now)?;
+            if matches!(opened.body, Body::ReleaseBox { .. }) {
+                released = true;
+            }
             Ok(Step::Commit(reply))
         });
-        if let (Ok(_), Some(log)) = (&reply, appended) {
-            self.cache_log(t, log);
+        if released && matches!(reply, Ok(_) | Err(BlindError::Gone)) {
+            self.signal_release();
         }
-        reply
+        match reply {
+            Ok(r) => {
+                if let Some(log) = appended {
+                    self.cache_log(t, log);
+                }
+                Ok(r)
+            }
+            Err(
+                e @ (BlindError::Unavailable
+                | BlindError::UnknownTenant
+                | BlindError::Gone
+                | BlindError::NotMember
+                | BlindError::Replayed),
+            ) => Err(e),
+            Err(e) => Err(self.count_refusal(head, t, now, e)),
+        }
+    }
+
+    fn count_refusal(&self, head: &Head, t: [u8; 32], now: Timestamp, e: BlindError) -> BlindError {
+        let counted = self.run::<()>(|txn| {
+            let Some(mut tenant) = load_tenant(txn, &t)? else {
+                return Ok(Step::CommitErr(e));
+            };
+            if tenant.deleting {
+                return Ok(Step::CommitErr(e));
+            }
+            let log = self.log_for(txn, &t, &tenant)?;
+            if Self::counts(&log, &head.key, now).is_none() {
+                return Ok(Step::CommitErr(e));
+            }
+            if now.0.saturating_sub(tenant.hour) >= HOUR_MS || now.0 < tenant.hour {
+                tenant.hour = now.0;
+                tenant.requests = 0;
+            }
+            if tenant.requests < tenant.limits.requests_per_hour {
+                tenant.requests += 1;
+                save_tenant(txn, &t, &tenant)?;
+            }
+            self.remember(head, now)?;
+            Ok(Step::CommitErr(e))
+        });
+        match counted {
+            Err(BlindError::Replayed) => BlindError::Replayed,
+            _ => e,
+        }
+    }
+
+    /// Sets what to call when boxes were queued for deletion by a request (a release, or a log
+    /// that revokes this instance), so the drop store can delete them without waiting for the
+    /// next upkeep. It is called after the commit, on the request's thread, and must not block.
+    pub fn set_release_hook(&self, hook: ReleaseHook) {
+        *self.release_hook.lock().expect("hook lock") = Some(hook);
+    }
+
+    fn signal_release(&self) {
+        let hook = self.release_hook.lock().expect("hook lock").clone();
+        if let Some(h) = hook {
+            h();
+        }
     }
 
     fn extend(
@@ -983,7 +1108,7 @@ impl BlindService {
         raw: &[Vec<u8>],
         now: Timestamp,
     ) -> Result<(GroupLog, NewEntries), BlindError> {
-        let entries = self.decode_entries(raw)?;
+        let entries = Self::decode_entries(raw, wire::MAX_ENTRIES_PER_REQUEST)?;
         let mut next = log.clone();
         let mut new_entries = Vec::new();
         let mut bytes = tenant.log_bytes;
@@ -1119,26 +1244,46 @@ impl BlindService {
                 insert_record(txn, t, tenant, *kind, key, &tomb)?;
                 Ok(Reply::Done)
             }
-            Body::ReserveBox { box_id } => {
-                if let Some(owner) = txn.get(&record::box_key(box_id))? {
-                    return if owner.as_slice() == t {
+            Body::ReserveBox {
+                box_id,
+                reader,
+                proof,
+            } => {
+                if BoxId::of_reader(reader).0 != *box_id
+                    || reader
+                        .verify(
+                            wire::RESERVE_CONTEXT,
+                            &wire::reserve_message(&self.config.realm, t, box_id),
+                            proof,
+                        )
+                        .is_err()
+                {
+                    return Err(BlindError::Denied);
+                }
+                if let Some(v) = txn.get(&record::box_key(box_id))? {
+                    return if record::decode_box(&v)?.0 == *t {
                         Ok(Reply::Done)
                     } else {
                         Err(BlindError::Denied)
                     };
                 }
+                if txn.get(&record::release_key(box_id))?.is_some() {
+                    return Err(BlindError::Busy);
+                }
                 if tenant.boxes >= self.config.max_boxes {
                     return Err(BlindError::Quota);
                 }
-                txn.put(&record::box_key(box_id), t)?;
+                txn.put(
+                    &record::box_key(box_id),
+                    &record::encode_box(t, &reader.to_bytes()),
+                )?;
                 txn.put(&record::tenant_box_key(t, box_id), &[])?;
-                txn.delete(&record::release_key(box_id))?;
                 tenant.boxes += 1;
                 Ok(Reply::Done)
             }
             Body::ReleaseBox { box_id } => {
                 match txn.get(&record::box_key(box_id))? {
-                    Some(owner) if owner.as_slice() == t => {}
+                    Some(v) if record::decode_box(&v)?.0 == *t => {}
                     _ => return Err(BlindError::NotFound),
                 }
                 txn.delete(&record::box_key(box_id))?;
@@ -1469,6 +1614,7 @@ impl BlindService {
         tenant: &mut TenantRecord,
     ) -> Result<(), BlindError> {
         tenant.deleting = true;
+        self.release_boxes(txn, t, tenant)?;
         save_tenant(txn, t, tenant)?;
         txn.put(&record::deleting_key(t), &[])?;
         if let Some(h) = &tenant.holder {

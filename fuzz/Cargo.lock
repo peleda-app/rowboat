@@ -544,6 +544,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "baton-mailbox"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "baton-core",
+ "baton-identity",
+ "blake3",
+ "bytes",
+ "data-encoding",
+ "getrandom 0.4.3",
+ "serde",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "baton-mesh"
 version = "0.0.0"
 dependencies = [
@@ -4342,6 +4358,7 @@ dependencies = [
  "baton-identity",
  "baton-keys",
  "baton-lease",
+ "baton-mailbox",
  "baton-ticket",
  "blake3",
  "postcard",

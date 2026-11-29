@@ -23,7 +23,8 @@ pub struct Config {
     /// The realm requests are signed for: the public host name clients configure. The drop
     /// service beside it uses the same realm.
     pub realm: String,
-    /// Tickets; without this section the instance needs none (a self-hosted instance).
+    /// Tickets; without this section the instance needs none (a self-hosted instance), and then
+    /// `[tenants] allow` or `[tenants] open = true` must say who may enroll.
     #[serde(default)]
     pub tickets: Option<TicketsSection>,
     /// Tenant limits.
@@ -78,6 +79,14 @@ pub struct TenantsSection {
     pub grace_days: Option<u64>,
     /// Days a tenant nobody uses is kept.
     pub idle_days: Option<u64>,
+    /// The groups that may enroll, by the hex BLAKE3 hash of their genesis entry (the tenant id
+    /// clients show). Empty: any group the other rules admit.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Lets any group on the network enroll on an instance without tickets. Without tickets an
+    /// instance refuses to start unless `allow` lists groups or this is set.
+    #[serde(default)]
+    pub open: bool,
 }
 
 fn default_listen() -> SocketAddr {
@@ -110,9 +119,16 @@ impl Config {
         Duration::from_secs(self.sweep_secs.max(1))
     }
 
-    /// The service settings this configuration describes.
-    pub fn blind_config(&self) -> rowboat_blind::BlindConfig {
+    /// The service settings this configuration describes. Refuses an instance without tickets
+    /// that neither lists the groups it serves nor is explicitly open, and malformed group ids.
+    pub fn blind_config(&self) -> Result<rowboat_blind::BlindConfig, ServiceError> {
         let t = &self.tenants;
+        if self.tickets.is_none() && t.allow.is_empty() && !t.open {
+            return Err(ServiceError::Config(
+                "without [tickets], set [tenants] allow to the groups this instance serves, or open = true"
+                    .into(),
+            ));
+        }
         let mut c = rowboat_blind::BlindConfig::new(self.realm.clone());
         let day = 86_400_000u64;
         if let Some(v) = t.default_bytes {
@@ -146,7 +162,21 @@ impl Config {
         if let Some(v) = t.idle_days {
             c.idle_ms = v.saturating_mul(day);
         }
-        c
+        if !t.allow.is_empty() {
+            let mut allow = std::collections::BTreeSet::new();
+            for g in &t.allow {
+                let id: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
+                    .decode(g.as_bytes())
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| {
+                        ServiceError::Config("tenants.allow holds 64 hex characters each".into())
+                    })?;
+                allow.insert(id);
+            }
+            c.enroll_allow = Some(allow);
+        }
+        Ok(c)
     }
 
     /// The drop service's configuration, for `baton-drop-service`'s helpers.
@@ -170,10 +200,26 @@ mod tests {
 
     #[test]
     fn a_minimal_config_takes_the_defaults() {
-        let c = Config::parse("realm = \"sync.example.com\"").unwrap();
+        let c = Config::parse("realm = \"sync.example.com\"\n[tenants]\nopen = true").unwrap();
         assert_eq!(c.listen, default_listen());
         assert!(c.tickets.is_none());
-        c.blind_config().check().unwrap();
+        let b = c.blind_config().unwrap();
+        b.check().unwrap();
+        assert!(b.enroll_allow.is_none());
+    }
+
+    #[test]
+    fn an_instance_without_tickets_must_say_who_may_enroll() {
+        let c = Config::parse("realm = \"sync.example.com\"").unwrap();
+        assert!(c.blind_config().is_err(), "open to the internet by default");
+        let g = "ab".repeat(32);
+        let c = Config::parse(&format!("realm = \"a\"\n[tenants]\nallow = [\"{g}\"]\n")).unwrap();
+        let allow = c.blind_config().unwrap().enroll_allow.unwrap();
+        assert_eq!(allow.into_iter().collect::<Vec<_>>(), vec![[0xab; 32]]);
+        let c = Config::parse("realm = \"a\"\n[tenants]\nallow = [\"abcd\"]\n").unwrap();
+        assert!(c.blind_config().is_err(), "a malformed group id");
+        let c = Config::parse(&format!("realm = \"a\"\n[tickets]\nsigner = \"{g}\"\n")).unwrap();
+        assert!(c.blind_config().unwrap().enroll_allow.is_none());
     }
 
     #[test]
@@ -186,10 +232,10 @@ mod tests {
     #[test]
     fn tenant_limits_reach_the_service() {
         let c = Config::parse(
-            "realm = \"a\"\n[tenants]\ndefault_bytes = 1000\nmax_record = 500\ngrace_days = 2\n",
+            "realm = \"a\"\n[tenants]\nopen = true\ndefault_bytes = 1000\nmax_record = 500\ngrace_days = 2\n",
         )
         .unwrap();
-        let b = c.blind_config();
+        let b = c.blind_config().unwrap();
         assert_eq!(b.default_quota.max_bytes, 1000);
         assert_eq!(b.max_record, 500);
         assert_eq!(b.grace_ms, 2 * 86_400_000);

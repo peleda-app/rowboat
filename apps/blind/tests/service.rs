@@ -34,7 +34,7 @@ fn manual() -> (Arc<AtomicI64>, Clock) {
 
 fn config(dir: &Path) -> Config {
     Config::parse(&format!(
-        "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\nrealm = \"{REALM}\"\n",
+        "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\nrealm = \"{REALM}\"\n[tenants]\nopen = true\n",
         dir.join("data")
     ))
     .unwrap()
@@ -216,7 +216,14 @@ async fn the_whole_server_serves_tenants_blind() {
         &g.laptop,
         &now,
         t,
-        Body::ReserveBox { box_id: box_id.0 },
+        Body::ReserveBox {
+            box_id: box_id.0,
+            reader: reader.public(),
+            proof: reader.sign(
+                wire::RESERVE_CONTEXT,
+                &wire::reserve_message(REALM, &g.tenant, &box_id.0),
+            ),
+        },
     )
     .await
     .unwrap();
@@ -317,19 +324,20 @@ async fn the_whole_server_serves_tenants_blind() {
         .await,
         Err(BlindError::Gone)
     );
-    assert_eq!(
-        running.upkeep_now().await.unwrap(),
-        1,
-        "the tenant's box is deleted"
-    );
-    assert!(
-        running
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while running
             .drop_store
             .get(&box_id, clock())
             .await
             .unwrap()
-            .is_none()
-    );
+            .is_some()
+        {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the tenant's box is deleted without waiting for the upkeep interval");
     let mb = connect(&url, REALM, clock.clone(), &ClientConfig::default())
         .await
         .unwrap();

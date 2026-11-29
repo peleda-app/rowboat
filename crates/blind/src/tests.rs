@@ -260,6 +260,26 @@ impl Env {
     }
 }
 
+fn reader(seed: u8) -> Identity {
+    Identity::from_secret_bytes(&[seed; 32])
+}
+
+fn box_of(r: &Identity) -> [u8; 32] {
+    baton_mailbox::BoxId::of_reader(&r.public()).0
+}
+
+fn reserve(r: &Identity, t: [u8; 32]) -> Body {
+    let box_id = box_of(r);
+    Body::ReserveBox {
+        box_id,
+        reader: r.public(),
+        proof: r.sign(
+            wire::RESERVE_CONTEXT,
+            &wire::reserve_message(REALM, &t, &box_id),
+        ),
+    }
+}
+
 fn rand_u64() -> u64 {
     static N: AtomicU64 = AtomicU64::new(1);
     let n = N.fetch_add(1, Ordering::SeqCst);
@@ -563,6 +583,8 @@ fn a_full_replay_cache_refuses_instead_of_forgetting() {
     let e = env_for(&w, TicketPolicy::Open, |c| {
         c.replay_capacity = 3;
         c.replay_per_scope = 3;
+        c.default_quota.requests_per_hour = 18;
+        c.max_quota.requests_per_hour = 18;
     });
     e.enroll(&w).unwrap();
     e.run(&w.laptop.id, w.tenant, Body::Usage).unwrap();
@@ -975,7 +997,7 @@ fn revoking_the_instance_deletes_the_tenant_for_good() {
     let e = env(&w);
     e.enroll(&w).unwrap();
     e.put(&w, Kind::Draft, 1, 1, b"sealed-draft").unwrap();
-    e.run(&w.laptop.id, w.tenant, Body::ReserveBox { box_id: [9; 32] })
+    e.run(&w.laptop.id, w.tenant, reserve(&reader(9), w.tenant))
         .unwrap();
     let old_log = raw_log(&w.log);
     let revoke = w
@@ -1002,10 +1024,13 @@ fn revoking_the_instance_deletes_the_tenant_for_good() {
         e.run(&w.laptop.id, w.tenant, Body::Usage),
         Err(BlindError::Gone)
     );
-    assert!(!e.svc.box_admits(&[9; 32]), "its boxes are closed at once");
+    assert!(
+        !e.svc.box_admits(&box_of(&reader(9)), &reader(9).public()),
+        "its boxes are closed at once"
+    );
     assert_eq!(e.svc.tenant_count().unwrap(), 0);
     e.sweep_all();
-    assert_eq!(e.svc.released_boxes(10).unwrap(), vec![[9; 32]]);
+    assert_eq!(e.svc.released_boxes(10).unwrap(), vec![box_of(&reader(9))]);
     let dump = e.store.dump();
     assert!(
         dump.iter()
@@ -1024,7 +1049,7 @@ fn revoking_the_instance_deletes_the_tenant_for_good() {
         Err(BlindError::Gone),
         "an older copy of the log cannot bring it back"
     );
-    e.svc.forget_released(&[[9; 32]]).unwrap();
+    e.svc.forget_released(&[box_of(&reader(9))]).unwrap();
     assert!(e.svc.released_boxes(10).unwrap().is_empty());
 }
 
@@ -1301,12 +1326,12 @@ fn a_lapsed_ticket_allows_reads_until_the_grace_period_ends() {
     )
     .unwrap();
     e.put(&w, Kind::Draft, 1, 1, b"d").unwrap();
-    e.run(&w.laptop.id, w.tenant, Body::ReserveBox { box_id: [3; 32] })
+    e.run(&w.laptop.id, w.tenant, reserve(&reader(3), w.tenant))
         .unwrap();
-    assert!(e.svc.box_admits(&[3; 32]));
+    assert!(e.svc.box_admits(&box_of(&reader(3)), &reader(3).public()));
     e.advance(DAY);
     assert!(
-        !e.svc.box_admits(&[3; 32]),
+        !e.svc.box_admits(&box_of(&reader(3)), &reader(3).public()),
         "no new boxes once the ticket ended, noticed or not"
     );
     assert_eq!(e.put(&w, Kind::Draft, 2, 1, b"d"), Err(BlindError::Lapsed));
@@ -1352,7 +1377,7 @@ fn a_lapsed_ticket_allows_reads_until_the_grace_period_ends() {
         Err(BlindError::UnknownTenant),
         "deleted after the grace period"
     );
-    assert_eq!(e.svc.released_boxes(10).unwrap(), vec![[3; 32]]);
+    assert_eq!(e.svc.released_boxes(10).unwrap(), vec![box_of(&reader(3))]);
     let fresh = baton_ticket::sign_ticket(
         &domain(),
         &ticket_key(),
@@ -1619,16 +1644,16 @@ fn boxes_are_reserved_per_tenant_and_gated() {
     let w = world();
     let e = env_for(&w, TicketPolicy::Open, |c| c.max_boxes = 2);
     e.enroll(&w).unwrap();
-    assert!(!e.svc.box_admits(&[1; 32]));
-    e.run(&w.laptop.id, w.tenant, Body::ReserveBox { box_id: [1; 32] })
+    assert!(!e.svc.box_admits(&box_of(&reader(1)), &reader(1).public()));
+    e.run(&w.laptop.id, w.tenant, reserve(&reader(1), w.tenant))
         .unwrap();
-    e.run(&w.phone.id, w.tenant, Body::ReserveBox { box_id: [1; 32] })
+    e.run(&w.phone.id, w.tenant, reserve(&reader(1), w.tenant))
         .unwrap();
-    assert!(e.svc.box_admits(&[1; 32]));
-    e.run(&w.laptop.id, w.tenant, Body::ReserveBox { box_id: [2; 32] })
+    assert!(e.svc.box_admits(&box_of(&reader(1)), &reader(1).public()));
+    e.run(&w.laptop.id, w.tenant, reserve(&reader(2), w.tenant))
         .unwrap();
     assert_eq!(
-        e.run(&w.laptop.id, w.tenant, Body::ReserveBox { box_id: [3; 32] }),
+        e.run(&w.laptop.id, w.tenant, reserve(&reader(3), w.tenant)),
         Err(BlindError::Quota)
     );
     let other = world();
@@ -1675,7 +1700,7 @@ fn boxes_are_reserved_per_tenant_and_gated() {
         o.run(
             &other_world.laptop.id,
             other_world.tenant,
-            Body::ReserveBox { box_id: [1; 32] }
+            reserve(&reader(1), other_world.tenant)
         ),
         Err(BlindError::Denied),
         "another tenant's box"
@@ -1684,14 +1709,22 @@ fn boxes_are_reserved_per_tenant_and_gated() {
         o.run(
             &other_world.laptop.id,
             other_world.tenant,
-            Body::ReleaseBox { box_id: [1; 32] }
+            Body::ReleaseBox {
+                box_id: box_of(&reader(1))
+            }
         ),
         Err(BlindError::NotFound)
     );
-    e.run(&w.laptop.id, w.tenant, Body::ReleaseBox { box_id: [1; 32] })
-        .unwrap();
-    assert!(!e.svc.box_admits(&[1; 32]));
-    assert_eq!(e.svc.released_boxes(10).unwrap(), vec![[1; 32]]);
+    e.run(
+        &w.laptop.id,
+        w.tenant,
+        Body::ReleaseBox {
+            box_id: box_of(&reader(1)),
+        },
+    )
+    .unwrap();
+    assert!(!e.svc.box_admits(&box_of(&reader(1)), &reader(1).public()));
+    assert_eq!(e.svc.released_boxes(10).unwrap(), vec![box_of(&reader(1))]);
     assert_eq!(e.usage(&w).boxes, 1);
 }
 
@@ -1919,19 +1952,31 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 #[test]
 fn a_dump_of_the_store_reveals_no_plaintext_and_no_key() {
-    let w = world();
+    use baton_identity::{Pake, PakeRole};
+    let mut w = world();
+    let inbox = baton_core::ResourceId::new("inbox").unwrap();
+    let at = Timestamp(T0 - DAY);
+    w.log
+        .append(
+            &w.laptop.id,
+            GroupOp::CreateResource {
+                resource: inbox.clone(),
+            },
+            at,
+        )
+        .unwrap();
+    let (epoch, keys) = baton_group::epochs::new_epoch(w.log.state(), &inbox, at).unwrap();
+    w.log.append(&w.laptop.id, epoch, at).unwrap();
     let e = env(&w);
     e.enroll(&w).unwrap();
-    let key = baton_seal::Key::from_bytes([42; 32]);
     let secrets: Vec<&[u8]> = vec![
         b"Lunch with Alice on Thursday",
         b"Subject: quarterly invoice 4471",
-        b"pake secret code 7KQ2-X9",
         b"bob@example.com",
     ];
     for (i, s) in secrets.iter().enumerate() {
         let sealed =
-            baton_seal::seal(&key, baton_seal::Context::new("draft", &[i as u8]), s).unwrap();
+            baton_seal::seal(&keys.data, baton_seal::Context::new("draft", &[i as u8]), s).unwrap();
         let kind = [Kind::Draft, Kind::Snapshot, Kind::Cache][i % 3];
         let record_key = *blake3::keyed_hash(&[1; 32], &[i as u8]).as_bytes();
         e.run(
@@ -1954,30 +1999,67 @@ fn a_dump_of_the_store_reveals_no_plaintext_and_no_key() {
         Reply::Opened { locator, .. } => locator,
         r => panic!("unexpected {r:?}"),
     };
-    let sealed = baton_seal::seal(&key, baton_seal::Context::new("pake", b""), secrets[2]).unwrap();
+    let password = b"7KQ2X9";
+    let code = crate::code::format_code(&locator, password);
+    let (_, secret) = crate::code::parse_code(&code).unwrap();
+    let opener = Pake::start(
+        PakeRole::Initiator,
+        &secret,
+        b"channel",
+        &locator,
+        b"opener",
+    );
     e.run(
         &w.laptop.id,
         w.tenant,
         Body::Post {
             locator,
-            bytes: sealed,
+            bytes: opener.message().to_vec(),
         },
     )
     .unwrap();
+    let joiner_key = Identity::generate();
+    let joiner = Pake::start(
+        PakeRole::Responder,
+        &secret,
+        b"channel",
+        &locator,
+        b"joiner",
+    );
+    e.svc
+        .execute(&e.req(
+            &joiner_key,
+            Scope::Rendezvous(locator),
+            &Body::Post {
+                locator,
+                bytes: joiner.message().to_vec(),
+            },
+        ))
+        .unwrap();
     let dump = e.store.dump();
     let all: Vec<u8> = dump
         .iter()
         .flat_map(|(k, v)| k.iter().chain(v.iter()).copied())
         .collect();
+    assert!(
+        contains(&all, &opener.message()),
+        "the slot holds the raw PAKE messages"
+    );
     for s in &secrets {
         assert!(!contains(&all, s), "plaintext in the store");
     }
+    assert!(!contains(&all, password), "the pairing secret in the store");
     for k in [
-        &key.expose()[..],
+        &keys.data.expose()[..],
+        &keys.secret.as_ref().unwrap().expose()[..],
         &w.owner.secret_bytes()[..],
         &w.laptop.id.secret_bytes()[..],
-        &w.instance.secret_bytes()[..],
+        &w.phone.id.secret_bytes()[..],
         &w.laptop.kem.expose()[..],
+        &w.phone.kem.expose()[..],
+        &w._roots.0.expose()[..],
+        &w._roots.1.expose()[..],
+        &joiner_key.secret_bytes()[..],
     ] {
         assert!(!contains(&all, k), "a secret key in the store");
     }
@@ -2026,7 +2108,7 @@ fn a_store_failure_reports_unavailable_and_applies_nothing() {
         [1; 16],
     );
     assert_eq!(svc.execute(&r), Err(BlindError::Unavailable));
-    assert!(!svc.box_admits(&[0; 32]));
+    assert!(!svc.box_admits(&box_of(&reader(0)), &reader(0).public()));
 }
 
 #[test]
@@ -2072,3 +2154,5 @@ thread_local! {
         Arc::new(e)
     };
 }
+
+mod review;

@@ -5204,6 +5204,7 @@ dependencies = [
  "baton-identity",
  "baton-keys",
  "baton-lease",
+ "baton-mailbox",
  "baton-seal",
  "baton-ticket",
  "blake3",

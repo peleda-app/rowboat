@@ -22,6 +22,9 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(s) = record::decode_slot(data) {
         assert_eq!(record::decode_slot(&record::encode_slot(&s)).ok(), Some(s));
     }
+    if let Ok((t, r)) = record::decode_box(data) {
+        assert_eq!(record::encode_box(&t, &r), data);
+    }
     if let Ok(c) = record::decode_counters(data) {
         assert_eq!(
             record::decode_counters(&record::encode_counters(&c)).ok(),

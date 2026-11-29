@@ -21,6 +21,7 @@ baton-group.workspace = true
 baton-identity.workspace = true
 baton-keys.workspace = true
 baton-lease.workspace = true
+baton-mailbox.workspace = true
 baton-ticket.workspace = true
 blake3.workspace = true
 postcard.workspace = true

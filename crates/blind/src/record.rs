@@ -15,7 +15,7 @@
 //! | `X` | expires at (BE), 1, locator | empty: when a slot expires |
 //! | `S` | locator | [`Slot`] |
 //! | `s` | tenant, locator | empty: a tenant's slots |
-//! | `B` | box | the tenant that reserved it |
+//! | `B` | box | the tenant that reserved it and the box's reader key, 32 bytes each |
 //! | `b` | tenant, box | empty: a tenant's boxes |
 //! | `Q` | box | empty: boxes to delete from the drop store |
 //! | `H` | holder, tenant | empty: tenants per ticket holder |
@@ -344,6 +344,19 @@ pub fn tenant_slots_prefix(t: &[u8; 32]) -> Vec<u8> {
 /// `B` key.
 pub fn box_key(b: &[u8; 32]) -> Vec<u8> {
     key(&[b"B", b])
+}
+
+/// A `B` value: the tenant, then the reader key.
+pub fn encode_box(t: &[u8; 32], reader: &[u8; 32]) -> Vec<u8> {
+    [t.as_slice(), reader.as_slice()].concat()
+}
+
+/// Reads a `B` value; anything but 64 bytes is corrupt.
+pub fn decode_box(raw: &[u8]) -> Result<([u8; 32], [u8; 32]), StoreError> {
+    if raw.len() != 64 {
+        return Err(StoreError::Corrupt);
+    }
+    Ok((array32(&raw[..32])?, array32(&raw[32..])?))
 }
 
 /// `b` key.

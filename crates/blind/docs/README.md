@@ -7,15 +7,16 @@ The blind sync service's rules ([BLIND.md](../../../docs/BLIND.md)): tenants bou
 | Item | Guarantees |
 | --- | --- |
 | `BlindService::new(store, config, instance, tickets, clock, random)` | refuses a configuration out of range (`BlindConfig::check`) |
-| `BlindService::execute(raw)` / `handle(raw)` | one request: `wire::open` (size, version, envelope, body hash, operation, freshness, signature), then in one store transaction the tenant, the signer counting in its stored log, this instance's standing in that log, the ticket, the hourly rate, the operation's checks and quotas, and last the nonce. A refused request changes nothing, except that a log revoking this instance deletes the tenant (`Gone`) and a ticket found lapsed records the lapse. Never panics on any input |
-| `BlindService::box_admits(box_id)` | true only for a box reserved by a tenant that is neither lapsed nor being deleted; false on a store failure |
-| `released_boxes(limit)`, `forget_released(ids)` | boxes given up or of deleted tenants, for the drop store to delete; forgetting is idempotent |
+| `BlindService::execute(raw)` / `handle(raw)` | one request: `wire::open` (size, version, envelope, body hash, operation, freshness, signature), then in one store transaction the tenant, the signer counting in its stored log, this instance's standing in that log, the ticket, the hourly rate, the operation's checks and quotas, and last the nonce. A refused request changes nothing, except that a log revoking this instance deletes the tenant (`Gone`) and queues its boxes, a ticket found lapsed records the lapse, and a request by a counting signer that the operation refused still counts against the hourly rate with its nonce remembered. Never panics on any input |
+| `BlindService::box_admits(box_id, reader)` | true only for a box reserved for that reader by a tenant that is neither lapsed nor being deleted; false on a store failure |
+| `BlindService::set_release_hook(hook)` | called after a request queued boxes for deletion (a release, a revocation), on the request's thread |
+| `released_boxes(limit)`, `forget_released(ids)` | boxes given up or of deleted tenants, for the drop store to delete; a queued box cannot be reserved again (`Busy`) until forgotten; forgetting is idempotent |
 | `sweep()` | one bounded step (`sweep_batch` keys per phase): expired records, deleted revisions and slots; purging deleted tenants; deleting tenants lapsed past `grace_ms` or idle past `idle_ms`; `more` when another step has work |
 | `proof(request)` | the instance's half of a certificate for the member and expiry asked, always class `Blind`; refuses a past expiry |
 | `info()`, `install_revocations(bytes)`, `revocations_number()` | what clients need; the ticket verifier's snapshot (never rolls back) and its number to persist |
 | `Instance::new(identity, kem)` | the instance's node key and the KEM key its certificates carry (the caller drops the KEM secret) |
 | `TicketPolicy::{Open, Required(verifier)}` | no tickets, or a `baton-ticket` verifier for `service::SYNC` |
-| `wire` | `seal`, `open`, `encode_reply`/`decode_reply`, `encode_info`/`decode_info`, `encode_proof_request`/`decode_proof_request`; every decoder size-checked, without trailing bytes, panic-free |
+| `wire` | `seal`, `open`, `encode_reply`/`decode_reply`, `encode_info`/`decode_info`, `encode_proof_request`/`decode_proof_request`, `reserve_message` and `RESERVE_CONTEXT` for a box reader's consent; every decoder size-checked, without trailing bytes, panic-free |
 | `record` | the stored formats (`[1] ‖ postcard`) and the key layout; strict decoders |
 | `code` | pairing codes: `encode_locator`, `format_code`, `parse_code` (forgiving typing, bounded input) |
 | `BlindStore`, `ReadTxn`, `WriteTxn`, `MemoryStore` | the storage seam and its in-memory store (`dump()` shows what a thief of the store would see) |
@@ -31,7 +32,7 @@ A `BlindStore` keeps byte values under byte keys. `write(f)` applies all of `f`'
 | Setting | Default |
 | --- | --- |
 | `freshness_ms` | 300,000 (±5 min) |
-| `max_request`, `max_record` | 2 MiB + 4 KiB, 1 MiB |
+| `max_request`, `max_record` | 4 MiB + 24 KiB (`enroll_request_bound` of the log caps, checked), 1 MiB |
 | `default_quota` | 256 MiB, 100,000 records, 36,000 requests per hour |
 | `max_quota` (cap on ticket limits) | 16 GiB, 1,000,000 records, 360,000 requests per hour |
 | `cache_percent` | 25 |
@@ -40,12 +41,13 @@ A `BlindStore` keeps byte values under byte keys. `write(f)` applies all of `f`'
 | `max_log_entries`, `max_log_bytes`, `log_skew_ms` | 4,096, 4 MiB, 5 min |
 | `max_boxes`, `max_slots_per_tenant`, `max_slots`, `max_slot_ttl_ms` | 16, 4, 65,536, 15 min |
 | `grace_ms`, `idle_ms` | 30 days, 180 days |
-| `replay_capacity`, `replay_per_scope` | 262,144, 4,096 |
+| `replay_capacity`, `replay_per_scope` | 262,144, 60,000 (checked: covers `max_quota.requests_per_hour` over twice `freshness_ms`) |
+| `enroll_allow` | `None` (any group); a set of genesis hashes limits enrollment (`Denied`) |
 | `log_cache`, `sweep_batch` | 1,024, 1,024 |
 
 ## Known limits
 
-- The replay cache is in memory: after a restart a request of the last five minutes could run once more. Puts and deletes are refused by their revision; log updates, reservations and releases are idempotent; usage, reads and lists return what they would anyway; a replayed `Open` opens one more slot within the tenant's cap.
+- The replay cache is in memory: after a restart a request of the last five minutes could run once more. Puts and deletes are refused by their revision; log updates, reservations and releases are idempotent (a released box cannot be reserved again until it is deleted); usage, reads and lists return what they would anyway; a replayed `Open` opens one more slot within the tenant's cap.
 - A node that was revoked in the real log but holds an older copy could enroll a group that never enrolled here, with a fork it signs from before its revocation, if the fork certifies this instance (it needs a ticket on Peleda's instance). It stores only its own data; the real group then sees `Exists` with another head in `Usage` (question 138).
 
 ## Tests

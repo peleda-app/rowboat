@@ -98,10 +98,12 @@ pub enum BlindError {
     /// No such record, box reservation or rendezvous slot.
     #[error("not found")]
     NotFound,
-    /// The key may not do this (another node's rendezvous side, a bound joiner).
+    /// The key may not do this (another node's rendezvous side, a bound joiner, a box reservation
+    /// without its reader's consent or held by another tenant), or the instance does not serve
+    /// this group.
     #[error("denied")]
     Denied,
-    /// The service is at a capacity limit; retry later.
+    /// The service is at a capacity limit, or the box is still being deleted; retry later.
     #[error("busy")]
     Busy,
     /// The store failed; the request may or may not have taken effect.

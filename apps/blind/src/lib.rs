@@ -22,7 +22,7 @@ use baton_mailbox::BoxId;
 use baton_ticket::Verifier;
 use rowboat_blind::{BlindService, Instance, Random, TicketPolicy};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -39,6 +39,7 @@ pub const KEY_FILE: &str = "instance.key";
 pub const KEM_FILE: &str = "instance.kem";
 
 const FLOOR_SETTING: &str = "revocations_floor";
+const MIN_UPKEEP_GAP: Duration = Duration::from_secs(1);
 
 /// Why the server could not start.
 #[derive(Debug, thiserror::Error)]
@@ -127,8 +128,8 @@ pub fn instance_key(dir: &Path) -> Result<PublicKey, ServiceError> {
 struct Gate(Arc<BlindService>);
 
 impl BoxGate for Gate {
-    fn admits(&self, id: &BoxId, _: &PublicKey, _: Timestamp) -> bool {
-        self.0.box_admits(id.as_bytes())
+    fn admits(&self, id: &BoxId, reader: &PublicKey, _: Timestamp) -> bool {
+        self.0.box_admits(id.as_bytes(), reader)
     }
 }
 
@@ -225,7 +226,7 @@ pub async fn start(config: &Config, clock: Clock) -> Result<Running, ServiceErro
     let blind = Arc::new(
         BlindService::new(
             blind_store.clone(),
-            config.blind_config(),
+            config.blind_config()?,
             instance,
             tickets,
             clock.clone(),
@@ -275,7 +276,10 @@ pub async fn start(config: &Config, clock: Clock) -> Result<Running, ServiceErro
         revocations,
         clock,
     });
-    let sweeper = tokio::spawn(upkeep(upkeep_state.clone(), config.sweep_every(), rx));
+    let wake = Arc::new(Notify::new());
+    let w = wake.clone();
+    blind.set_release_hook(Arc::new(move || w.notify_one()));
+    let sweeper = tokio::spawn(upkeep(upkeep_state.clone(), config.sweep_every(), wake, rx));
     Ok(Running {
         addr,
         blind,
@@ -342,15 +346,25 @@ pub async fn upkeep_once(u: &Upkeep) -> Result<usize, ServiceError> {
     Ok(n)
 }
 
-async fn upkeep(u: Arc<Upkeep>, every: Duration, mut stop: watch::Receiver<bool>) {
+async fn upkeep(
+    u: Arc<Upkeep>,
+    every: Duration,
+    wake: Arc<Notify>,
+    mut stop: watch::Receiver<bool>,
+) {
     loop {
         tokio::select! {
             () = tokio::time::sleep(every) => {}
+            () = wake.notified() => {}
             _ = stop.wait_for(|s| *s) => return,
         }
         match upkeep_once(&u).await {
             Ok(n) => info!(boxes = n, "upkeep done"),
             Err(e) => warn!(error = %e, "upkeep failed"),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(MIN_UPKEEP_GAP) => {}
+            _ = stop.wait_for(|s| *s) => return,
         }
     }
 }

@@ -24,6 +24,8 @@ max_record = 1048576
 max_boxes = 16
 grace_days = 30
 idle_days = 180
+allow = ["<64 hex characters>"]   # genesis hashes of the groups served; without [tickets]
+open = false                       # or true: any group may enroll; without [tickets] one is needed
 
 [drop]                             # baton-drop-service's [limits]
 [http]                             # baton-drop-service's [http]
@@ -31,7 +33,7 @@ idle_days = 180
 sweep_secs = 60
 ```
 
-Tickets verify under `rowboat_edge::domain()`. The installed revocation snapshot's number is kept in `blind.redb` and is the next start's floor: an older snapshot file refuses to start.
+Without `[tickets]` the server refuses to start unless `[tenants] allow` lists the groups it serves or `open = true` says any group on the network may enroll (`/blind/v1/proof` answers anyone, so an instance behind a public proxy is otherwise open storage). With an allowlist, other groups are `Denied` before their log is read. Tickets verify under `rowboat_edge::domain()`. The installed revocation snapshot's number is kept in `blind.redb` and is the next start's floor: an older snapshot file refuses to start.
 
 ## Routes
 
@@ -39,8 +41,8 @@ Tickets verify under `rowboat_edge::domain()`. The installed revocation snapshot
 
 ## Upkeep
 
-Every `sweep_secs`: the revocation snapshot if it changed, the blind sweep until it has no more work (at most 64 steps), released boxes deleted from the drop store, the drop service's sweep. `Running::upkeep_now` runs one round.
+Every `sweep_secs`, and right away (at most once a second) when a request queued boxes for deletion (a release, a revocation): the revocation snapshot if it changed, the blind sweep until it has no more work (at most 64 steps), released boxes deleted from the drop store, the drop service's sweep. `Running::upkeep_now` runs one round.
 
 ## Tests
 
-`src/store.rs`: the store suite on redb and durability across a reopen. `src/config.rs`: defaults, unknown fields, limits. `tests/service.rs`: the whole server on 127.0.0.1 (see BLIND.md "Tests").
+`src/store.rs`: the store suite on redb and durability across a reopen. `src/config.rs`: defaults, unknown fields, limits, the allowlist and the refusal to start open by accident. `tests/service.rs`: the whole server on 127.0.0.1 (see BLIND.md "Tests").

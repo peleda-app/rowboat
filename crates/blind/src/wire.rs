@@ -21,6 +21,15 @@ pub const VERSION: u8 = 1;
 /// The signature context of requests.
 pub const CONTEXT: &str = "rowboat/blind/request/1";
 
+/// The signature context of a box reader's consent to a reservation.
+pub const RESERVE_CONTEXT: &str = "rowboat/blind/reserve/1";
+
+/// What a box's reader key signs under [`RESERVE_CONTEXT`] so that the tenant `tenant` of the
+/// instance named `realm` may reserve the box `box_id`.
+pub fn reserve_message(realm: &str, tenant: &[u8; 32], box_id: &[u8; 32]) -> Vec<u8> {
+    postcard::to_stdvec(&(VERSION, realm, tenant, box_id)).expect("reservations encode")
+}
+
 /// What a request may carry besides its payload: head, signature, framing.
 pub const OVERHEAD: usize = 4 * 1024;
 
@@ -129,6 +138,7 @@ pub struct Head {
 }
 
 /// A request's payload.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Body {
     /// Creates the tenant of the group whose log this is, from genesis. The log must certify this
@@ -189,10 +199,17 @@ pub enum Body {
         /// A revision above the stored one.
         rev: u64,
     },
-    /// Lets the drop service beside this one create the box with this id for the tenant.
+    /// Lets the drop service beside this one create the box with this id for the tenant. The id
+    /// must be `baton_mailbox::BoxId::of_reader(reader)`, and `proof` the reader key's signature
+    /// of [`reserve_message`] under [`RESERVE_CONTEXT`], so only the holder of a box's reader
+    /// key can have it reserved, and only for the tenant it names.
     ReserveBox {
         /// The `baton_mailbox::BoxId` bytes.
         box_id: [u8; 32],
+        /// The box's reader key.
+        reader: PublicKey,
+        /// The reader key's consent.
+        proof: Signature,
     },
     /// Gives a reserved box up; the box and its messages are deleted.
     ReleaseBox {
