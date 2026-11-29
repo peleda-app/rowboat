@@ -92,7 +92,7 @@ pub(crate) struct ContentParser {
     category: Arc<dyn Categorizer>,
     receivers: Arc<dyn Receivers>,
     forwarders: Vec<rowboat_aliases::ServiceInfo>,
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     version: String,
 }
 
@@ -103,7 +103,7 @@ impl ContentParser {
         category: Arc<dyn Categorizer>,
         receivers: Arc<dyn Receivers>,
         forwarders: Vec<rowboat_aliases::ServiceInfo>,
-        workers: usize,
+        permits: Arc<Semaphore>,
     ) -> Self {
         let mut version = format!("{ADAPTER}+{}+{}", spam.version(), category.version());
         if !forwarders.is_empty() {
@@ -119,7 +119,7 @@ impl ContentParser {
             category,
             receivers,
             forwarders,
-            permits: Semaphore::new(workers.max(1)),
+            permits,
             version,
         }
     }

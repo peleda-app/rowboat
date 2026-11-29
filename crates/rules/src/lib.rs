@@ -144,7 +144,9 @@ fn entry(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_ENTRY && !s.bytes().any(|b| b.is_ascii_control())
 }
 
-fn address_or_domain(s: &str) -> bool {
+/// Whether `s` is a sender entry: a lowercase address (`ada@example.com`) or domain
+/// (`example.com`) of at most [`MAX_ENTRY`] bytes, without whitespace or control characters.
+pub fn address_or_domain(s: &str) -> bool {
     entry(s)
         && s == s.to_ascii_lowercase()
         && !s.contains(char::is_whitespace)
@@ -274,6 +276,18 @@ impl NotifyRules {
     }
 }
 
+/// Whether `sender` is listed in `entries` (each passing [`address_or_domain`]): an address entry
+/// matches that address, a domain entry the domain and its subdomains, ignoring ASCII case.
+pub fn sender_listed(entries: &[String], sender: &str) -> bool {
+    let sender = sender.trim().to_ascii_lowercase();
+    entries.iter().any(|s| s.contains('@') && *s == sender)
+        || sender.rsplit_once('@').is_some_and(|(_, domain)| {
+            entries
+                .iter()
+                .any(|s| !s.contains('@') && domain_matches(domain, s))
+        })
+}
+
 fn domain_matches(domain: &str, rule: &str) -> bool {
     domain == rule
         || domain
@@ -336,6 +350,20 @@ pub fn muted(rules: &NotifyRules, facts: &Facts<'_>) -> Option<Muted> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn listed_senders_match_addresses_domains_and_subdomains_only() {
+        let list = vec!["ada@example.com".to_owned(), "example.org".to_owned()];
+        assert!(sender_listed(&list, "Ada@Example.com"));
+        assert!(sender_listed(&list, "news@example.org"));
+        assert!(sender_listed(&list, "news@mail.example.org"));
+        assert!(!sender_listed(&list, "bob@example.com"));
+        assert!(!sender_listed(&list, "news@badexample.org"));
+        assert!(!sender_listed(&list, "example.org"));
+        assert!(!sender_listed(&[], "ada@example.com"));
+        assert!(address_or_domain("ada@example.com") && address_or_domain("example.org"));
+        assert!(!address_or_domain("Ada@example.com") && !address_or_domain(".example.org"));
+    }
 
     fn facts<'a>(sender: Option<&'a str>, category: Option<&'a str>) -> Facts<'a> {
         Facts {

@@ -127,7 +127,7 @@ impl Node {
                 core.tenant.clone(),
             )),
             crate::aliases::forwarders(&core),
-            core.profile.content_workers(),
+            core.original.permits.clone(),
         ));
         let observer = Arc::new(Observer {
             hub: core.hub.clone(),

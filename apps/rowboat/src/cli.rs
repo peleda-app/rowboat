@@ -106,8 +106,9 @@ fn parse_tenant_id(text: &str) -> Result<TenantId, String> {
     TenantId::parse(text).map_err(|e| e.to_string())
 }
 
-/// The production composition of a tenant's node from `config`.
-pub fn deps(config: &Config) -> anyhow::Result<Deps> {
+/// The production composition of a tenant's node from `config`, with the content pipeline
+/// [`crate::content::build`] picked.
+pub fn deps(config: &Config, content: Arc<dyn rinse_mail::Content>) -> anyhow::Result<Deps> {
     let link = &config.link;
     let settings = Arc::new(LinkSettings {
         bind: link.bind,
@@ -161,7 +162,7 @@ pub fn deps(config: &Config) -> anyhow::Result<Deps> {
     Ok(Deps {
         profile: rowboat_node::Profile::Server,
         providers: None,
-        content: Arc::new(rinse_mail_direct::DirectContent::new()),
+        content,
         net: Net::Iroh(settings),
         store,
         backup,
@@ -331,9 +332,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         service_name: "rowboat".into(),
         ..Default::default()
     })?;
+    let (content, sandboxed) = crate::content::build(&config.content)?;
+    crate::content::probe(sandboxed).await?;
     let tenants = Tenants {
         layout: Layout::of(&config),
-        deps: deps(&config)?,
+        deps: deps(&config, content)?,
     };
     match cli.command {
         Command::Serve { yes } => serve(config, tenants, yes).await,

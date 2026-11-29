@@ -1183,3 +1183,33 @@ impl Node {
         core.directory.close().await;
     }
 }
+
+/// A started test node whose Original view loads remote images through `fetcher` and renders
+/// through `content` (`rinse-mail-direct` when `None`).
+pub async fn test_node_with_remote(
+    fetcher: Option<Arc<dyn rowboat_remote::RemoteFetcher>>,
+    content: Option<Arc<dyn Content>>,
+) -> Result<TestNode, BuildError> {
+    let dir = Arc::new(tempfile::tempdir().map_err(|_| BuildError::DataDir)?);
+    let fakes = FakeProviders::new();
+    let keystore = MemoryKeystore::new();
+    let content = content.unwrap_or_else(|| Arc::new(rinse_mail_direct::DirectContent::new()) as _);
+    let ks: Arc<dyn Keystore> = Arc::new(keystore.clone());
+    let node = Node::builder()
+        .profile(Profile::Test(fast(0)))
+        .data_dir(dir.path().join("node"))
+        .keystore(ks)
+        .content(content)
+        .providers(fakes.providers())
+        .remote_fetcher(fetcher)
+        .without_flush()
+        .build()
+        .await?;
+    node.start().await;
+    Ok(TestNode {
+        node,
+        fakes,
+        keystore,
+        dir,
+    })
+}

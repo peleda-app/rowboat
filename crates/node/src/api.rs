@@ -334,7 +334,7 @@ struct Resolved {
 }
 
 impl Api {
-    fn core(&self) -> &Core {
+    pub(crate) fn core(&self) -> &Core {
         &self.0
     }
 
@@ -390,7 +390,7 @@ impl Api {
         })
     }
 
-    async fn meta(&self, account: &AccountId) -> Result<AccountMeta, NodeError> {
+    pub(crate) async fn meta(&self, account: &AccountId) -> Result<AccountMeta, NodeError> {
         self.meta_for(account, None).await
     }
 
@@ -694,6 +694,38 @@ impl Api {
 }
 
 impl Api {
+    /// The original bytes, checked against the message id; a missing or damaged copy queues a
+    /// refetch and is `Unavailable`.
+    pub(crate) async fn message_raw_checked(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+    ) -> Result<Bytes, NodeError> {
+        self.unlocked()?;
+        self.meta(account).await?;
+        let name = account.to_string();
+        let id = message.to_string();
+        if !db(&self.core().store, move |s| s.has_message(&name, &id)).await? {
+            return Err(NodeError::NotFound);
+        }
+        let hash = BlobHash::parse(message.as_str()).map_err(|_| NodeError::InvalidInput)?;
+        match self
+            .core()
+            .storage
+            .blobs
+            .get(&self.core().tenant, &hash)
+            .await
+        {
+            Ok(Some(bytes)) if hash.matches(&bytes) => Ok(bytes),
+            Ok(_) | Err(StorageError::Corrupt(_)) => {
+                crate::blobs::drop_damaged(self.core(), &hash).await;
+                self.refetch_missing(account, &hash).await;
+                Err(NodeError::Unavailable)
+            }
+            Err(e) => Err(errors::storage(e)),
+        }
+    }
+
     pub(crate) fn unlocked(&self) -> Result<(), NodeError> {
         let core = self.core();
         match core.group.membership() {
@@ -1213,29 +1245,44 @@ impl NodeApi for Api {
         account: &AccountId,
         message: &MessageId,
     ) -> Result<Bytes, NodeError> {
-        self.unlocked()?;
-        self.meta(account).await?;
-        let name = account.to_string();
-        let id = message.to_string();
-        if !db(&self.core().store, move |s| s.has_message(&name, &id)).await? {
-            return Err(NodeError::NotFound);
-        }
-        let hash = BlobHash::parse(message.as_str()).map_err(|_| NodeError::InvalidInput)?;
-        match self
-            .core()
-            .storage
-            .blobs
-            .get(&self.core().tenant, &hash)
-            .await
-        {
-            Ok(Some(bytes)) if hash.matches(&bytes) => Ok(bytes),
-            Ok(_) | Err(StorageError::Corrupt(_)) => {
-                crate::blobs::drop_damaged(self.core(), &hash).await;
-                self.refetch_missing(account, &hash).await;
-                Err(NodeError::Unavailable)
-            }
-            Err(e) => Err(errors::storage(e)),
-        }
+        self.message_raw_checked(account, message).await
+    }
+
+    async fn original_view(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+    ) -> Result<rowboat_api::OriginalView, NodeError> {
+        self.original_view_impl(account, message).await
+    }
+
+    async fn message_source(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+    ) -> Result<rowboat_api::MessageSource, NodeError> {
+        self.message_source_impl(account, message).await
+    }
+
+    async fn attachment(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+        part: u32,
+    ) -> Result<rowboat_api::AttachmentFile, NodeError> {
+        self.attachment_impl(account, message, part).await
+    }
+
+    async fn remote_content(&self) -> Result<rowboat_api::RemoteSenders, NodeError> {
+        crate::original::senders(self.core()).await
+    }
+
+    async fn set_remote_content(
+        &self,
+        sender: &str,
+        allowed: bool,
+    ) -> Result<rowboat_api::RemoteSenders, NodeError> {
+        self.set_remote_content_impl(sender, allowed).await
     }
 
     async fn set_read(&self, targets: Targets, read: bool) -> Result<Queued, NodeError> {

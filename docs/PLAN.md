@@ -36,7 +36,7 @@ A stronger node that comes back takes the lease over cooperatively and continues
 3. **Push** from whichever node owns the account: sealed payloads through APNs, FCM or UnifiedPush. A server sends them itself; a desktop sends them through Peleda's push gateway (the APNs and FCM keys cannot ship inside an app). The gateway sees a device token and ciphertext only.
 4. **Email aliases** from external services: SimpleLogin, addy.io, Firefox Relay, DuckDuckGo Email Protection. Create, list, enable, disable and delete aliases from the app; mark incoming mail with the alias it came through; reply from the alias where the service supports it; notification rules per alias.
 5. **Optional S3 backup** (see "Storage").
-6. **Original view and Rinse** are the app's and `rinse`'s; the node routes the requests: the owner node fetches remote content for the device and hands attachments to Rinse.
+6. **Original view and Rinse**: the node serves the original rendering produced by `rinse` in its strictest mode, remote images only for senders the person allowed, the raw source and attachments decoded by `rinse`; every untrusted part goes through `rinse`'s sandboxed workers on servers and devices alike.
 7. **Hosted servers on Peleda's machines**: one multi-tenant `rowboat` process per host serving many groups, each as the server node of that group.
 
 Not in the first version: teams and shared resources, the blind node, the own mail server for the person's domains (later), disposable inboxes (see "Wishlist"), one VM per customer (`../hallway`).
@@ -77,6 +77,8 @@ crates/
   push-send-apns/, push-send-fcm/, push-send-unifiedpush/, push-send-link/, push-send-null/ (built), push-send-gateway/
   aliases/           contract: alias services
   aliases-http/, aliases-simplelogin/, aliases-addy/, aliases-firefox/, aliases-duck/
+  remote/            contract: remote content consent and the fetcher of remote images (built)
+  remote-http/       the HTTP fetcher (built)
   rules/             the person's notification rules (pure; built)
   license/           license certificate format and offline verifier (pure; LICENSING.md)
   licensing/         installed certificates, user counting, status, the license commands
@@ -97,7 +99,7 @@ Contracts, crates, errors, tests and docs follow [RULES.md](RULES.md). The app l
 4. **Push.** The senders, the gateway, deduplication across handovers, the person's rules, and the sealed wipe push as the fastest (never the only) way a revoked device learns of its revocation. Specified in [PUSH.md](PUSH.md). Built 2026-11-27: the payload (`push`), the rules (`rules`), signed group records for rules and registrations, the `push-send` contract with link, UnifiedPush, APNs, FCM and null senders, the notify pipeline with exactly-once across handovers, the server's `[notify]`; not yet: the gateway (`push-send-gateway`, question 85), the wipe push, the app side.
 5. **Aliases.** The four services, alias recognition on incoming mail, replies from aliases, rules per alias. Specified in [ALIASES.md](ALIASES.md). Built 2026-11-28: the contract `aliases` with its checks, recognition rules and conformance suite, `aliases-memory`, and the node's wiring (credentials sealed and moving with the lease, recognition, the alias on the message and in the rules, replies from the alias, the `NodeApi` calls). Built 2026-11-29: `aliases-simplelogin`, `aliases-addy` and `aliases-firefox` over the services' public APIs and `aliases-duck` over the calls DuckDuckGo's extensions make (with the shared `aliases-http`).
 6. **Calendars and contacts** through Skein's PIM providers on the same leases.
-7. **Original view and Rinse** routing.
+7. **Original view and Rinse** routing. Built 2026-11-29 ([NODE.md](NODE.md), "Original view and Rinse"): `original_view`, `message_source`, `attachment`, `remote_content`, `set_remote_content` in `NodeApi`; the contract `remote` (consent and fetcher) with `remote-http`; consent as a signed group record from devices only; a bounded view cache; the server on `rinse-mail-process` with `rinse-worker-host` in the image. Not yet: fetching through the group's server for devices (question 115), the app side.
 
 ## License keys
 

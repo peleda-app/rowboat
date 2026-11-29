@@ -121,6 +121,14 @@ impl Profile {
         }
     }
 
+    /// Bytes of Original views kept in memory.
+    pub(crate) fn view_cache_bytes(&self) -> usize {
+        match self {
+            Self::Phone => 16 << 20,
+            _ => 64 << 20,
+        }
+    }
+
     pub(crate) fn content_workers(&self) -> usize {
         match self {
             Self::Phone => 1,
@@ -232,6 +240,7 @@ pub struct NodeBuilder {
     push: Option<Push>,
     push_senders: crate::push::PushSenders,
     aliases: Vec<Arc<dyn rowboat_aliases::AliasConnector>>,
+    remote: Option<Option<Arc<dyn rowboat_remote::RemoteFetcher>>>,
     view_dir: Option<PathBuf>,
     store: Option<Arc<dyn Objects>>,
     blob_cache: Option<crate::BlobCache>,
@@ -313,6 +322,8 @@ pub(crate) struct Core {
     pub refetches: crate::blobs::Refetches,
     /// The alias services and the lock their records are written under.
     pub aliases: crate::aliases::Aliases,
+    /// The Original view's fetcher, cache and the content permits.
+    pub original: crate::original::Original,
 }
 
 impl Core {
@@ -408,6 +419,7 @@ impl Node {
             push: None,
             push_senders: crate::push::PushSenders::default(),
             aliases: Vec::new(),
+            remote: None,
             view_dir: None,
             store: None,
             blob_cache: None,
@@ -692,6 +704,17 @@ impl NodeBuilder {
         self
     }
 
+    /// The fetcher the Original view loads remote images through, for senders the person
+    /// allowed (`NodeApi::set_remote_content`); `None` turns remote images off on this node.
+    /// By default `rowboat-remote-http` over the system resolver, and none in the test profile.
+    pub fn remote_fetcher(
+        mut self,
+        fetcher: Option<Arc<dyn rowboat_remote::RemoteFetcher>>,
+    ) -> Self {
+        self.remote = Some(fetcher);
+        self
+    }
+
     /// Where the mail database lives, instead of `<data_dir>/view`. The database is rebuilt
     /// from the journal when the directory is empty, so a server may keep it in a cache it
     /// clears on every start.
@@ -831,6 +854,13 @@ impl NodeBuilder {
         let master = key32(master.as_ref()).ok_or(BuildError::KeysLost)?;
         let objects_key = Zeroizing::new(blake3::derive_key(OBJECTS_CONTEXT, &master[..]));
         let keyring_key = Zeroizing::new(blake3::derive_key(KEYRING_CONTEXT, &master[..]));
+        let remote = match self.remote {
+            Some(chosen) => chosen,
+            None if matches!(self.profile, Profile::Test(_)) => None,
+            None => rowboat_remote_http::HttpFetcher::new()
+                .ok()
+                .map(|f| Arc::new(f) as Arc<dyn rowboat_remote::RemoteFetcher>),
+        };
         let blobs = (self.blob_cache.is_some() || self.blob_backup.is_some()).then(|| {
             Arc::new(crate::blobs::Blobs::new(
                 self.blob_cache,
@@ -1098,6 +1128,11 @@ impl NodeBuilder {
             blobs,
             refetches: crate::blobs::Refetches::default(),
             aliases: crate::aliases::Aliases::new(self.aliases),
+            original: crate::original::Original::new(
+                remote,
+                self.profile.content_workers(),
+                self.profile.view_cache_bytes(),
+            ),
         });
         crate::activity::load(&core).await;
         let _ = core

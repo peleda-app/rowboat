@@ -18,6 +18,7 @@ testing = [
   "dep:rowboat-aliases-memory",
   "dep:rowboat-endpoint-memory",
   "dep:rinse-mail-direct",
+  "rowboat-remote/testing",
   "dep:tempfile",
   "skein-mail/testing",
   "skein-send/testing",
@@ -45,6 +46,8 @@ bento-insight-view.workspace = true
 bento-trust.workspace = true
 rowboat-compose.workspace = true
 rinse-mail.workspace = true
+rowboat-remote.workspace = true
+rowboat-remote-http.workspace = true
 skein-core.workspace = true
 skein-storage.workspace = true
 skein-storage-fs.workspace = true
@@ -163,6 +166,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "aliases"
+required-features = ["testing"]
+
+[[test]]
+name = "original"
 required-features = ["testing"]
 
 [lints]

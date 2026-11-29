@@ -6,6 +6,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod content;
 pub mod endpoints;
 pub mod host;
 pub mod qr;

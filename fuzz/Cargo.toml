@@ -24,6 +24,7 @@ rowboat-sync = { path = "../crates/sync" }
 rowboat = { path = "../apps/rowboat" }
 rowboat-push = { path = "../crates/push" }
 rowboat-rules = { path = "../crates/rules" }
+rowboat-remote = { path = "../crates/remote" }
 rowboat-push-send-link = { path = "../crates/push-send-link" }
 rowboat-push-send-apns = { path = "../crates/push-send-apns" }
 rowboat-push-send-fcm = { path = "../crates/push-send-fcm" }
@@ -152,6 +153,13 @@ bench = false
 [[bin]]
 name = "alias_answers"
 path = "fuzz_targets/alias_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_senders"
+path = "fuzz_targets/remote_senders.rs"
 test = false
 doc = false
 bench = false

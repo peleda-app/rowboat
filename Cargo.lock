@@ -2123,6 +2123,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "enumflags2"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
+dependencies = [
+ "enumflags2_derive",
+]
+
+[[package]]
+name = "enumflags2_derive"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3240,6 +3260,17 @@ checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
 dependencies = [
  "crypto-common 0.2.2",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4785,6 +4816,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "rinse-mail-process"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "postcard",
+ "rinse-mail",
+ "rinse-process",
+ "rinse-sandbox",
+]
+
+[[package]]
+name = "rinse-process"
+version = "0.0.0"
+dependencies = [
+ "rinse-sandbox",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "rinse-sandbox"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "libc",
+ "postcard",
+ "rustix",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rinse-sandbox-linux"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "landlock",
+ "libc",
+ "rinse-sandbox",
+ "rustix",
+ "seccompiler",
+ "tokio",
+]
+
+[[package]]
+name = "rinse-sandbox-macos"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "libc",
+ "rinse-sandbox",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
 name = "rinse-text"
 version = "0.0.0"
 dependencies = [
@@ -4813,6 +4901,10 @@ dependencies = [
  "qrcodegen",
  "rinse-mail",
  "rinse-mail-direct",
+ "rinse-mail-process",
+ "rinse-sandbox",
+ "rinse-sandbox-linux",
+ "rinse-sandbox-macos",
  "rowboat-api",
  "rowboat-endpoint",
  "rowboat-endpoint-iroh",
@@ -4952,6 +5044,7 @@ dependencies = [
  "rowboat-aliases",
  "rowboat-discover",
  "rowboat-keystore",
+ "rowboat-remote",
  "rowboat-rules",
  "serde",
  "serde_json",
@@ -5245,6 +5338,8 @@ dependencies = [
  "rowboat-push-send",
  "rowboat-push-send-link",
  "rowboat-push-send-null",
+ "rowboat-remote",
+ "rowboat-remote-http",
  "rowboat-rules",
  "rowboat-spam",
  "rowboat-spam-signals",
@@ -5380,6 +5475,35 @@ dependencies = [
  "rowboat-push-send",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rowboat-remote"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "postcard",
+ "proptest",
+ "rinse-mail",
+ "rowboat-rules",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "rowboat-remote-http"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "futures",
+ "reqwest",
+ "rowboat-remote",
  "tokio",
  "url",
 ]
@@ -5643,6 +5767,15 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "security-framework"

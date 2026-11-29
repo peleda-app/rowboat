@@ -14,6 +14,7 @@ mod error;
 mod events;
 pub mod group;
 mod ids;
+pub mod original;
 pub mod push;
 pub mod request;
 #[cfg(feature = "testing")]
@@ -45,6 +46,10 @@ pub use group::{
 pub use ids::{
     AccountId, CommandId, DraftId, EmailAddress, MAX_ADDRESS, MailboxId, MessageId, Tag, ThreadId,
     is_ulid, plausible_address,
+};
+pub use original::{
+    AttachmentFile, MAX_REMOTE_SENDERS, MAX_SOURCE_BYTES, MAX_VIEW_REMOTE_IMAGES, MessageSource,
+    ORIGINAL_VIEW_CSP, OriginalFindings, OriginalImage, OriginalView, RemoteSenders, RemoteState,
 };
 pub use push::{
     MailboxMute, NotifyRules, PushDevice, PushEvent, PushEventStream, PushNotification,
@@ -136,6 +141,59 @@ pub trait NodeApi: Send + Sync {
         account: &AccountId,
         message: &MessageId,
     ) -> Result<Bytes, NodeError>;
+
+    /// The message as its sender laid it out (NODE.md, "Original view and Rinse"): the content
+    /// pipeline renders the original bytes in its strictest mode (no script, no active content,
+    /// no remote URL, images re-encoded) and the node checks the result whatever produced it.
+    /// Remote images are requested only when the message has exactly one `From` address that
+    /// the person allowed ([`NodeApi::set_remote_content`]) and the message is neither junk nor
+    /// suspicious; otherwise nothing leaves the node, and [`OriginalView::remote`] says why.
+    /// They go through the node's fetcher (public addresses only, no cookies, no identifying
+    /// headers, at most [`MAX_VIEW_REMOTE_IMAGES`]) and back into the pipeline, never to the app
+    /// as fetched. Views are cached per message and consent in a bounded cache. Errors:
+    /// [`NodeError::NotFound`], [`NodeError::Unavailable`] when the bytes are gone (a refetch is
+    /// queued as for [`NodeApi::message_raw`]) or the pipeline cannot run,
+    /// [`NodeError::Busy`] when it ran out of time, [`NodeError::Unsupported`] when it refused
+    /// the message (too large, malformed, broke a limit).
+    async fn original_view(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+    ) -> Result<OriginalView, NodeError>;
+
+    /// The start of the raw source, at most [`MAX_SOURCE_BYTES`], for showing as plain text;
+    /// errors as [`NodeApi::message_raw`].
+    async fn message_source(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+    ) -> Result<MessageSource, NodeError>;
+
+    /// One attachment (a part id of [`MessageDetail::attachments`]) transfer-decoded by the
+    /// content pipeline and checked; never decoded in the node process.
+    /// [`NodeError::NotFound`] for a part that is not a leaf of the message; other errors as
+    /// [`NodeApi::original_view`].
+    async fn attachment(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+        part: u32,
+    ) -> Result<AttachmentFile, NodeError>;
+
+    /// The senders whose messages may load remote content, as every node of the group applies
+    /// them (nobody until a device allowed someone).
+    async fn remote_content(&self) -> Result<RemoteSenders, NodeError>;
+
+    /// Allows or stops remote content for `sender` (an address, or a domain with its
+    /// subdomains; trimmed and lowercased) for every node of the group: signed by this node and
+    /// spread to the others. Returns the new list. [`NodeError::InvalidInput`] for a malformed
+    /// entry or past [`MAX_REMOTE_SENDERS`]; only a device may write it
+    /// ([`NodeError::Forbidden`] on a server).
+    async fn set_remote_content(
+        &self,
+        sender: &str,
+        allowed: bool,
+    ) -> Result<RemoteSenders, NodeError>;
 
     /// Marks read or unread.
     async fn set_read(&self, targets: Targets, read: bool) -> Result<Queued, NodeError>;

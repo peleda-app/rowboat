@@ -57,6 +57,8 @@ pub enum CommandClass {
     AliasUpdate,
     /// `delete_alias`.
     AliasDelete,
+    /// `set_remote_content`.
+    RemoteContent,
 }
 
 impl CommandClass {
@@ -83,6 +85,7 @@ impl CommandClass {
             Self::AliasCreate => "alias-create",
             Self::AliasUpdate => "alias-update",
             Self::AliasDelete => "alias-delete",
+            Self::RemoteContent => "remote-content",
         }
     }
 }
@@ -237,6 +240,13 @@ pub enum Request {
         /// The alias.
         alias: AliasId,
     },
+    /// Allow or stop remote content for a sender.
+    SetRemoteContent {
+        /// An address or a domain.
+        sender: String,
+        /// Allowed or not.
+        allowed: bool,
+    },
     /// Send from an alias.
     SendFromAlias {
         /// The draft.
@@ -278,6 +288,7 @@ impl Request {
             Self::SetAliasEnabled { .. } => CommandClass::AliasUpdate,
             Self::DeleteAlias { .. } => CommandClass::AliasDelete,
             Self::SendFromAlias { .. } => CommandClass::Send,
+            Self::SetRemoteContent { .. } => CommandClass::RemoteContent,
         }
     }
 
@@ -305,6 +316,7 @@ impl Request {
             | Self::DeleteAlias { .. } => Ok(()),
             Self::CreateAlias { request, .. } => check::alias_request(request),
             Self::SendFromAlias { draft, .. } => check::sendable(draft),
+            Self::SetRemoteContent { sender, .. } => crate::original::remote_sender(sender),
             Self::SetTakeoverDelay { delay_ms } => {
                 if (crate::MIN_TAKEOVER_DELAY_MS..=crate::MAX_TAKEOVER_DELAY_MS).contains(delay_ms)
                 {
