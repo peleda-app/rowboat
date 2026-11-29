@@ -67,7 +67,7 @@ type Listeners = Mutex<HashMap<Protocol, (u64, mpsc::UnboundedSender<Incoming>)>
 type Slot = Arc<tokio::sync::Mutex<Option<Connection>>>;
 
 struct Inner {
-    endpoint: std::sync::RwLock<Endpoint>,
+    endpoint: std::sync::RwLock<Option<Endpoint>>,
     accept: Mutex<Option<JoinHandle<()>>>,
     key: PublicKey,
     trust: Arc<dyn Trust>,
@@ -78,7 +78,7 @@ struct Inner {
     pool: Mutex<HashMap<(PublicKey, Protocol), Slot>>,
     live: Mutex<HashMap<usize, (PublicKey, Connection)>>,
     closed: AtomicBool,
-    relays_on: bool,
+    relays_on: AtomicBool,
     relays: Mutex<relays::State>,
     relay_swap: tokio::sync::Mutex<()>,
 }
@@ -103,7 +103,7 @@ struct Inner {
 /// - Outgoing connections are reused per peer and protocol; every stream still asks the trust.
 pub struct IrohLink {
     inner: Arc<Inner>,
-    watch: Option<JoinHandle<()>>,
+    watch: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for IrohLink {
@@ -111,7 +111,7 @@ impl Drop for IrohLink {
         if let Some(a) = self.inner.accept.lock().expect("accept lock").take() {
             a.abort();
         }
-        if let Some(w) = &self.watch {
+        if let Some(w) = self.watch.lock().expect("watch lock").take() {
             w.abort();
         }
     }
@@ -149,7 +149,7 @@ impl IrohLink {
         let builder = endpoint_builder(&config, secret, &trust, relay, &config.bind)?;
         let endpoint = builder.bind().await.map_err(LinkError::backend)?;
         let inner = Arc::new(Inner {
-            endpoint: std::sync::RwLock::new(endpoint),
+            endpoint: std::sync::RwLock::new(Some(endpoint)),
             accept: Mutex::new(None),
             key: identity.public(),
             trust,
@@ -160,19 +160,25 @@ impl IrohLink {
             pool: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
-            relays_on,
+            relays_on: AtomicBool::new(relays_on),
             relays: Mutex::new(state),
             relay_swap: tokio::sync::Mutex::new(()),
         });
         inner.start_accepting();
         let watch = relays_on.then(|| tokio::spawn(watch_relays(Arc::downgrade(&inner))));
-        Ok(Self { inner, watch })
+        Ok(Self {
+            inner,
+            watch: Mutex::new(watch),
+        })
     }
 
     /// The local socket addresses the endpoint is bound to. Addresses on an unspecified IP
     /// (`0.0.0.0`, `::`) mean every interface.
     pub fn bound_addrs(&self) -> Vec<SocketAddr> {
-        self.inner.ep().bound_sockets()
+        self.inner
+            .ep()
+            .map(|e| e.bound_sockets())
+            .unwrap_or_default()
     }
 
     /// The relay the link uses as its home now (the plan's current entry), `None` with relays
@@ -189,14 +195,13 @@ impl IrohLink {
     /// The state of the home relay: which one, own or fleet, connected or not, and how the
     /// ticket is used. Cheap; reads the endpoint's latest relay status.
     pub fn relay_status(&self) -> RelayStatus {
-        let (current, position, held, token, refused) = {
+        let (current, position, held, token) = {
             let st = self.inner.relays.lock().expect("relays lock");
             (
                 st.current().cloned(),
                 st.index,
                 st.ticket.is_some(),
                 st.token().is_some(),
-                st.refused,
             )
         };
         let Some(current) = current else {
@@ -205,15 +210,18 @@ impl IrohLink {
                 ..RelayStatus::default()
             };
         };
-        let connected = relays::probe(&self.inner.ep(), &current.url).connected;
+        let connected = self
+            .inner
+            .ep()
+            .is_some_and(|e| relays::probe(&e, &current.url).connected);
         RelayStatus {
             own: !current.fleet,
             connected,
             ticket_held: held,
-            ticket: match (current.fleet, token, refused && held) {
-                (true, true, _) => TicketUse::Presented,
-                (true, false, true) => TicketUse::Refused,
-                _ => TicketUse::None,
+            ticket: if current.fleet && token {
+                TicketUse::Presented
+            } else {
+                TicketUse::None
             },
             position,
             relay: Some(current.url),
@@ -248,13 +256,14 @@ impl IrohLink {
 
     /// Replaces the relay plan (a new fleet document, a group id learned, an own server added)
     /// and moves the home connection to the plan's first relay; the same plan again changes
-    /// nothing. [`LinkError::InvalidHint`] for a
-    /// URL the configuration rules refuse, or when the link was bound with relays off (an empty
-    /// plan at bind), or for an empty plan; nothing changes then.
+    /// nothing. A link bound with relays off (an empty plan at bind) turns them on: its endpoint is
+    /// rebuilt on the same sockets with the plan's first relay and failover starts.
+    /// [`LinkError::InvalidHint`] for a URL the configuration rules refuse or for an empty plan;
+    /// nothing changes then.
     pub async fn set_relay_plan(&self, plan: RelayPlan) -> Result<(), LinkError> {
         self.inner.ensure_open()?;
         let order = plan.order();
-        if !self.inner.relays_on || order.is_empty() {
+        if order.is_empty() {
             return Err(LinkError::InvalidHint);
         }
         for p in &order {
@@ -268,14 +277,19 @@ impl IrohLink {
             }
             st.order = order;
             st.index = 0;
-            st.refused = false;
         }
-        self.inner.install_current().await
+        self.inner.install_current().await?;
+        if !self.inner.relays_on.swap(true, Ordering::SeqCst) {
+            let task = tokio::spawn(watch_relays(Arc::downgrade(&self.inner)));
+            if let Some(old) = self.watch.lock().expect("watch lock").replace(task) {
+                old.abort();
+            }
+        }
+        Ok(())
     }
 
     /// Sets or clears the relay ticket. A fleet relay in use is reconnected with the new token
-    /// (or without one); an own relay is never shown it. A refusal recorded for the old ticket is
-    /// forgotten.
+    /// (or without one); an own relay is never shown it.
     pub async fn set_relay_ticket(&self, ticket: Option<Vec<u8>>) -> Result<(), LinkError> {
         self.inner.ensure_open()?;
         let _guard = self.inner.relay_swap.lock().await;
@@ -283,7 +297,6 @@ impl IrohLink {
             let mut st = self.inner.relays.lock().expect("relays lock");
             let before = st.token();
             st.ticket = ticket;
-            st.refused = false;
             before != st.token()
         };
         if changed {
@@ -295,14 +308,17 @@ impl IrohLink {
 
 const RELAY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 const RELAY_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+const REBIND_TRIES: usize = 20;
+const REBIND_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl Inner {
-    fn ep(&self) -> Endpoint {
+    fn ep(&self) -> Option<Endpoint> {
         self.endpoint.read().expect("endpoint lock").clone()
     }
 
     fn start_accepting(self: &Arc<Self>) {
-        let task = tokio::spawn(accept_loop(Arc::downgrade(self), self.ep()));
+        let Some(ep) = self.ep() else { return };
+        let task = tokio::spawn(accept_loop(Arc::downgrade(self), ep));
         if let Some(old) = self.accept.lock().expect("accept lock").replace(task) {
             old.abort();
         }
@@ -316,15 +332,16 @@ impl Inner {
                 st.current().map(|p| (p.url.clone(), st.token())),
             )
         };
+        if old == new {
+            return Ok(());
+        }
+        let tokened = matches!(&new, Some((_, Some(_))));
         let same_url = matches!((&old, &new), (Some((a, _)), Some((b, _))) if a == b);
-        if same_url {
-            let changed = old.as_ref().map(|(_, t)| t) != new.as_ref().map(|(_, t)| t);
-            if changed {
-                self.rebuild(new.clone()).await?;
-            }
+        if same_url || tokened || old.is_none() {
+            self.rebuild(new.clone()).await?;
         } else {
             relays::swap(
-                &self.ep(),
+                &self.ep().ok_or(LinkError::Closed)?,
                 old.as_ref().map(|(u, _)| u),
                 new.as_ref().map(|(u, t)| (u, t.clone())),
                 RELAY_SETTLE,
@@ -336,47 +353,63 @@ impl Inner {
     }
 
     /// Replaces the endpoint with a new one for the same key on the same sockets, connected to
-    /// `relay` with its token: iroh fixes a relay connection's token when it first dials, so a
-    /// new token for the same relay needs a new endpoint. Live connections close and are redialed
-    /// by the next `open`.
+    /// `relay` with its token. iroh reads a relay's token only when it starts that relay's
+    /// connection and keeps connections by URL, even to relays no longer in the map (one dialed
+    /// for a peer homed there, or the previous home), so a new token, a move to a relay that gets
+    /// a token, and turning relays on all need a new endpoint. Live connections close and are
+    /// redialed by the next `open`. When the old sockets cannot be bound again the new endpoint
+    /// takes the configured ones; [`IrohLink::bound_addrs`] then reports the new ports.
     async fn rebuild(
         self: &Arc<Self>,
         relay: Option<(baton_link::RelayUrl, Option<String>)>,
     ) -> Result<(), LinkError> {
         self.ensure_open()?;
-        let old = self.ep();
+        let old = self.ep().ok_or(LinkError::Closed)?;
         let secret = old.secret_key().clone();
         let sockets = if self.config.direct {
             old.bound_sockets()
         } else {
             Vec::new()
         };
+        if let Some(a) = self.accept.lock().expect("accept lock").take() {
+            a.abort();
+        }
         old.close().await;
-        let fresh = match endpoint_builder(
-            &self.config,
-            secret.clone(),
-            &self.trust,
-            relay.clone(),
-            &sockets,
-        )?
-        .bind()
-        .await
-        {
-            Ok(e) => e,
-            Err(_) => {
-                endpoint_builder(&self.config, secret, &self.trust, relay, &self.config.bind)?
-                    .bind()
-                    .await
-                    .map_err(LinkError::backend)?
-            }
-        };
-        *self.endpoint.write().expect("endpoint lock") = fresh;
+        drop(old);
+        self.endpoint.write().expect("endpoint lock").take();
         self.live.lock().expect("live lock").clear();
         self.pool.lock().expect("pool lock").clear();
+        let mut fresh = None;
+        for _ in 0..REBIND_TRIES {
+            match endpoint_builder(
+                &self.config,
+                secret.clone(),
+                &self.trust,
+                relay.clone(),
+                &sockets,
+            )?
+            .bind()
+            .await
+            {
+                Ok(e) => {
+                    fresh = Some(e);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(REBIND_PAUSE).await,
+            }
+        }
+        let fresh = match fresh {
+            Some(e) => e,
+            None => endpoint_builder(&self.config, secret, &self.trust, relay, &self.config.bind)?
+                .bind()
+                .await
+                .map_err(LinkError::backend)?,
+        };
         if self.closed.load(Ordering::SeqCst) {
-            self.ep().close().await;
+            fresh.close().await;
             return Err(LinkError::Closed);
         }
+        *self.endpoint.write().expect("endpoint lock") = Some(fresh);
         self.update_alpns();
         self.start_accepting();
         Ok(())
@@ -423,12 +456,11 @@ async fn watch_relays(weak: std::sync::Weak<Inner>) {
             return;
         }
         let _guard = inner.relay_swap.lock().await;
-        let (current, tokened, many, stale) = {
+        let (current, many, stale) = {
             let st = inner.relays.lock().expect("relays lock");
             let wanted = st.current().map(|p| (p.url.clone(), st.token()));
             (
                 st.current().cloned(),
-                st.token().is_some(),
                 st.order.len() > 1,
                 wanted != st.installed,
             )
@@ -438,14 +470,10 @@ async fn watch_relays(weak: std::sync::Weak<Inner>) {
             continue;
         }
         let Some(current) = current else { continue };
-        let probe = relays::probe(&inner.ep(), &current.url);
+        let Some(ep) = inner.ep() else { continue };
+        let probe = relays::probe(&ep, &current.url);
+        drop(ep);
         if probe.connected {
-            down_since = None;
-            continue;
-        }
-        if probe.denied && tokened {
-            inner.relays.lock().expect("relays lock").refused = true;
-            let _ = inner.install_current().await;
             down_since = None;
             continue;
         }
@@ -455,7 +483,6 @@ async fn watch_relays(weak: std::sync::Weak<Inner>) {
             {
                 let mut st = inner.relays.lock().expect("relays lock");
                 st.index = (st.index + 1) % st.order.len();
-                st.refused = false;
             }
             let _ = inner.install_current().await;
             down_since = None;
@@ -481,7 +508,9 @@ impl Inner {
             .map(|p| alpn(&self.config.alpn_prefix, p))
             .collect();
         alpns.push(generic_alpn(&self.config.alpn_prefix));
-        self.ep().set_alpns(alpns);
+        if let Some(ep) = self.ep() {
+            ep.set_alpns(alpns);
+        }
     }
 
     fn track(self: &Arc<Self>, peer: PublicKey, conn: &Connection) {
@@ -526,6 +555,7 @@ impl Inner {
         let fut = async {
             let connecting = self
                 .ep()
+                .ok_or(LinkError::Unreachable)?
                 .connect_with_opts(addr, &alpn, opts)
                 .await
                 .map_err(|e| self.map_connect(e))?;
@@ -917,10 +947,12 @@ impl Link for IrohLink {
         if let Some(a) = inner.accept.lock().expect("accept lock").take() {
             a.abort();
         }
-        if let Some(w) = &self.watch {
+        if let Some(w) = self.watch.lock().expect("watch lock").take() {
             w.abort();
         }
-        inner.ep().close().await;
+        if let Some(ep) = inner.ep() {
+            ep.close().await;
+        }
     }
 }
 

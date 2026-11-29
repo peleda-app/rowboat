@@ -40,17 +40,25 @@ fn pk() -> [u8; 32] {
 }
 
 #[test]
-fn a_ticket_for_this_key_with_the_relay_is_accepted_as_member_or_node() {
-    for subject in [Subject::Member([3; 32]), Subject::Node([3; 32])] {
-        let t = ticket(subject, &[service::RELAY], 7 * DAY);
-        let bytes = sign_ticket(&domain(), &signer(), &t).unwrap();
-        assert_eq!(accept(&domain(), &pk(), &[3; 32], &bytes, NOW).unwrap(), t);
-    }
+fn a_node_ticket_for_this_key_with_the_relay_is_accepted() {
+    let t = ticket(Subject::Node([3; 32]), &[service::RELAY], 7 * DAY);
+    let bytes = sign_ticket(&domain(), &signer(), &t).unwrap();
+    assert_eq!(accept(&domain(), &pk(), &[3; 32], &bytes, NOW).unwrap(), t);
+}
+
+#[test]
+fn a_member_ticket_for_the_same_key_bytes_is_refused_as_relays_refuse_it() {
+    let t = ticket(Subject::Member([3; 32]), &[service::RELAY], 7 * DAY);
+    let bytes = sign_ticket(&domain(), &signer(), &t).unwrap();
+    assert_eq!(
+        accept(&domain(), &pk(), &[3; 32], &bytes, NOW),
+        Err(TicketSourceError::Refused(TicketError::WrongSubject))
+    );
 }
 
 #[test]
 fn attacks_on_accept() {
-    let t = ticket(Subject::Member([3; 32]), &[service::RELAY], 7 * DAY);
+    let t = ticket(Subject::Node([3; 32]), &[service::RELAY], 7 * DAY);
     let bytes = sign_ticket(&domain(), &signer(), &t).unwrap();
     assert_eq!(
         accept(&domain(), &pk(), &[4; 32], &bytes, NOW),
@@ -72,7 +80,7 @@ fn attacks_on_accept() {
         Err(TicketSourceError::Refused(TicketError::BadSignature)),
         "another application's ticket"
     );
-    let push_only = ticket(Subject::Member([3; 32]), &[service::PUSH], 7 * DAY);
+    let push_only = ticket(Subject::Node([3; 32]), &[service::PUSH], 7 * DAY);
     let bytes = sign_ticket(&domain(), &signer(), &push_only).unwrap();
     assert_eq!(
         accept(&domain(), &pk(), &[3; 32], &bytes, NOW),
@@ -84,11 +92,11 @@ fn attacks_on_accept() {
 
 #[test]
 fn renewal_comes_after_three_quarters_and_a_day_before_expiry_at_the_latest() {
-    let week = ticket(Subject::Member([3; 32]), &[service::RELAY], 7 * DAY);
+    let week = ticket(Subject::Node([3; 32]), &[service::RELAY], 7 * DAY);
     assert_eq!(renew_at(&week), NOW + 5 * DAY + DAY / 4);
-    let month = ticket(Subject::Member([3; 32]), &[service::RELAY], 31 * DAY);
+    let month = ticket(Subject::Node([3; 32]), &[service::RELAY], 31 * DAY);
     assert_eq!(renew_at(&month), NOW + 23 * DAY + DAY / 4);
-    let hour = ticket(Subject::Member([3; 32]), &[service::RELAY], 60 * 60 * 1000);
+    let hour = ticket(Subject::Node([3; 32]), &[service::RELAY], 60 * 60 * 1000);
     assert_eq!(renew_at(&hour), NOW, "a short ticket renews at once");
 }
 
@@ -120,7 +128,7 @@ fn errors_name_only_the_kind() {
 proptest! {
     #[test]
     fn renewal_falls_inside_the_window(start in 0u64..1u64 << 50, window in 1u64..baton_ticket::MAX_TICKET_TTL_MS) {
-        let mut t = ticket(Subject::Member([3; 32]), &[service::RELAY], window);
+        let mut t = ticket(Subject::Node([3; 32]), &[service::RELAY], window);
         t.issued_at = start;
         t.not_before = start;
         t.expires_at = start + window;

@@ -1,4 +1,5 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use baton_fleet::{FLEET_VERSION, Fleet, Region, Server};
@@ -285,9 +286,19 @@ async fn links_on_one_network_report_a_direct_path() {
 
 fn tiered(ticket: &'static [u8]) -> baton_relay_local::Policy {
     Arc::new(move |_, token| match token {
-        None => Admit::Allow("free".into()),
         Some(t) if t == relay_token(ticket) => Admit::Allow("paid".into()),
-        Some(_) => Admit::Deny("ticket refused".into()),
+        _ => Admit::Allow("free".into()),
+    })
+}
+
+fn busy_while(flag: Arc<AtomicBool>, ticket: &'static [u8]) -> baton_relay_local::Policy {
+    let tiered = tiered(ticket);
+    Arc::new(move |key, token| {
+        if flag.load(Ordering::SeqCst) {
+            Admit::Deny("relay busy".into())
+        } else {
+            tiered(key, token)
+        }
     })
 }
 
@@ -334,7 +345,7 @@ async fn the_ticket_goes_to_fleet_relays_and_never_to_an_own_relay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_ticket_falls_back_to_the_free_tier() {
+async fn a_ticket_the_relay_does_not_pay_for_stays_presented_on_its_free_tier() {
     let relay = LocalRelay::spawn(tiered(b"the real one")).await;
     let (_, link) = bind(relay_only(
         vec![],
@@ -343,19 +354,18 @@ async fn a_refused_ticket_falls_back_to_the_free_tier() {
     ))
     .await;
     until("connected on the free tier", || {
-        let s = link.relay_status();
-        s.connected && s.ticket == TicketUse::Refused
+        link.relay_status().connected && !relay.admissions_of(&key_of(&link)).is_empty()
     })
     .await;
     let seen = relay.admissions_of(&key_of(&link));
-    assert!(matches!(seen[0].decision, Admit::Deny(_)));
-    assert_eq!(seen.last().unwrap().decision, Admit::Allow("free".into()));
-    assert!(seen.last().unwrap().token.is_none());
-    assert_eq!(
-        link.current_relay().as_ref(),
-        Some(relay.url()),
-        "no failover for a refusal"
+    assert!(
+        seen.iter()
+            .all(|a| a.decision == Admit::Allow("free".into())
+                && a.token.as_deref() == Some(relay_token(b"forged").as_str())),
+        "a relay admits a ticket it does not pay for on the free tier"
     );
+    assert_eq!(link.relay_status().ticket, TicketUse::Presented);
+    assert_eq!(link.current_relay().as_ref(), Some(relay.url()));
     link.set_relay_ticket(Some(b"the real one".to_vec()))
         .await
         .unwrap();
@@ -369,6 +379,121 @@ async fn a_refused_ticket_falls_back_to_the_free_tier() {
     .await;
     assert_eq!(link.relay_status().ticket, TicketUse::Presented);
     link.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_deny_keeps_the_ticket_and_the_next_admission_carries_it() {
+    const TICKET: &[u8] = b"paying";
+    let busy = Arc::new(AtomicBool::new(true));
+    let relay = LocalRelay::spawn(busy_while(busy.clone(), TICKET)).await;
+    let (_, link) = bind(relay_only(
+        vec![],
+        vec![relay.url().clone()],
+        Some(TICKET.to_vec()),
+    ))
+    .await;
+    until("denied as busy", || {
+        relay
+            .admissions_of(&key_of(&link))
+            .iter()
+            .any(|a| a.decision == Admit::Deny("relay busy".into()))
+    })
+    .await;
+    assert_eq!(link.relay_status().ticket, TicketUse::Presented);
+    busy.store(false, Ordering::SeqCst);
+    until("admitted as paid", || {
+        link.relay_status().connected
+            && relay
+                .admissions_of(&key_of(&link))
+                .last()
+                .is_some_and(|a| a.decision == Admit::Allow("paid".into()))
+    })
+    .await;
+    assert!(
+        relay
+            .admissions_of(&key_of(&link))
+            .iter()
+            .all(|a| a.token.as_deref() == Some(relay_token(TICKET).as_str())),
+        "every attempt carried the ticket"
+    );
+    assert_eq!(link.relay_status().ticket, TicketUse::Presented);
+    link.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_stays_busy_is_failed_over_with_the_ticket() {
+    const TICKET: &[u8] = b"paying";
+    let first = LocalRelay::spawn(busy_while(Arc::new(AtomicBool::new(true)), TICKET)).await;
+    let second = LocalRelay::spawn(tiered(TICKET)).await;
+    let (_, link) = bind(relay_only(
+        vec![],
+        vec![first.url().clone(), second.url().clone()],
+        Some(TICKET.to_vec()),
+    ))
+    .await;
+    until("on the second as paid", || {
+        let s = link.relay_status();
+        s.connected
+            && s.position == 1
+            && second
+                .admissions_of(&key_of(&link))
+                .last()
+                .is_some_and(|a| a.decision == Admit::Allow("paid".into()))
+    })
+    .await;
+    assert!(
+        first
+            .admissions_of(&key_of(&link))
+            .iter()
+            .all(|a| a.token.is_some())
+    );
+    assert_eq!(link.relay_status().ticket, TicketUse::Presented);
+    link.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failing_over_to_a_relay_already_dialed_for_a_peer_presents_the_ticket_there() {
+    const TICKET: &[u8] = b"paying";
+    let mut first = LocalRelay::spawn(tiered(TICKET)).await;
+    let second = LocalRelay::spawn(tiered(TICKET)).await;
+    let (_, peer) = bind(relay_only(vec![], vec![second.url().clone()], None)).await;
+    let (_, link) = bind(relay_only(
+        vec![],
+        vec![first.url().clone(), second.url().clone()],
+        Some(TICKET.to_vec()),
+    ))
+    .await;
+    until("both connected", || {
+        link.relay_status().connected && peer.relay_status().connected
+    })
+    .await;
+    introduce(&link, &peer);
+    echo(&link, &peer).await;
+    until("the link dialed the peer's relay without a ticket", || {
+        second
+            .admissions_of(&key_of(&link))
+            .iter()
+            .any(|a| a.token.is_none())
+    })
+    .await;
+    first.stop().await;
+    until("on the second with the ticket", || {
+        let s = link.relay_status();
+        s.connected
+            && s.position == 1
+            && second
+                .admissions_of(&key_of(&link))
+                .last()
+                .is_some_and(|a| {
+                    a.token.as_deref() == Some(relay_token(TICKET).as_str())
+                        && a.decision == Admit::Allow("paid".into())
+                })
+    })
+    .await;
+    introduce(&link, &peer);
+    echo(&link, &peer).await;
+    link.close().await;
+    peer.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -454,30 +579,42 @@ async fn the_first_relay_down_at_bind_sends_the_link_to_the_second() {
     link.close().await;
 }
 
-#[tokio::test]
-async fn a_link_bound_without_relays_refuses_a_plan() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_bound_without_relays_turns_them_on_with_a_plan() {
+    let relay = LocalRelay::spawn_open().await;
     let link = IrohLink::bind(
         &Identity::generate(),
-        Arc::new(PinnedKeys::default()),
+        everyone(),
         IrohConfig {
             bind: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+            open_timeout: Duration::from_secs(20),
             ..IrohConfig::default()
         },
     )
     .await
     .unwrap();
+    assert_eq!(link.relay_status().relay, None);
+    let sockets = link.bound_addrs();
     assert!(matches!(
-        link.set_relay_plan(RelayPlan {
-            own: vec![url("https://own.example.net")],
-            fleet: vec![],
-        })
-        .await,
+        link.set_relay_plan(RelayPlan::default()).await,
         Err(LinkError::InvalidHint)
     ));
-    assert!(link.set_relay_ticket(Some(vec![1])).await.is_ok());
-    assert!(link.relay_status().ticket_held);
-    assert_eq!(link.relay_status().relay, None);
+    link.set_relay_plan(RelayPlan {
+        own: vec![relay.url().clone()],
+        fleet: vec![],
+    })
+    .await
+    .unwrap();
+    assert_eq!(link.current_relay().as_ref(), Some(relay.url()));
+    assert_eq!(link.bound_addrs(), sockets, "the same sockets");
+    until("connected to the relay", || link.relay_status().connected).await;
+    let (_, peer) = bind(relay_only(vec![relay.url().clone()], vec![], None)).await;
+    until("peer connected", || peer.relay_status().connected).await;
+    introduce(&link, &peer);
+    echo(&peer, &link).await;
+    assert_eq!(peer.path(&link.local()), Some(PathKind::Relay));
     link.close().await;
+    peer.close().await;
 }
 
 #[tokio::test]
@@ -500,8 +637,7 @@ async fn a_renewed_ticket_reaches_the_relay_with_its_new_bytes() {
     const NEW: &[u8] = b"ticket two";
     let relay = LocalRelay::spawn(Arc::new(|_, token| match token {
         Some(t) if t == relay_token(OLD) || t == relay_token(NEW) => Admit::Allow("paid".into()),
-        Some(_) => Admit::Deny("refused".into()),
-        None => Admit::Allow("free".into()),
+        _ => Admit::Allow("free".into()),
     }))
     .await;
     let (_, link) = bind(relay_only(

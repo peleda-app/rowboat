@@ -4,8 +4,9 @@
 //! Relays: the configuration's `relays` are the group's own (its server's), first and free; a
 //! verified fleet document ([`IrohEndpoints::with_fleet`]) adds Peleda's relays in the order of
 //! [`RelayPlan::from_fleet`] for the group set through [`Relays::set_group`]. Every endpoint bound
-//! by one factory shares that plan and the relay ticket, and its hint carries the relay it uses
-//! now, so invites and peers reach it through that relay.
+//! by one factory shares that plan and the relay ticket, and its hint ([`Relays::hint`]) carries
+//! the relay it uses now, so invites and peers reach it through that relay. A fleet document
+//! older than the one applied, or than the floor the caller persisted, is refused.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
@@ -32,15 +33,32 @@ pub const MAX_LATENCIES: usize = 32;
 pub struct FleetRelays {
     /// The domain the fleet document was verified under (Peleda's is `rowboat_edge::domain()`).
     pub domain: Domain,
-    /// The fleet, verified by the caller with `baton_fleet::verify_fleet` or a `FleetState`.
+    /// The fleet, verified by the caller with `baton_fleet::FleetState::accept` (whose floor the
+    /// caller persists). The factory also refuses a serial below the one it applied or below
+    /// [`IrohEndpoints::fleet_floor`].
     pub fleet: Fleet,
     /// Measured round trips `(region id, milliseconds)`, at most [`MAX_LATENCIES`] kept; regions
     /// without one come after the measured ones (see [`measure_latencies`]).
     pub latencies: Vec<(String, u32)>,
 }
 
+/// Why a fleet was not applied. Carries no content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SetFleetError {
+    /// Its serial is below the applied one or the floor: a replayed older document.
+    #[error("fleet rollback")]
+    Rollback,
+    /// Its serial equals the applied one but its content differs.
+    #[error("fleet conflict")]
+    Conflict,
+    /// The fleet was applied, but at least one bound endpoint could not take the new plan.
+    #[error(transparent)]
+    Endpoint(#[from] EndpointError),
+}
+
 struct Hub {
     fleet: Option<FleetRelays>,
+    floor: u64,
     group: Vec<u8>,
     ticket: Option<(PublicKey, Vec<u8>)>,
     links: Vec<Weak<IrohLink>>,
@@ -72,6 +90,7 @@ impl IrohEndpoints {
             advertise: Vec::new(),
             hub: Arc::new(Mutex::new(Hub {
                 fleet: None,
+                floor: 0,
                 group: Vec::new(),
                 ticket: None,
                 links: Vec::new(),
@@ -97,21 +116,58 @@ impl IrohEndpoints {
         self
     }
 
-    /// Adds a verified fleet: its relays follow the configuration's own relays, ordered by the
-    /// latencies and by rendezvous hashing of the group. Applies to endpoints bound later; use
-    /// [`IrohEndpoints::set_fleet`] for ones already bound.
-    pub fn with_fleet(self, mut fleet: FleetRelays) -> Self {
-        fleet.latencies.truncate(MAX_LATENCIES);
-        self.hub.lock().expect("hub lock").fleet = Some(fleet);
+    /// Refuses every fleet whose serial is below `floor`: the highest serial the caller accepted
+    /// before (persisted across restarts), so a replayed older document is refused from the first
+    /// one on.
+    pub fn fleet_floor(self, floor: u64) -> Self {
+        {
+            let mut hub = self.hub.lock().expect("hub lock");
+            hub.floor = hub.floor.max(floor);
+        }
         self
     }
 
-    /// Replaces the fleet (a newer verified document or new latencies) for every bound endpoint
-    /// and later ones.
-    pub async fn set_fleet(&self, mut fleet: FleetRelays) -> Result<(), EndpointError> {
+    /// Adds a verified fleet: its relays follow the configuration's own relays, ordered by the
+    /// latencies and by rendezvous hashing of the group. Applies to endpoints bound later; use
+    /// [`IrohEndpoints::set_fleet`] for ones already bound. Refused like `set_fleet` refuses.
+    pub fn with_fleet(self, fleet: FleetRelays) -> Result<Self, SetFleetError> {
+        self.hold(fleet)?;
+        Ok(self)
+    }
+
+    /// Replaces the fleet (a newer verified document, or the same document with new latencies)
+    /// for every bound endpoint and later ones. A serial below the applied one or the floor is
+    /// [`SetFleetError::Rollback`], the applied serial with other content
+    /// [`SetFleetError::Conflict`]; nothing changes then. Every live endpoint gets the new plan,
+    /// also when one of them fails ([`SetFleetError::Endpoint`]).
+    pub async fn set_fleet(&self, fleet: FleetRelays) -> Result<(), SetFleetError> {
+        self.hold(fleet)?;
+        Ok(self.replan().await?)
+    }
+
+    /// The serial of the fleet applied now (0 without one), for the caller to persist as the next
+    /// start's [`IrohEndpoints::fleet_floor`].
+    pub fn fleet_serial(&self) -> u64 {
+        let hub = self.hub.lock().expect("hub lock");
+        hub.fleet.as_ref().map_or(0, |f| f.fleet.serial)
+    }
+
+    fn hold(&self, mut fleet: FleetRelays) -> Result<(), SetFleetError> {
         fleet.latencies.truncate(MAX_LATENCIES);
-        self.hub.lock().expect("hub lock").fleet = Some(fleet);
-        self.replan().await
+        let mut hub = self.hub.lock().expect("hub lock");
+        let applied = hub.fleet.as_ref().map(|f| &f.fleet);
+        let held = applied.map_or(0, |f| f.serial);
+        if fleet.fleet.serial < held.max(hub.floor) {
+            return Err(SetFleetError::Rollback);
+        }
+        if let Some(a) = applied
+            && a.serial == fleet.fleet.serial
+            && (*a != fleet.fleet || hub.fleet.as_ref().map(|f| &f.domain) != Some(&fleet.domain))
+        {
+            return Err(SetFleetError::Conflict);
+        }
+        hub.fleet = Some(fleet);
+        Ok(())
     }
 
     /// The relay plan endpoints get now: own relays, then the fleet's for the current group.
@@ -131,14 +187,17 @@ impl IrohEndpoints {
         if plan.is_empty() {
             return Ok(());
         }
+        let mut result = Ok(());
         for link in self.live() {
-            if link.current_relay().is_some() {
-                link.set_relay_plan(plan.clone())
-                    .await
-                    .map_err(|_| EndpointError::Unavailable)?;
+            if link.set_relay_plan(plan.clone()).await.is_err() {
+                result = Err(EndpointError::Unavailable);
             }
         }
-        Ok(())
+        result
+    }
+
+    fn current_hint(&self, link: &IrohLink) -> PeerHint {
+        hint(&link.bound_addrs(), &self.advertise, link.current_relay())
     }
 }
 
@@ -231,7 +290,7 @@ impl Endpoints for IrohEndpoints {
                 .await
                 .map_err(|_| EndpointError::Unavailable)?,
         );
-        let hint = hint(&link.bound_addrs(), &self.advertise, link.current_relay());
+        let hint = self.current_hint(&link);
         self.hub
             .lock()
             .expect("hub lock")
@@ -268,7 +327,6 @@ impl Relays for IrohEndpoints {
             ticket: match s.ticket {
                 baton_link_iroh::TicketUse::None => TicketUse::None,
                 baton_link_iroh::TicketUse::Presented => TicketUse::Presented,
-                baton_link_iroh::TicketUse::Refused => TicketUse::Refused,
             },
         }
     }
@@ -285,19 +343,31 @@ impl Relays for IrohEndpoints {
         seen
     }
 
+    fn hint(&self, key: &PublicKey) -> Option<PeerHint> {
+        self.live()
+            .into_iter()
+            .find(|l| baton_link::Link::local(&**l) == *key)
+            .map(|l| self.current_hint(&l))
+    }
+
     async fn set_ticket(
         &self,
         subject: &PublicKey,
         ticket: Option<Vec<u8>>,
     ) -> Result<(), EndpointError> {
         self.hub.lock().expect("hub lock").ticket = ticket.clone().map(|t| (*subject, t));
+        let mut result = Ok(());
         for link in self.live() {
             let mine = baton_link::Link::local(&*link) == *subject;
-            link.set_relay_ticket(if mine { ticket.clone() } else { None })
+            if link
+                .set_relay_ticket(if mine { ticket.clone() } else { None })
                 .await
-                .map_err(|_| EndpointError::Unavailable)?;
+                .is_err()
+            {
+                result = Err(EndpointError::Unavailable);
+            }
         }
-        Ok(())
+        result
     }
 
     async fn set_group(&self, group: &[u8]) -> Result<(), EndpointError> {

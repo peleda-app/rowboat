@@ -154,19 +154,17 @@ fn checking(signer: [u8; 32], clock: ManualClock) -> Policy {
             return Admit::Allow("free".into());
         };
         let Ok(bytes) = data_encoding::BASE64URL_NOPAD.decode(token.as_bytes()) else {
-            return Admit::Deny("malformed".into());
+            return Admit::Allow("free".into());
         };
         let verifier = Verifier::new(&rowboat_edge::domain(), &signer).unwrap();
         let now = u64::try_from(clock.now_ms()).unwrap();
-        for subject in [Subject::Member(*key), Subject::Node(*key)] {
-            if verifier
-                .check(&bytes, &subject, service::RELAY, now)
-                .is_ok()
-            {
-                return Admit::Allow("paid".into());
-            }
+        if verifier
+            .check(&bytes, &Subject::Node(*key), service::RELAY, now)
+            .is_ok()
+        {
+            return Admit::Allow("paid".into());
         }
-        Admit::Deny("ticket refused".into())
+        Admit::Allow("free".into())
     })
 }
 
@@ -304,4 +302,55 @@ async fn a_node_keeps_presents_and_renews_its_relay_ticket_and_falls_back_when_i
     .await;
     a.node.shutdown().await;
     b.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ticket_the_node_refuses_is_reported_and_never_presented() {
+    let manual = ManualClock::at(START);
+    let clock: Arc<dyn Clock> = Arc::new(manual.clone());
+    let pinned = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+    let impostor = {
+        let m = manual.clone();
+        Arc::new(MemoryTickets::new(
+            rowboat_edge::domain(),
+            SigningKey::from_bytes(&[9; 32]),
+            Arc::new(move || u64::try_from(m.now_ms()).unwrap()),
+            4 * DAY as u64,
+        ))
+    };
+    let relay = LocalRelay::spawn(checking(pinned, manual.clone())).await;
+    let net = network(vec![], vec![relay.url().clone()]);
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let fakes = rowboat_node::testing::FakeProviders::new();
+    let keystore = rowboat_keystore_memory::MemoryKeystore::new();
+    let node = reopen_with_tickets(
+        &dir,
+        &fakes,
+        &keystore,
+        clock.clone(),
+        net.clone(),
+        RelayTickets {
+            source: impostor.clone(),
+            signer: pinned,
+        },
+    )
+    .await
+    .unwrap();
+    let id = node.api().node_info().await.unwrap().node_id;
+    until("no entitlement yet", async || {
+        node.api().link_status().await.unwrap().ticket == RelayTicket::NoEntitlement
+    })
+    .await;
+    impostor.entitle(key_of(&id));
+    manual.advance(rowboat_relay::RETRY_MAX_MS as i64 + 1);
+    until("refused by the node's own check", async || {
+        node.api().link_status().await.unwrap().ticket == RelayTicket::Refused
+    })
+    .await;
+    assert!(impostor.issued() >= 1);
+    assert!(
+        relay.admissions().iter().all(|x| x.token.is_none()),
+        "a ticket the node refuses never reaches a relay"
+    );
+    node.shutdown().await;
 }

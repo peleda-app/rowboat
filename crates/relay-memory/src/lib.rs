@@ -17,7 +17,7 @@ pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// A ticket source holding the signing key.
 ///
 /// Guarantees: every ticket is signed under the given domain, bound to the asking key as a
-/// [`Subject::Member`], grants the relay at [`MemoryTickets::RATE`] bytes per second, and runs
+/// [`Subject::Node`], grants the relay at [`MemoryTickets::RATE`] bytes per second, and runs
 /// from the clock's now for the configured lifetime (capped at the format's 31 days); ids rise by
 /// one per ticket; [`MemoryTickets::unavailable`] makes every call fail as a down source would.
 pub struct MemoryTickets {
@@ -106,7 +106,7 @@ impl TicketSource for MemoryTickets {
             version: TICKET_VERSION,
             id,
             holder: [0x48; 16],
-            subject: Subject::Member(*subject),
+            subject: Subject::Node(*subject),
             plan: "memory".into(),
             grants: vec![Grant {
                 service: service::RELAY,

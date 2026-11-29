@@ -59,10 +59,9 @@ pub enum TicketUse {
     /// No ticket, or the current relay is the group's own relay, which is never shown one.
     #[default]
     None,
-    /// Presented to the current relay.
+    /// Presented to the current relay. A relay that does not pay for a ticket admits the endpoint
+    /// on its free tier without saying so, so the node checks a ticket before it sets it.
     Presented,
-    /// The current relay refused it; the endpoint is on the relay's free tier.
-    Refused,
 }
 
 /// The state of the relay the factory's endpoints keep their home connection to.
@@ -82,9 +81,11 @@ pub struct RelayState {
 
 /// The relay side of an endpoint factory: what the node sees and steers about relays.
 ///
-/// Guarantees (checked by [`testing::relays`]): `status` and `path` answer at once and never
-/// fail; `set_ticket` and `set_group` apply to every endpoint the factory has bound and to every
-/// later one, are idempotent, and leave the endpoints usable when they fail.
+/// Guarantees (checked by [`testing::relays`]): `status`, `path` and `hint` answer at once and
+/// never fail; `hint` follows the endpoint (its relay after a failover, its sockets after a
+/// rebind); `set_ticket` and `set_group` apply to every endpoint the factory has bound and to
+/// every later one, are idempotent, try every endpoint even when one fails, and leave the
+/// endpoints usable when they fail.
 #[async_trait]
 pub trait Relays: Send + Sync {
     /// The state of the home relay of the factory's longest-lived endpoint.
@@ -93,6 +94,11 @@ pub trait Relays: Send + Sync {
     /// How traffic to `peer` flows on any of the factory's endpoints: `Direct` when one has a
     /// direct path, `Relay` when only relayed paths exist, `None` without a live connection.
     fn path(&self, peer: &PublicKey) -> Option<TrafficPath>;
+
+    /// Where peers reach the live endpoint whose key is `key` now: the [`Endpoint::hint`] it was
+    /// bound with, updated for the relay it moved to and the sockets it holds. `None` when the
+    /// factory holds no live endpoint for `key`.
+    fn hint(&self, key: &PublicKey) -> Option<PeerHint>;
 
     /// Sets the relay ticket of the endpoint whose key is `subject` (the node's link), or clears
     /// it with `None`. Only that endpoint presents it, and only to fleet relays (never to the

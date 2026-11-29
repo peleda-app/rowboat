@@ -5319,6 +5319,7 @@ dependencies = [
  "baton-ticket",
  "futures",
  "rowboat-endpoint",
+ "thiserror 2.0.21",
  "tokio",
 ]
 

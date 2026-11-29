@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use baton_ticket::Domain;
+use baton_ticket::{Domain, Subject};
 
 use crate::{TicketSource, TicketSourceError, accept};
 
@@ -29,7 +29,8 @@ pub struct Setup {
     pub now: u64,
 }
 
-/// Runs the suite: tickets pass [`accept`] for the asking key and only for it, a stranger gets
+/// Runs the suite: tickets are bound to `Subject::Node` of the asking key and pass [`accept`] for
+/// it and only for it, a stranger gets
 /// `NoEntitlement`, 32 concurrent callers all get valid tickets, and every ticket is bound to the
 /// key that asked even when two keys ask at once.
 pub async fn ticket_source(source: &Arc<dyn TicketSource>, setup: &Setup) {
@@ -42,7 +43,7 @@ pub async fn ticket_source(source: &Arc<dyn TicketSource>, setup: &Setup) {
         setup.now,
     )
     .expect("the ticket passes accept");
-    assert_eq!(t.subject.key(), &setup.entitled);
+    assert_eq!(t.subject, Subject::Node(setup.entitled));
     assert!(
         accept(
             &setup.domain,
@@ -70,8 +71,9 @@ pub async fn ticket_source(source: &Arc<dyn TicketSource>, setup: &Setup) {
     for (key, result) in futures::future::join_all(calls).await {
         if key == setup.entitled {
             let bytes = result.expect("a ticket under load");
-            accept(&setup.domain, &setup.signer, &key, &bytes, setup.now)
+            let t = accept(&setup.domain, &setup.signer, &key, &bytes, setup.now)
                 .expect("valid under load");
+            assert_eq!(t.subject, Subject::Node(key));
         } else {
             assert_eq!(result, Err(TicketSourceError::NoEntitlement));
         }

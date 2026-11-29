@@ -92,11 +92,10 @@ pub enum TicketUse {
     /// The link holds no ticket, or its current relay is an own relay that is never shown one.
     #[default]
     None,
-    /// The ticket is presented to the current relay.
+    /// The ticket is presented to the current relay. Whether the relay pays for it is the relay's
+    /// call: a relay admits a ticket it does not accept on its free tier and says nothing, so the
+    /// holder checks the ticket itself before setting it.
     Presented,
-    /// The current relay refused the ticket; the link is connected on the free tier without it
-    /// until a new ticket is set.
-    Refused,
 }
 
 /// The state of a link's home relay.
@@ -130,7 +129,6 @@ pub(crate) struct State {
     pub order: Vec<PlannedRelay>,
     pub index: usize,
     pub ticket: Option<Vec<u8>>,
-    pub refused: bool,
     pub installed: Option<(RelayUrl, Option<String>)>,
 }
 
@@ -141,7 +139,7 @@ impl State {
 
     pub fn token(&self) -> Option<String> {
         match (self.current(), &self.ticket) {
-            (Some(p), Some(t)) if p.fleet && !self.refused => Some(relay_token(t)),
+            (Some(p), Some(t)) if p.fleet => Some(relay_token(t)),
             _ => None,
         }
     }
@@ -161,7 +159,6 @@ pub(crate) fn relay_config(
 
 pub(crate) struct Probe {
     pub connected: bool,
-    pub denied: bool,
     pub present: bool,
 }
 
@@ -169,7 +166,6 @@ pub(crate) fn probe(endpoint: &Endpoint, url: &RelayUrl) -> Probe {
     let Ok(u) = config::relay_url(url) else {
         return Probe {
             connected: false,
-            denied: false,
             present: false,
         };
     };
@@ -177,12 +173,10 @@ pub(crate) fn probe(endpoint: &Endpoint, url: &RelayUrl) -> Probe {
     match statuses.iter().find(|s| s.url() == &u) {
         Some(s) => Probe {
             connected: s.is_connected(),
-            denied: s.auth_denied_reason().is_some(),
             present: true,
         },
         None => Probe {
             connected: false,
-            denied: false,
             present: false,
         },
     }

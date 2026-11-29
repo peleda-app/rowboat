@@ -10,7 +10,7 @@
 pub mod testing;
 
 use async_trait::async_trait;
-use baton_ticket::{Domain, Ticket, TicketError, service};
+use baton_ticket::{Domain, Subject, Ticket, TicketError, service};
 
 /// The earliest a renewal starts before expiry, whatever the window: one day.
 pub const RENEW_LEAD_MS: u64 = 24 * 60 * 60 * 1000;
@@ -42,19 +42,22 @@ pub enum TicketSourceError {
 ///
 /// Guarantees (checked by [`testing::ticket_source`]): a ticket returned for `subject` passes
 /// [`accept`] for that subject at the time it is returned (signed by the source's signer, bound to
-/// exactly that key as a member or node, granting the relay, its window open); a subject without an
+/// exactly that key as `Subject::Node`, granting the relay, its window open); a subject without an
 /// entitlement gets [`TicketSourceError::NoEntitlement`]; calls are safe from many tasks at once
 /// and never block on each other beyond the source's own latency.
 #[async_trait]
 pub trait TicketSource: Send + Sync {
-    /// A fresh relay ticket for the node whose link key is `subject`, as transported bytes.
+    /// A fresh relay ticket for the node whose link key is `subject`, as transported bytes. It must
+    /// be bound to `Subject::Node(subject)`: relays admit a node's ticket only for the key its
+    /// relay handshake proved, and a `Subject::Member` ticket is served at the free rate.
     async fn ticket(&self, subject: &[u8; 32]) -> Result<Vec<u8>, TicketSourceError>;
 }
 
 /// Accepts a relay ticket for the key `subject` at `now` only if every check passes: it verifies
 /// under `signer` in `domain` (signature, shape, window, see `baton_ticket::verify_ticket`), it is
-/// bound to `subject` (as a member or a node key), and it grants [`service::RELAY`]. The checks run
-/// before the caller keeps or presents anything.
+/// bound to `Subject::Node(subject)` (a member-bound ticket for the same key bytes is refused, as
+/// relays refuse it), and it grants [`service::RELAY`]. The checks run before the caller keeps or
+/// presents anything.
 pub fn accept(
     domain: &Domain,
     signer: &[u8; 32],
@@ -64,7 +67,7 @@ pub fn accept(
 ) -> Result<Ticket, TicketSourceError> {
     let ticket = baton_ticket::verify_ticket(domain, bytes, signer, now)
         .map_err(TicketSourceError::Refused)?;
-    if ticket.subject.key() != subject {
+    if ticket.subject != Subject::Node(*subject) {
         return Err(TicketSourceError::Refused(TicketError::WrongSubject));
     }
     if ticket.grant(service::RELAY).is_none() {

@@ -280,7 +280,10 @@ pub enum RelayTicket {
     },
     /// The held ticket expired and renewal has not succeeded yet.
     Expired,
-    /// The relay refused the ticket; the node is on the free tier until a new one arrives.
+    /// The ticket source gave a ticket this node refuses (another signer, key or domain, a closed
+    /// window, no relay grant) and no valid one is held: the node is on the free tier and asks
+    /// again with backoff. Relays never say whether they pay for a ticket, so this is the node's
+    /// own check, the same one relays run.
     Refused,
 }
 

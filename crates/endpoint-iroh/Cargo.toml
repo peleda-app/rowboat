@@ -21,6 +21,7 @@ baton-link-iroh.workspace = true
 baton-fleet.workspace = true
 baton-ticket.workspace = true
 async-trait.workspace = true
+thiserror.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["net", "time"] }
 

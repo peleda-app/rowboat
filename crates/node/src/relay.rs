@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use rowboat_api::{LinkStatus, PeerLink, PeerPath, RelayKind, RelayTicket};
-use rowboat_endpoint::{Relays, TicketUse, TrafficPath};
+use rowboat_endpoint::{Relays, TrafficPath};
 use rowboat_relay::{TicketSource, TicketSourceError, accept, renew_at, retry_after};
 use tokio::sync::watch;
 
@@ -37,6 +37,7 @@ enum Held {
         expires_at: u64,
     },
     Expired,
+    Refused,
 }
 
 /// The node's relay side: the configured ticket source and what it last gave.
@@ -114,7 +115,15 @@ async fn step(
             let _ = relays.set_ticket(subject, None).await;
             (at + rowboat_relay::RETRY_MAX_MS, 0)
         }
-        Err(_) => (at + retry_after(failures, at, expires), failures + 1),
+        Err(TicketSourceError::Refused(_)) => {
+            if expires.is_none() {
+                core.relay.set(Held::Refused);
+            }
+            (at + retry_after(failures, at, expires), failures + 1)
+        }
+        Err(TicketSourceError::Unavailable) => {
+            (at + retry_after(failures, at, expires), failures + 1)
+        }
     }
 }
 
@@ -149,18 +158,37 @@ pub(crate) async fn keep_ticket(
     }
 }
 
+/// How often the node looks whether its link moved (relay failover, a rebind): about the relay
+/// failover delay, so peers learn the new place within one more.
+pub(crate) const HINT_EVERY: Duration = Duration::from_secs(15);
+
+/// Re-announces the link's hint to the group whenever it changes, every `tick`.
+pub(crate) async fn follow_hint(
+    group: Arc<crate::group::NodeGroup>,
+    tick: Duration,
+    mut stop: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(tick) => {}
+            _ = stop.wait_for(|s| *s) => return,
+        }
+        group.refresh_hint().await;
+    }
+}
+
 /// What [`rowboat_api::NodeApi::link_status`] answers.
 pub(crate) fn status(core: &Core) -> LinkStatus {
     let relays = core.group.relays();
     let state = relays.as_ref().map(|r| r.status()).unwrap_or_default();
-    let ticket = match (core.relay.held(), state.ticket) {
-        (Held::Valid { .. }, TicketUse::Refused) => RelayTicket::Refused,
-        (Held::Valid { expires_at }, _) => RelayTicket::Valid {
+    let ticket = match core.relay.held() {
+        Held::Valid { expires_at } => RelayTicket::Valid {
             expires_at: i64::try_from(expires_at).unwrap_or(i64::MAX),
         },
-        (Held::NoEntitlement, _) => RelayTicket::NoEntitlement,
-        (Held::Expired, _) => RelayTicket::Expired,
-        (Held::None, _) => RelayTicket::None,
+        Held::NoEntitlement => RelayTicket::NoEntitlement,
+        Held::Expired => RelayTicket::Expired,
+        Held::Refused => RelayTicket::Refused,
+        Held::None => RelayTicket::None,
     };
     let peers = core
         .group

@@ -133,7 +133,7 @@ pub async fn endpoints(factory: &dyn Endpoints) {
 }
 
 /// The suite for a factory with relays ([`Endpoints::relays`] is `Some`): `status` and `path`
-/// answer at once, a round trip between two of its endpoints leaves a path to the peer, setting
+/// answer at once, `hint` gives a bound endpoint's hint and nothing for an unknown key, a round trip between two of its endpoints leaves a path to the peer, setting
 /// and clearing a ticket and setting a group are idempotent and keep the endpoints usable, and a
 /// ticket stays held while other endpoints are bound (`ticket_held`).
 pub async fn relays(factory: &dyn Endpoints) {
@@ -150,6 +150,9 @@ pub async fn relays(factory: &dyn Endpoints) {
         .unwrap();
     let _ = relays.status();
     assert_eq!(relays.path(&Identity::generate().public()), None);
+    assert_eq!(relays.hint(&Identity::generate().public()), None);
+    assert_eq!(relays.hint(&a_id.public()), Some(a.hint.clone()));
+    assert_eq!(relays.hint(&b_id.public()), Some(b.hint.clone()));
 
     a.link.add_hint(&b.link.local(), b.hint.clone()).unwrap();
     b.link.add_hint(&a.link.local(), a.hint.clone()).unwrap();
@@ -194,7 +197,8 @@ pub async fn relays(factory: &dyn Endpoints) {
     assert!(!relays.status().ticket_held);
     assert_eq!(relays.status().ticket, crate::TicketUse::None);
 
-    a.link.add_hint(&b.link.local(), b.hint.clone()).unwrap();
+    let b_now = relays.hint(&b_id.public()).expect("b's hint");
+    a.link.add_hint(&b.link.local(), b_now).unwrap();
     let served = echo_once(&b, &Protocol::new("relays-after").unwrap()).await;
     round_trip(&a, &b, &Protocol::new("relays-after").unwrap()).await;
     within("served after changes", served).await.unwrap();
@@ -202,4 +206,9 @@ pub async fn relays(factory: &dyn Endpoints) {
     for e in [a, b, c] {
         e.link.close().await;
     }
+    assert_eq!(
+        relays.hint(&a_id.public()),
+        None,
+        "a closed endpoint has no hint"
+    );
 }

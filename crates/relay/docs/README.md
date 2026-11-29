@@ -8,7 +8,7 @@ A node presents a relay ticket (a `baton-ticket` ticket under Peleda's domain, `
 
 - `TicketSource::ticket(subject) -> Result<Vec<u8>, TicketSourceError>`: a fresh ticket for the node whose link key is `subject`.
 - `TicketSourceError`: `NoEntitlement` (no subscription; retry only after the person subscribes), `Unavailable` (retry later), `Refused(TicketError)` (the node refused what came back).
-- `accept(domain, signer, subject, bytes, now) -> Result<Ticket, TicketSourceError>`: the check a node runs before keeping or presenting a ticket: `baton_ticket::verify_ticket` under the pinned signer and domain (signature, shape, window), bound to exactly `subject` as a member or node key, granting `service::RELAY`.
+- `accept(domain, signer, subject, bytes, now) -> Result<Ticket, TicketSourceError>`: the check a node runs before keeping or presenting a ticket: `baton_ticket::verify_ticket` under the pinned signer and domain (signature, shape, window), bound to exactly `Subject::Node(subject)` (the only subject relays pay for; a member ticket for the same key bytes is refused), granting `service::RELAY`.
 - `renew_at(ticket)`: after three quarters of the window and no later than a day before expiry (never before the window starts): a 7-day ticket renews after 5¼ days.
 - `retry_after(failures, now, expires_at)`: one minute doubling to one hour, and never past half the time a held ticket has left (at least 15 s), so the last attempts come before it runs out.
 
