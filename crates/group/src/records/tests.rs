@@ -648,3 +648,33 @@ proptest::proptest! {
         fuzz_takeover(&bytes);
     }
 }
+
+#[tokio::test]
+async fn remote_content_consent_comes_from_counting_devices_never_from_a_server() {
+    let w = world().await;
+    let body = b"senders";
+    let by_server = record(
+        &w.a,
+        &w.server.identity,
+        RecordKey::RemoteContent,
+        1,
+        Some(body),
+    );
+    assert_eq!(by_server.check(&w.a), Err(RecordError::NotAllowed));
+    let mut set = RecordSet::new();
+    assert_eq!(set.merge(by_server, &w.a), Err(RecordError::NotAllowed));
+    let by_phone = record(
+        &w.a,
+        &w.phone.identity,
+        RecordKey::RemoteContent,
+        1,
+        Some(body),
+    );
+    assert_eq!(set.merge(by_phone, &w.a), Ok(Merged::Taken));
+    assert!(set.get(&RecordKey::RemoteContent, &w.a).is_some());
+    w.a.revoke(&w.phone.identity.public()).await.unwrap();
+    assert!(
+        set.get(&RecordKey::RemoteContent, &w.a).is_none(),
+        "a revoked device's consent is never applied"
+    );
+}

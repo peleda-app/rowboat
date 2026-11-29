@@ -132,7 +132,7 @@ impl Node {
             crate::aliases::forwarders(&core),
             crate::proposals::Proposer::new(core.local.control.clone(), core.tenant.clone())
                 .map(Arc::new),
-            core.profile.content_workers(),
+            core.original.permits.clone(),
         ));
         let observer = Arc::new(Observer {
             hub: core.hub.clone(),

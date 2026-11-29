@@ -31,6 +31,8 @@ rowboat-endpoint.workspace = true
 rowboat-endpoint-iroh.workspace = true
 rinse-mail.workspace = true
 rinse-mail-direct.workspace = true
+rinse-mail-process.workspace = true
+rinse-sandbox.workspace = true
 baton-identity.workspace = true
 baton-lease.workspace = true
 baton-link.workspace = true
@@ -57,6 +59,12 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "macros", "rt-multi-thread", "io-std", "io-util", "fs"] }
 toml.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rinse-sandbox-macos.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rinse-sandbox-linux.workspace = true
 
 [dev-dependencies]
 baton-core = { workspace = true, features = ["tokio-clock"] }

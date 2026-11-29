@@ -20,6 +20,7 @@ rowboat-aliases.workspace = true
 rowboat-discover.workspace = true
 rowboat-keystore.workspace = true
 rowboat-rules.workspace = true
+rowboat-remote.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 data-encoding.workspace = true

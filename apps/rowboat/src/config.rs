@@ -77,6 +77,21 @@ pub struct Config {
     /// configuration.
     #[serde(default)]
     pub notify: NotifyConfig,
+    /// The content pipeline every untrusted part goes through.
+    #[serde(default)]
+    pub content: ContentConfig,
+}
+
+/// The content pipeline: rinse's sandboxed workers unless `in_process` asks otherwise.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ContentConfig {
+    /// The `rinse-worker-host` executable, an absolute path; next to `rowboat` by default.
+    #[serde(default)]
+    pub worker: Option<PathBuf>,
+    /// Parse in the server's own process without a sandbox; for development only.
+    #[serde(default)]
+    pub in_process: bool,
 }
 
 /// The push services of the tenants' nodes; delivery straight over the link to online devices
@@ -550,6 +565,16 @@ impl Config {
                 return Err(invalid(format!("{name} must be an absolute path")));
             }
         }
+        if let Some(w) = &self.content.worker {
+            if !w.is_absolute() {
+                return Err(invalid("content.worker must be an absolute path"));
+            }
+            if self.content.in_process {
+                return Err(invalid(
+                    "content.worker and content.in_process exclude each other",
+                ));
+            }
+        }
         let cache = self.cache();
         if !cache.is_absolute() {
             return Err(invalid("cache_dir must be an absolute path"));
@@ -713,6 +738,26 @@ mod tests {
 
     fn with(extra: &str) -> Result<Config, ConfigError> {
         Config::parse(&format!("{MINIMAL}{extra}"))
+    }
+
+    #[test]
+    fn the_content_pipeline_is_sandboxed_unless_named_otherwise() {
+        assert_eq!(with("").unwrap().content, ContentConfig::default());
+        assert!(!with("").unwrap().content.in_process);
+        let named = with("[content]\nworker = \"/opt/rinse/rinse-worker-host\"\n").unwrap();
+        assert_eq!(
+            named.content.worker.as_deref(),
+            Some(Path::new("/opt/rinse/rinse-worker-host"))
+        );
+        assert!(with("[content]\nworker = \"rinse-worker-host\"\n").is_err());
+        assert!(with("[content]\nworker = \"/opt/w\"\nin_process = true\n").is_err());
+        assert!(
+            with("[content]\nin_process = true\n")
+                .unwrap()
+                .content
+                .in_process
+        );
+        assert!(with("[content]\nsandbox = false\n").is_err());
     }
 
     #[test]

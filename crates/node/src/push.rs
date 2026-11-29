@@ -150,6 +150,15 @@ impl Notifier {
             .unwrap_or_default()
     }
 
+    /// The remote content consent as the records hold it now; nobody without a usable record.
+    pub(crate) fn remote_senders(&self, m: &Membership) -> rowboat_api::RemoteSenders {
+        self.read()
+            .get(&RecordKey::RemoteContent, m)
+            .and_then(|r| r.body.as_deref())
+            .and_then(|b| rowboat_api::RemoteSenders::decode(b).ok())
+            .unwrap_or_default()
+    }
+
     /// The group's takeover delay as the records hold it now; `None` without a usable record.
     pub(crate) fn takeover(&self, m: &Membership) -> Option<Duration> {
         self.read()
@@ -170,7 +179,10 @@ impl Notifier {
                     .as_deref()
                     .and_then(|b| Registration::decode(b).ok())
                     .map(|reg| (*device, reg)),
-                RecordKey::NotifyRules | RecordKey::TakeoverDelay | RecordKey::Wipe(_) => None,
+                RecordKey::NotifyRules
+                | RecordKey::TakeoverDelay
+                | RecordKey::RemoteContent
+                | RecordKey::Wipe(_) => None,
             })
             .collect()
     }
@@ -205,6 +217,7 @@ fn record_name(key: &RecordKey) -> RecordName {
     let leaf = match key {
         RecordKey::NotifyRules => "rules".to_owned(),
         RecordKey::TakeoverDelay => "takeover".to_owned(),
+        RecordKey::RemoteContent => "remote".to_owned(),
         RecordKey::PushRegistration(d) => format!("push-{}", d.node_id()),
         RecordKey::Wipe(d) => format!("wipe-{}", d.node_id()),
     };

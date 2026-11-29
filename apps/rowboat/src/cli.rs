@@ -106,8 +106,9 @@ fn parse_tenant_id(text: &str) -> Result<TenantId, String> {
     TenantId::parse(text).map_err(|e| e.to_string())
 }
 
-/// The production composition of a tenant's node from `config`.
-pub fn deps(config: &Config) -> anyhow::Result<Deps> {
+/// The production composition of a tenant's node from `config`, with the content pipeline
+/// [`crate::content::build`] picked.
+pub fn deps(config: &Config, content: Arc<dyn rinse_mail::Content>) -> anyhow::Result<Deps> {
     let link = &config.link;
     let settings = Arc::new(LinkSettings {
         bind: link.bind,
@@ -161,7 +162,7 @@ pub fn deps(config: &Config) -> anyhow::Result<Deps> {
     Ok(Deps {
         profile: rowboat_node::Profile::Server,
         providers: None,
-        content: Arc::new(rinse_mail_direct::DirectContent::new()),
+        content,
         net: Net::Iroh(settings),
         store,
         backup,
@@ -331,11 +332,30 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         service_name: "rowboat".into(),
         ..Default::default()
     })?;
-    let tenants = Tenants {
-        layout: Layout::of(&config),
-        deps: deps(&config)?,
+    dispatch(config, cli.command).await
+}
+
+/// Runs `command` with the loaded `config`.
+pub async fn dispatch(config: Config, command: Command) -> anyhow::Result<()> {
+    let layout = Layout::of(&config);
+    let content: Arc<dyn rinse_mail::Content> = match &command {
+        Command::Status { json } => return status(&layout, *json),
+        Command::Tenants { action: None, json } => return list(&layout, *json),
+        Command::Tenants {
+            action: Some(TenantsAction::Remove { .. }),
+            ..
+        } => Arc::new(crate::content::NoContent),
+        Command::Serve { .. } | Command::Invite { .. } => {
+            let (content, sandboxed) = crate::content::build(&config.content)?;
+            crate::content::probe(sandboxed).await?;
+            content
+        }
     };
-    match cli.command {
+    let tenants = Tenants {
+        layout,
+        deps: deps(&config, content)?,
+    };
+    match command {
         Command::Serve { yes } => serve(config, tenants, yes).await,
         Command::Invite {
             tenant,
@@ -356,28 +376,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 .await;
             Ok(())
         }
-        Command::Tenants { action: None, json } => {
-            let rows = tenants.list();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rows)?);
-            } else {
-                println!(
-                    "{:<34} {:<9} {:<28} {:<14} PORT",
-                    "TENANT", "STATE", "GROUP", "NODE"
-                );
-                for r in rows {
-                    println!(
-                        "{:<34} {:<9} {:<28} {:<14} {}",
-                        r.id,
-                        r.state,
-                        r.group.unwrap_or_else(|| "-".into()),
-                        r.node.as_deref().map(short_node).unwrap_or("-"),
-                        r.port.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
-                    );
-                }
-            }
-            Ok(())
-        }
         Command::Tenants {
             action: Some(TenantsAction::Remove { tenant, yes }),
             ..
@@ -396,8 +394,31 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             println!("tenant {tenant} removed");
             Ok(())
         }
-        Command::Status { json } => status(&tenants.layout, json),
+        Command::Status { .. } | Command::Tenants { action: None, .. } => Ok(()),
     }
+}
+
+fn list(layout: &Layout, json: bool) -> anyhow::Result<()> {
+    let rows = crate::host::rows(layout);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        println!(
+            "{:<34} {:<9} {:<28} {:<14} PORT",
+            "TENANT", "STATE", "GROUP", "NODE"
+        );
+        for r in rows {
+            println!(
+                "{:<34} {:<9} {:<28} {:<14} {}",
+                r.id,
+                r.state,
+                r.group.unwrap_or_else(|| "-".into()),
+                r.node.as_deref().map(short_node).unwrap_or("-"),
+                r.port.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn drop_node((node, _): (rowboat_node::Node, crate::tenant::Binding)) {
@@ -611,6 +632,52 @@ mod tests {
             parse(&["status", "--json"]).unwrap().command,
             Command::Status { json: true }
         );
+    }
+
+    /// Regression (review): every command built and probed the sandboxed content pipeline, so
+    /// `status` and `tenants` failed on a host without a working worker and each `status` poll
+    /// started sandboxed workers next to the running server.
+    #[tokio::test]
+    async fn status_tenants_and_remove_need_no_content_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::parse(&format!(
+            "data_dir = \"{}\"\nsecrets_dir = \"{}\"\n[content]\nworker = \"{}\"\n",
+            dir.path().join("data").display(),
+            dir.path().join("secrets").display(),
+            dir.path().join("absent-worker").display(),
+        ))
+        .unwrap();
+        dispatch(config.clone(), Command::Status { json: true })
+            .await
+            .unwrap();
+        dispatch(
+            config.clone(),
+            Command::Tenants {
+                action: None,
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+        let removed = dispatch(
+            config.clone(),
+            Command::Tenants {
+                action: Some(TenantsAction::Remove {
+                    tenant: TenantId::parse("acme").unwrap(),
+                    yes: true,
+                }),
+                json: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!removed.contains("worker"), "{removed}");
+        let served = dispatch(config, Command::Serve { yes: true })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(served.contains("worker"), "serve still needs the worker");
     }
 
     #[test]

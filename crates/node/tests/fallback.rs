@@ -1162,6 +1162,39 @@ async fn a_short_group_takeover_delay_is_shared_and_never_leaves_the_account_unl
     shows(&p.device, &p.account, 5).await;
 }
 
+/// Phase 7: a server can never allow remote content for the group; a device can.
+#[tokio::test(start_paused = true)]
+async fn remote_content_consent_is_refused_on_a_server() {
+    log();
+    let p = pair(NodeClass::Desktop).await;
+    assert_eq!(
+        p.server
+            .node
+            .api()
+            .set_remote_content("news@shop.example", true)
+            .await,
+        Err(NodeError::Forbidden)
+    );
+    assert!(
+        p.server
+            .node
+            .api()
+            .remote_content()
+            .await
+            .unwrap()
+            .senders
+            .is_empty()
+    );
+    let list = p
+        .device
+        .node
+        .api()
+        .set_remote_content("news@shop.example", true)
+        .await
+        .unwrap();
+    assert_eq!(list.senders, ["news@shop.example"]);
+}
+
 /// Question 84, attacks: a takeover delay signed by a server, or by a device revoked since, is
 /// never taken; a server cannot set one through the API either.
 #[tokio::test(start_paused = true)]

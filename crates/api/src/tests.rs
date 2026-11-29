@@ -470,6 +470,24 @@ fn pim_requests_round_trip_and_are_checked() {
 }
 
 #[test]
+fn remote_content_requests_round_trip_and_are_checked() {
+    let ok = Request::SetRemoteContent {
+        sender: "news@example.org".into(),
+        allowed: true,
+    };
+    assert_eq!(ok.class().as_str(), "remote-content");
+    assert_eq!(decode_request(&encode_request(&ok)), Ok(ok));
+    for bad in [
+        br#"{"op":"set_remote_content","sender":"","allowed":true}"#.as_slice(),
+        br#"{"op":"set_remote_content","sender":"a b@example.org","allowed":true}"#,
+        br#"{"op":"set_remote_content","sender":"@example.org","allowed":false}"#,
+        br#"{"op":"set_remote_content","sender":"x.example"}"#,
+    ] {
+        assert_eq!(decode_request(bad), Err(NodeError::InvalidInput));
+    }
+}
+
+#[test]
 fn alias_errors_map_to_kinds_without_content() {
     use rowboat_aliases::AliasError as A;
     assert_eq!(aliases::error(A::LimitReached), NodeError::QuotaFull);

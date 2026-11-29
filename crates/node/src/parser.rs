@@ -93,7 +93,7 @@ pub(crate) struct ContentParser {
     receivers: Arc<dyn Receivers>,
     forwarders: Vec<rowboat_aliases::ServiceInfo>,
     proposer: Option<Arc<crate::proposals::Proposer>>,
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     version: String,
 }
 
@@ -105,7 +105,7 @@ impl ContentParser {
         receivers: Arc<dyn Receivers>,
         forwarders: Vec<rowboat_aliases::ServiceInfo>,
         proposer: Option<Arc<crate::proposals::Proposer>>,
-        workers: usize,
+        permits: Arc<Semaphore>,
     ) -> Self {
         let mut version = format!("{ADAPTER}+{}+{}", spam.version(), category.version());
         if let Some(p) = &proposer {
@@ -125,7 +125,7 @@ impl ContentParser {
             receivers,
             forwarders,
             proposer,
-            permits: Semaphore::new(workers.max(1)),
+            permits,
             version,
         }
     }

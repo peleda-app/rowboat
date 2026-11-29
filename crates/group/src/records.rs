@@ -12,6 +12,9 @@
 //!   devices take its accounts over ([`TakeoverDelay`]), written by a device of the group (a
 //!   desktop or phone certificate that counts); never by a server, so a server cannot keep the
 //!   devices from taking over.
+//! - [`RecordKey::RemoteContent`]: the senders whose messages may load remote content, written
+//!   by a device of the group (a desktop or phone certificate that counts); never by a server,
+//!   so a server cannot make the devices' Original view reach out to a sender.
 //! - [`RecordKey::PushRegistration`]: a device's push registration, written only by that device,
 //!   which must count. The device's own tombstone (no body) carries the next version like any
 //!   write. Any other node that counts may write a withdrawal: a tombstone at the version of the
@@ -82,6 +85,8 @@ pub enum RecordKey {
     TakeoverDelay,
     /// The wipe command for the node with this key.
     Wipe(PublicKey),
+    /// The senders whose messages may load remote content (`rowboat_remote::RemoteSenders`).
+    RemoteContent,
 }
 
 /// The body of a [`RecordKey::TakeoverDelay`] record: how long the group's server must be
@@ -328,7 +333,7 @@ pub fn allowed(m: &Membership, key: &RecordKey, signer: &PublicKey, body: bool) 
         return false;
     }
     match key {
-        RecordKey::NotifyRules | RecordKey::TakeoverDelay => matches!(
+        RecordKey::NotifyRules | RecordKey::TakeoverDelay | RecordKey::RemoteContent => matches!(
             m.class_of(signer),
             Some(NodeClass::Desktop | NodeClass::Phone)
         ),
@@ -440,7 +445,9 @@ impl RecordSet {
             let device_gone = match k {
                 RecordKey::PushRegistration(d) => m.is_revoked_node(d) || !m.was_certified(d),
                 RecordKey::Wipe(d) => !m.was_certified(d),
-                RecordKey::NotifyRules | RecordKey::TakeoverDelay => false,
+                RecordKey::NotifyRules | RecordKey::TakeoverDelay | RecordKey::RemoteContent => {
+                    false
+                }
             };
             !m.is_revoked_node(&r.signer) && !device_gone
         });

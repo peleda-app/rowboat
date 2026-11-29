@@ -13,7 +13,7 @@ Status: built on 2026-11-26, including (later the same day) Skein change 9 (the 
 - An event stream the app subscribes to; ids, counts and kinds only.
 - Hooks for spam and categories, minimal: spam from the provider's Junk placement and rinse's authentication facts, categories from bento. Pellet joins later inside the sandbox (question 41).
 
-Not in phase 1: OAuth providers (Gmail and Graph APIs, XOAUTH2), JMAP accounts (the provider exists in Skein, its setup flow does not), calendars and contacts (phase 6, PIM.md), a second node, Baton commands over the link, push, S3, aliases, remote content, the Original view, IMAP drafts sync.
+Not in phase 1: OAuth providers (Gmail and Graph APIs, XOAUTH2), JMAP accounts (the provider exists in Skein, its setup flow does not), calendars and contacts (phase 6, PIM.md), a second node, Baton commands over the link, push, S3, aliases, remote content, the Original view (phase 7, "Original view and Rinse" below), IMAP drafts sync.
 
 ## Crates
 
@@ -158,6 +158,23 @@ The node implements `skein_view::MessageParser` over it:
 The parser's version is the node's adapter version joined with the content implementation's, the spam filter's and the categorizer's versions, so a new rinse, bento or rule table re-parses messages lazily.
 
 Throughput is bounded by the workers: renders run at most `content_workers` at a time, the follower parses at most one page (200 events) ahead, and a first sync of a large mailbox shows messages as their envelopes are parsed (see "Events").
+
+## Original view and Rinse
+
+Phase 7 (PLAN.md). Every untrusted part of a message (bodies, attachments, remote resources) is parsed by the content pipeline the node was given (`Arc<dyn rinse_mail::Content>`: rinse's sandboxed workers in the app's shells and on the server since 2026-11-29, `rinse-mail-direct` only in tests and with the server's `[content] in_process = true`), and every answer is checked in the node whatever produced it. Renders for the view share the parser adapter's permits (`content_workers`).
+
+| Call | Does |
+| --- | --- |
+| `original_view(account, message)` | renders the checked original bytes with `want_original_html`, images at 1,600 px, no remote images; checks with `verify_rendered` and the HTML again with `check_sanitized_html`. When the message has exactly one `From` that `RemoteSenders` allows and it is not junk, suspicious or unavailable, fetches the listed remote images (never tracking pixels) through the node's `RemoteFetcher`, at most 32, 4 MiB and 10 s each, 16 MiB in all, four at a time, and renders again with them so they come back re-encoded. Returns `OriginalView { html, images, links, sender, remote, findings }`; `remote` is `None`, `Blocked`, `Withheld` (allowed but junk, suspicious or unavailable), `Unavailable` (no fetcher) or `Loaded { loaded, failed }` |
+| `message_source(account, message)` | the first `MAX_SOURCE_BYTES` (4 MiB) of the checked bytes, the full size and whether it was cut |
+| `attachment(account, message, part)` | `decode_part` through the pipeline, `verify_decoded_part`, the decoded bytes with the normalized file name and media type |
+| `remote_content()`, `set_remote_content(sender, allowed)` | the group's consent: addresses and domains (with subdomains), at most 200, the signed group record `RecordKey::RemoteContent` written only by a counting desktop or phone (`Forbidden` on a server); class `remote-content` |
+
+Errors: `NotFound`; `Unavailable` when the bytes are gone (a refetch is queued as for `message_raw`) or the pipeline cannot run; `Busy` when it ran out of time; `Unsupported` when it refused the message or its answer failed a check. Nothing leaves the node before consent, and no URL or body is logged.
+
+The app renders `html` in a frame with an opaque origin and no scripts (`sandbox` without `allow-scripts` and `allow-same-origin`) under `ORIGINAL_VIEW_CSP`, swaps `peleda-image:<id>` for `data:` or `blob:` URLs of the view's PNGs, shows `peleda-remote:<index>` as placeholders with the "load images from this sender" choice, and opens `peleda-link:<index>` outside the view with its link warnings.
+
+Remote images are fetched within the view's 16 MiB: each request reserves its share (at most 4 MiB) before it is sent and gives back what it did not use, so an image past the budget is never asked for and a view never holds more than 16 MiB of fetched bodies. A fetched body that does not decode counts as failed. Views are cached in memory per (account, message, remote mode), 64 MiB per node (16 MiB on phones), oldest out first; a view whose images timed out, were unreachable or got an error answer is not cached, so the next open asks again. Withdrawing consent drops every view with remote images and stops views in flight: one that has not sent its requests yet sends none and comes back `Blocked`, one that has comes back `Blocked` without them, and neither is cached.
 
 ## Spam and categories
 

@@ -79,6 +79,28 @@ pub async fn validation(api: &dyn NodeApi) {
         "raw",
     );
     assert_kind(
+        api.original_view(&ghost, &msg).await,
+        NodeError::NotFound,
+        "original",
+    );
+    assert_kind(
+        api.message_source(&ghost, &msg).await,
+        NodeError::NotFound,
+        "source",
+    );
+    assert_kind(
+        api.attachment(&ghost, &msg, 1).await,
+        NodeError::NotFound,
+        "attachment",
+    );
+    for bad in ["", "a b@example.org", "@example.org", "x\n@example.org"] {
+        assert_kind(
+            api.set_remote_content(bad, true).await,
+            NodeError::InvalidInput,
+            "remote sender",
+        );
+    }
+    assert_kind(
         api.update_account(&ghost, AccountPatch::default()).await,
         NodeError::NotFound,
         "update",
@@ -532,4 +554,14 @@ pub async fn seeded(api: &dyn NodeApi, account: &AccountId) {
 
     let raw = api.message_raw(account, &target.id).await.unwrap();
     assert!(!raw.is_empty());
+    let source = api.message_source(account, &target.id).await.unwrap();
+    assert_eq!(source.size, raw.len() as u64);
+    assert!(raw.starts_with(&source.bytes));
+    assert_eq!(source.truncated, raw.len() > crate::MAX_SOURCE_BYTES);
+    api.original_view(account, &target.id).await.unwrap();
+    assert_kind(
+        api.original_view(account, &unknown_message()).await,
+        NodeError::NotFound,
+        "original of an unknown message",
+    );
 }

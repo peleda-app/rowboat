@@ -47,6 +47,15 @@ every_minutes = 10
 # access_key_id_env = "ROWBOAT_S3_ACCESS_KEY_ID"
 # secret_access_key_env = "ROWBOAT_S3_SECRET_ACCESS_KEY"
 
+# Every untrusted part of a message (bodies, attachments, remote images) is parsed by rinse's
+# sandboxed worker processes, the same walls as on the person's devices. The worker is
+# rinse-worker-host next to rowboat unless named here; serve refuses to start without it or when
+# its sandbox does not work on this host. in_process = true parses without a sandbox, for
+# development only.
+[content]
+# worker = "/usr/local/bin/rinse-worker-host"
+in_process = false
+
 [logs]
 filter = "info"
 json = true

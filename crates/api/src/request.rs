@@ -63,6 +63,8 @@ pub enum CommandClass {
     PimWrite,
     /// `respond_event`, `respond_invitation`.
     PimRespond,
+    /// `set_remote_content`.
+    RemoteContent,
 }
 
 impl CommandClass {
@@ -92,6 +94,7 @@ impl CommandClass {
             Self::PimSetup => "pim-setup",
             Self::PimWrite => "pim-write",
             Self::PimRespond => "pim-respond",
+            Self::RemoteContent => "remote-content",
         }
     }
 }
@@ -246,6 +249,13 @@ pub enum Request {
         /// The alias.
         alias: AliasId,
     },
+    /// Allow or stop remote content for a sender.
+    SetRemoteContent {
+        /// An address or a domain.
+        sender: String,
+        /// Allowed or not.
+        allowed: bool,
+    },
     /// Send from an alias.
     SendFromAlias {
         /// The draft.
@@ -355,6 +365,7 @@ impl Request {
             | Self::AcceptEventProposal { .. }
             | Self::AcceptContactCandidate { .. } => CommandClass::PimWrite,
             Self::RespondEvent { .. } | Self::RespondInvitation { .. } => CommandClass::PimRespond,
+            Self::SetRemoteContent { .. } => CommandClass::RemoteContent,
         }
     }
 
@@ -408,6 +419,7 @@ impl Request {
                     Err(NodeError::InvalidInput)
                 }
             }
+            Self::SetRemoteContent { sender, .. } => crate::original::remote_sender(sender),
             Self::SetTakeoverDelay { delay_ms } => {
                 if (crate::MIN_TAKEOVER_DELAY_MS..=crate::MAX_TAKEOVER_DELAY_MS).contains(delay_ms)
                 {
