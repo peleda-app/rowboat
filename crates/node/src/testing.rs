@@ -1159,6 +1159,21 @@ impl Node {
         Some((nodes, cap.not_before_ms, g.revoke_before_ms))
     }
 
+    /// The gateway capability and opened sender secret this node holds for the device
+    /// `node_id`, as the gateway sender would use them.
+    pub async fn gateway_credential_for_tests(&self, node_id: &str) -> Option<(Vec<u8>, [u8; 32])> {
+        crate::push::ensure_loaded(&self.core).await;
+        let m = self.core.group.membership().ok()?;
+        let (device, _) = self
+            .core
+            .notifier
+            .registrations(&m)
+            .into_iter()
+            .find(|(d, _)| d.node_id().to_string() == node_id)?;
+        let c = crate::push::gateway::credential(&self.core, &device.to_bytes())?;
+        Some((c.capability, c.sender.to_bytes()))
+    }
+
     /// The push pipeline's ledger of `account` on this node: the last page decided, how many
     /// notification keys it remembers, how many deliveries wait.
     pub async fn push_ledger_for_tests(

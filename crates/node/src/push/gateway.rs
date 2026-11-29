@@ -10,12 +10,12 @@ use baton_identity::PublicKey;
 use ed25519_dalek::SigningKey;
 use rowboat_api::NodeError;
 use rowboat_group::Membership;
-use rowboat_group::records::RecordKey;
+use rowboat_group::records::{RecordKey, RecordSet};
 use rowboat_push::{GatewayGrant, MAX_GATEWAY_SENDERS, Registration, SealedSender};
 use rowboat_push_gateway::{
-    CAPABILITY_VERSION, Capability, Confirm, MAX_CAPABILITY_TTL_MS, MAX_RECEIPT_AGE_MS,
-    Platform as GatewayPlatform, REGISTER_VERSION, REVOKE_VERSION, Receipt, Register, Revoke,
-    Target, capability_id, decode_challenge, open_capability,
+    CAPABILITY_VERSION, Capability, Confirm, MAX_RECEIPT_AGE_MS, Platform as GatewayPlatform,
+    REGISTER_VERSION, REVOKE_VERSION, Receipt, Register, Revoke, SKEW_MS, Target, capability_id,
+    decode_challenge, open_capability,
 };
 use rowboat_push_send::PushSender;
 use rowboat_push_send_gateway::{
@@ -32,6 +32,8 @@ pub const CAPABILITY_LIFETIME_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// How old a receipt may get before the device registers with the gateway again: one year.
 pub const RENEW_RECEIPT_MS: i64 = 365 * 24 * 60 * 60 * 1000;
 const RETRY_MS: i64 = 60_000;
+/// How often the device posts a live revoke again, so a gateway that restarted learns it back.
+pub const REPOST_MS: i64 = 60 * 60 * 1000;
 const SENDER_AAD: &str = "rowboat push gateway sender v1";
 const GROUP_KEY: &str = "rowboat push gateway group v1";
 
@@ -48,8 +50,9 @@ pub(crate) struct Gateway {
 
 #[derive(Default)]
 struct Retry {
-    revoke_after: Option<i64>,
+    revoke_after: i64,
     register_after: i64,
+    dropped_revoke: Option<i64>,
 }
 
 struct NodePace(CoreCell);
@@ -74,31 +77,7 @@ struct NodeCredentials(CoreCell);
 #[async_trait]
 impl Credentials for NodeCredentials {
     async fn credential(&self, device: &[u8; 32]) -> Option<GatewayCredential> {
-        let core = self.0.get()?.upgrade()?;
-        let gateway = core.notifier.gateway.as_ref()?;
-        let m = core.group.membership().ok()?;
-        let key = PublicKey::from_bytes(device).ok()?;
-        let reg = core.notifier.registration(&m, &key)?;
-        let grant = reg.gateway.as_ref()?;
-        if grant.audience != gateway.client.config().audience {
-            return None;
-        }
-        let me = m.node().to_bytes();
-        let sealed = grant.sender_for(&me)?;
-        let plain = baton_keys::open_box(
-            &m.keys().kem,
-            &sender_aad(&m, device, &me, &grant.capability),
-            &baton_keys::SealedBox {
-                enc: sealed.enc.clone(),
-                ct: sealed.ct.clone(),
-            },
-        )
-        .ok()?;
-        let secret: [u8; 32] = plain.as_slice().try_into().ok()?;
-        Some(GatewayCredential {
-            capability: grant.capability.clone(),
-            sender: SigningKey::from_bytes(&secret),
-        })
+        credential(&*self.0.get()?.upgrade()?, device)
     }
 
     async fn problem(&self, _device: &[u8; 32], problem: CapabilityProblem) {
@@ -107,6 +86,35 @@ impl Credentials for NodeCredentials {
             core.notifier.mark_dirty();
         }
     }
+}
+
+/// The newest capability of `device` the records hold for this node's gateway, with the sender
+/// key opened by this node.
+pub(crate) fn credential(core: &Core, device: &[u8; 32]) -> Option<GatewayCredential> {
+    let gateway = core.notifier.gateway.as_ref()?;
+    let m = core.group.membership().ok()?;
+    let key = PublicKey::from_bytes(device).ok()?;
+    let reg = core.notifier.registration(&m, &key)?;
+    let grant = reg.gateway.as_ref()?;
+    if grant.audience != gateway.client.config().audience {
+        return None;
+    }
+    let me = m.node().to_bytes();
+    let sealed = grant.sender_for(&me)?;
+    let plain = baton_keys::open_box(
+        &m.keys().kem,
+        &sender_aad(&m, device, &me, &grant.capability),
+        &baton_keys::SealedBox {
+            enc: sealed.enc.clone(),
+            ct: sealed.ct.clone(),
+        },
+    )
+    .ok()?;
+    let secret: [u8; 32] = plain.as_slice().try_into().ok()?;
+    Some(GatewayCredential {
+        capability: grant.capability.clone(),
+        sender: SigningKey::from_bytes(&secret),
+    })
 }
 
 impl Gateway {
@@ -223,8 +231,14 @@ pub(crate) async fn challenge(core: &Core, payload: &[u8]) -> Result<(), NodeErr
     }
     .sign(&m.keys().identity);
     let receipt = g.client.confirm(&signed).await.map_err(gateway_error)?;
-    let revoke_before = reg.gateway.as_ref().and_then(|x| x.revoke_before_ms);
-    publish(core, &m, reg, receipt, revoke_before, core.clock.now_ms()).await?;
+    let now = core.clock.now_ms();
+    let held = reg.gateway.as_ref().and_then(|x| x.revoke_before_ms);
+    let dropped = g.retry().dropped_revoke;
+    let revoke_before = held.max(dropped).filter(|b| revoke_live(*b, now));
+    publish(core, &m, reg, receipt, revoke_before, now).await?;
+    if dropped.is_some() {
+        g.retry().dropped_revoke = None;
+    }
     info!("enrolled this device with the push gateway");
     Ok(())
 }
@@ -295,15 +309,24 @@ async fn publish(
         revoke_before_ms: revoke_before,
     };
     let updated = reg
+        .clone()
         .with_gateway(Some(grant.clone()))
         .map_err(|_| NodeError::InvalidInput)?;
-    super::write_record(
-        core,
-        RecordKey::PushRegistration(m.node()),
-        Some(updated.encode()),
-    )
-    .await?;
+    let key = RecordKey::PushRegistration(m.node());
+    let pick = move |set: &RecordSet, m: &Membership| {
+        let key = RecordKey::PushRegistration(m.node());
+        let held = set.get(&key, m)?;
+        let current = Registration::decode(held.body.as_deref()?).ok()?;
+        (current == reg).then(|| set.next_version(&key))
+    };
+    super::write_at(core, key, Some(updated.encode()), pick).await?;
     Ok(grant)
+}
+
+fn revoke_live(before: i64, now: i64) -> bool {
+    now < before
+        .saturating_add(CAPABILITY_LIFETIME_MS)
+        .saturating_add(SKEW_MS)
 }
 
 async fn post_revoke(core: &Core, m: &Membership, grant: &GatewayGrant) -> bool {
@@ -314,7 +337,7 @@ async fn post_revoke(core: &Core, m: &Membership, grant: &GatewayGrant) -> bool 
         return true;
     };
     let now = core.clock.now_ms();
-    if now >= before.saturating_add(MAX_CAPABILITY_TTL_MS) {
+    if !revoke_live(before, now) {
         return true;
     }
     let signed = Revoke {
@@ -339,9 +362,11 @@ async fn post_revoke(core: &Core, m: &Membership, grant: &GatewayGrant) -> bool 
 
 /// The device's upkeep, every tick of the push task: a new capability and sender key when a
 /// node joined or left the group (with a revoke at the gateway when one left) or at the
-/// capability's half-life, the revoke posted again with every re-signing until the
-/// capabilities it covers expired, and a new registration with the gateway before the receipt
-/// gets a year old.
+/// capability's half-life, the revoke the record carries posted again every [`REPOST_MS`] until
+/// the capabilities it covers expired (the gateway forgets revocations on restart, and so does
+/// this schedule, which then posts at once), a new registration with the gateway before the
+/// receipt gets a year old or when the node was switched to another gateway. A record changed
+/// meanwhile (unregistered, a new token, a concurrent challenge) is never overwritten.
 pub(crate) async fn maintain(core: &Core) {
     let Some(g) = core.notifier.gateway.as_ref() else {
         return;
@@ -362,13 +387,16 @@ pub(crate) async fn maintain(core: &Core) {
     let Ok(cap) = open_capability(&grant.capability) else {
         return;
     };
-    if now.saturating_sub(cap.receipt.issued_ms) >= RENEW_RECEIPT_MS.min(MAX_RECEIPT_AGE_MS)
-        && now >= g.retry().register_after
-    {
+    let switched = grant.audience != g.client.config().audience;
+    let old = now.saturating_sub(cap.receipt.issued_ms) >= RENEW_RECEIPT_MS.min(MAX_RECEIPT_AGE_MS);
+    if (switched || old) && now >= g.retry().register_after {
         g.retry().register_after = now.saturating_add(RETRY_MS * 60);
         if let Err(e) = enroll(core, &reg).await {
-            debug!(error = %e, "the yearly gateway registration failed");
+            debug!(error = %e, switched, "the gateway registration failed");
         }
+    }
+    if switched {
+        return;
     }
     let mut peers: Vec<[u8; 32]> = m.counting_peers().iter().map(|p| p.to_bytes()).collect();
     peers.sort();
@@ -379,36 +407,67 @@ pub(crate) async fn maintain(core: &Core) {
     let half = cap
         .not_before_ms
         .saturating_add(cap.expires_ms.saturating_sub(cap.not_before_ms) / 2);
-    if left || joined || now >= half {
+    let current = if left || joined || now >= half {
         let revoke_before = if left {
             Some(now)
         } else {
-            grant.revoke_before_ms
+            grant.revoke_before_ms.filter(|b| revoke_live(*b, now))
         };
         match publish(core, &m, reg, cap.receipt, revoke_before, now).await {
             Ok(fresh) => {
                 info!(left, joined, "re-signed this device's gateway capability");
-                let done = post_revoke(core, &m, &fresh).await;
-                g.retry().revoke_after = (!done).then(|| now.saturating_add(RETRY_MS));
+                g.retry().revoke_after = 0;
+                fresh
             }
-            Err(e) => debug!(error = %e, "the gateway capability could not be re-signed"),
+            Err(e) => {
+                debug!(error = %e, "the gateway capability could not be re-signed");
+                return;
+            }
         }
-        return;
-    }
-    let due = g.retry().revoke_after.is_some_and(|t| now >= t);
-    if due {
-        let done = post_revoke(core, &m, &grant).await;
-        g.retry().revoke_after = (!done).then(|| now.saturating_add(RETRY_MS));
+    } else {
+        grant
+    };
+    let live = current
+        .revoke_before_ms
+        .is_some_and(|b| revoke_live(b, now));
+    if live && now >= g.retry().revoke_after {
+        let done = post_revoke(core, &m, &current).await;
+        g.retry().revoke_after = now.saturating_add(if done { REPOST_MS } else { RETRY_MS });
     }
 }
 
-/// The grant a renewed registration keeps: the previous one, when it was for the same target.
+/// The grant a renewed registration keeps: the previous one, when it was for the same target
+/// and the gateway this node is configured with. A dropped grant's live revoke is remembered
+/// for the next enrollment's grant.
 pub(crate) fn carried(
+    core: &Core,
     previous: Option<&Registration>,
     next: &Registration,
 ) -> Option<GatewayGrant> {
-    let prev = previous?;
-    let grant = prev.gateway.as_ref()?;
-    (prev.platform == next.platform && prev.token == next.token && prev.topic == next.topic)
-        .then(|| grant.clone())
+    let g = core.notifier.gateway.as_ref();
+    let grant = previous?.gateway.as_ref()?;
+    let kept = keeps(
+        previous,
+        next,
+        g.map(|g| g.client.config().audience.as_str()),
+    );
+    if !kept && let (Some(g), Some(b)) = (g, grant.revoke_before_ms) {
+        let mut r = g.retry();
+        if revoke_live(b, core.clock.now_ms()) {
+            r.dropped_revoke = r.dropped_revoke.max(Some(b));
+        }
+    }
+    kept.then(|| grant.clone())
+}
+
+fn keeps(previous: Option<&Registration>, next: &Registration, audience: Option<&str>) -> bool {
+    let (Some(prev), Some(audience)) = (previous, audience) else {
+        return false;
+    };
+    prev.gateway
+        .as_ref()
+        .is_some_and(|g| g.audience == audience)
+        && prev.platform == next.platform
+        && prev.token == next.token
+        && prev.topic == next.topic
 }

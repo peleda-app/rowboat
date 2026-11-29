@@ -260,6 +260,9 @@ impl Harness for GatewayHarness {
         };
         self.s.mock.script(sc);
     }
+    fn payload(&self) -> Vec<u8> {
+        sealed()
+    }
     async fn received(&self) -> Vec<Vec<u8>> {
         self.s
             .mock
@@ -273,7 +276,7 @@ impl Harness for GatewayHarness {
 
 #[tokio::test]
 async fn the_gateway_sender_passes_the_conformance_suite() {
-    let s = setup(true, Duration::ZERO).await;
+    let s = setup(false, Duration::ZERO).await;
     conformance(&GatewayHarness { s }).await;
 }
 
@@ -432,10 +435,7 @@ async fn an_expired_capability_is_never_posted() {
         Err(PushSendError::Rejected)
     );
     assert_eq!(s.mock.counts().push, 0);
-    assert_eq!(
-        s.held.problems(),
-        vec![CapabilityProblem::Expired, CapabilityProblem::Expired]
-    );
+    assert_eq!(s.held.problems(), vec![CapabilityProblem::Expired]);
 }
 
 #[tokio::test]
@@ -460,7 +460,9 @@ async fn an_expiry_the_gateway_sees_first_asks_for_renewal() {
     s.pace.now.store(NOW + 30 * DAY - 1000, Ordering::SeqCst);
     assert_eq!(
         s.sender.deliver(&delivery(&WAKE_PAYLOAD)).await,
-        Err(PushSendError::Rejected)
+        Err(PushSendError::Unavailable {
+            retry_after_ms: Some(RENEWAL_WAIT_MS)
+        })
     );
     assert_eq!(s.held.problems(), vec![CapabilityProblem::Expired]);
     assert_eq!(s.mock.counts().push, 1);
@@ -482,15 +484,62 @@ async fn revoke(s: &Setup, before_ms: i64) {
 }
 
 #[tokio::test]
-async fn a_revoked_capability_is_refused_without_a_newer_one() {
+async fn a_revoked_capability_waits_for_the_rotated_one_without_a_newer_one() {
     let s = setup(false, Duration::ZERO).await;
     revoke(&s, NOW).await;
     assert_eq!(
         s.sender.deliver(&delivery(&sealed())).await,
-        Err(PushSendError::Rejected)
+        Err(PushSendError::Unavailable {
+            retry_after_ms: Some(RENEWAL_WAIT_MS)
+        }),
+        "the pipeline keeps the push while the rotated record spreads"
     );
     assert_eq!(s.held.problems(), vec![CapabilityProblem::Revoked]);
     assert_eq!(s.mock.counts().push, 1);
+    assert!(
+        s.mock
+            .delivered()
+            .iter()
+            .all(|d| d.payload[0] == rowboat_push_gateway::CHALLENGE_KIND)
+    );
+    s.held
+        .set(capability(s.receipt, &key(4), NOW, NOW + 30 * DAY), &key(4));
+    s.sender.deliver(&delivery(&sealed())).await.unwrap();
+    assert_eq!(s.mock.counts().push, 2);
+}
+
+#[tokio::test]
+async fn refusals_a_new_record_cannot_fix_are_final() {
+    for kind in ["bad-signature", "bad-receipt", "wrong-audience"] {
+        let s = setup(false, Duration::ZERO).await;
+        s.mock.script(Scripted::new(403, kind, None));
+        assert_eq!(
+            s.sender.deliver(&delivery(&sealed())).await,
+            Err(PushSendError::Rejected),
+            "{kind}"
+        );
+        assert_eq!(
+            s.held.problems(),
+            vec![CapabilityProblem::Refused],
+            "{kind}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_payload_that_is_not_sealed_is_never_posted() {
+    let s = setup(false, Duration::ZERO).await;
+    let plain = b"From: ada@example.com Subject: hi".to_vec();
+    let mut forged_shape = sealed();
+    forged_shape.truncate(forged_shape.len() - 1);
+    for payload in [plain, vec![7u8; 40], forged_shape, vec![0, 0]] {
+        assert_eq!(
+            s.sender.deliver(&delivery(&payload)).await,
+            Err(PushSendError::Rejected)
+        );
+    }
+    assert_eq!(s.mock.counts().push, 0);
+    assert!(s.held.problems().is_empty());
 }
 
 #[tokio::test]
@@ -504,11 +553,16 @@ async fn a_revoked_capability_is_replaced_by_the_rotated_one() {
     assert_eq!(s.mock.counts().push, 2);
     let stale = capability(s.receipt, &key(2), NOW - 1000, NOW + 30 * DAY);
     s.held.set(stale, &key(2));
+    let delivered = s.mock.delivered().len();
     assert_eq!(
         s.sender.deliver(&delivery(&sealed())).await,
-        Err(PushSendError::Rejected),
+        Err(PushSendError::Unavailable {
+            retry_after_ms: Some(RENEWAL_WAIT_MS)
+        }),
         "the former member's capability stays refused"
     );
+    assert_eq!(s.mock.delivered().len(), delivered);
+    assert_eq!(s.mock.counts().push, 3);
 }
 
 #[tokio::test]

@@ -111,6 +111,7 @@ struct Shared {
     now: AtomicI64,
     rate: Mutex<Option<(u32, i64)>>,
     lenient_shape: bool,
+    stall: Mutex<Option<std::time::Duration>>,
     book: Mutex<Book>,
 }
 
@@ -183,10 +184,18 @@ impl Shared {
     fn book(&self) -> std::sync::MutexGuard<'_, Book> {
         self.book.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    async fn stalled(&self) {
+        let wait = self.stall.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(d) = wait {
+            tokio::time::sleep(d).await;
+        }
+    }
 }
 
 async fn register(State(s): State<Arc<Shared>>, body: Bytes) -> Response {
     s.book().counts.register += 1;
+    s.stalled().await;
     let now = s.now();
     match verify_register(&body, &s.audience, now) {
         Ok(r) => {
@@ -209,6 +218,7 @@ async fn register(State(s): State<Arc<Shared>>, body: Bytes) -> Response {
 
 async fn confirm(State(s): State<Arc<Shared>>, body: Bytes) -> Response {
     s.book().counts.confirm += 1;
+    s.stalled().await;
     match verify_confirm(&body, &s.audience, &s.keys, s.now()) {
         Ok((_, receipt)) => (
             StatusCode::OK,
@@ -382,6 +392,7 @@ impl GatewayMock {
             now: AtomicI64::new(now_ms),
             rate: Mutex::new(None),
             lenient_shape,
+            stall: Mutex::new(None),
             book: Mutex::new(Book::default()),
         });
         let app = Router::new()
@@ -422,6 +433,12 @@ impl GatewayMock {
         self.shared.book().script.push_back(answer);
     }
 
+    /// Holds the answer to the next `/v1/register` or `/v1/confirm` for `d`, as a slow gateway
+    /// would.
+    pub fn stall_next(&self, d: std::time::Duration) {
+        *self.shared.stall.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
+    }
+
     /// Everything the mock would have delivered, in order, challenges included.
     pub fn delivered(&self) -> Vec<Delivered> {
         self.shared.book().delivered.clone()
@@ -430,6 +447,11 @@ impl GatewayMock {
     /// Requests per route so far.
     pub fn counts(&self) -> Counts {
         self.shared.book().counts
+    }
+
+    /// Forgets every revocation, as the gateway does when it restarts.
+    pub fn forget_revocations(&self) {
+        self.shared.book().revoked.clear();
     }
 
     /// The `before_ms` of `device`'s newest revoke, if any.

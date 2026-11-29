@@ -17,7 +17,11 @@
 //! - **Renewal.** A capability that has expired by the sender's clock is never posted; a `401`
 //!   or `403` (expired, revoked, a refused receipt or signature) is reported to [`Credentials`]
 //!   and the push is signed again once with the newest capability the group holds, if it has
-//!   changed meanwhile.
+//!   changed meanwhile. A revoked or expired capability with no newer one yet is
+//!   [`PushSendError::Unavailable`] after [`RENEWAL_WAIT_MS`] (the device's re-signed record is
+//!   spreading); any other refusal is [`PushSendError::Rejected`].
+//! - **Sealed only.** A payload that is neither the wake byte nor the sealed shape is never
+//!   posted.
 //! - **Nothing leaks.** No token, payload, capability or key reaches a log or an error.
 //!
 //! [`GatewayClient`] is the same gateway's API for the device side: register, confirm, revoke.
@@ -48,6 +52,9 @@ pub const DEFAULT_AUDIENCE: &str = "alerts.page";
 pub const RETRY_WINDOW_MS: i64 = 4 * 60 * 1000;
 /// Most bytes of a gateway answer read.
 pub const MAX_ANSWER: usize = 256;
+/// The wait handed to the node when the gateway refused a revoked or expired capability and the
+/// group holds no newer one yet: the device's re-signed record is usually on its way.
+pub const RENEWAL_WAIT_MS: u64 = 30_000;
 
 /// The sender's and client's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,6 +503,9 @@ impl GatewaySender {
                 .await;
             return Prepared::Failed(PushSendError::Rejected);
         }
+        if d.payload != WAKE_PAYLOAD && !rowboat_push_gateway::sealed_shape_ok(d.payload) {
+            return Prepared::Failed(PushSendError::Rejected);
+        }
         let now = self.pace.now_ms();
         if now >= cap.expires_ms {
             self.credentials
@@ -534,10 +544,21 @@ impl GatewaySender {
         }
     }
 
-    async fn fresh(&self, d: &Delivery<'_>, platform: GatewayPlatform) -> Prepared {
+    async fn fresh(
+        &self,
+        d: &Delivery<'_>,
+        platform: GatewayPlatform,
+        unlike: Option<&[u8]>,
+    ) -> (Prepared, Option<Vec<u8>>) {
         match self.credentials.credential(&d.device.node).await {
-            Some(c) => self.prepare(d, platform, c).await,
-            None => Prepared::Failed(PushSendError::Unsupported),
+            Some(c) if unlike == Some(c.capability.as_slice()) => {
+                (Prepared::Failed(PushSendError::Rejected), None)
+            }
+            Some(c) => {
+                let held = c.capability.clone();
+                (self.prepare(d, platform, c).await, Some(held))
+            }
+            None => (Prepared::Failed(PushSendError::Unsupported), None),
         }
     }
 
@@ -561,20 +582,18 @@ impl PushSender for GatewaySender {
             return Err(PushSendError::Unsupported);
         };
         let node = d.device.node;
-        let (mut bytes, mut capability, mut at_ms) = match self.fresh(d, platform).await {
+        let first = match self.fresh(d, platform, None).await {
+            (Prepared::Failed(PushSendError::Rejected), Some(held)) => {
+                self.fresh(d, platform, Some(&held)).await.0
+            }
+            (p, _) => p,
+        };
+        let (mut bytes, mut capability, mut at_ms) = match first {
             Prepared::Ready {
                 bytes,
                 capability,
                 at_ms,
             } => (bytes, capability, at_ms),
-            Prepared::Failed(PushSendError::Rejected) => match self.fresh(d, platform).await {
-                Prepared::Ready {
-                    bytes,
-                    capability,
-                    at_ms,
-                } => (bytes, capability, at_ms),
-                Prepared::Failed(e) => return Err(e),
-            },
             Prepared::Failed(e) => return Err(e),
         };
         let mut renewed = false;
@@ -595,16 +614,30 @@ impl PushSender for GatewaySender {
                         retry_after_ms: a.retry_after_ms.unwrap_or(DEFAULT_BACKOFF_MS),
                     },
                     401 | 403 => {
-                        self.credentials.problem(&node, problem_of(&a.kind)).await;
-                        if renewed || attempt >= self.client.config.max_attempts {
+                        let problem = problem_of(&a.kind);
+                        self.credentials.problem(&node, problem).await;
+                        let stale = if matches!(
+                            problem,
+                            CapabilityProblem::Revoked | CapabilityProblem::Expired
+                        ) {
+                            PushSendError::Unavailable {
+                                retry_after_ms: Some(RENEWAL_WAIT_MS),
+                            }
+                        } else {
+                            PushSendError::Rejected
+                        };
+                        if renewed {
                             return Err(PushSendError::Rejected);
+                        }
+                        if attempt >= self.client.config.max_attempts {
+                            return Err(stale);
                         }
                         renewed = true;
                         let Some(c) = self.credentials.credential(&node).await else {
                             return Err(PushSendError::Rejected);
                         };
                         if c.capability == capability {
-                            return Err(PushSendError::Rejected);
+                            return Err(stale);
                         }
                         match self.prepare(d, platform, c).await {
                             Prepared::Ready {

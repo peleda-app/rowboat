@@ -18,14 +18,17 @@ use rowboat_node::testing::{
     FakeProviders, Spec, TestNode, group_timing, reopen_as, reopen_as_with_gateway, test_node_as,
     test_node_as_with_gateway,
 };
-use rowboat_push_gateway::{CHALLENGE_KIND, Platform};
+use rowboat_push_gateway::{
+    CHALLENGE_KIND, Content, PUSH_VERSION, Platform, Priority, Push, open_capability,
+};
 use rowboat_push_gateway_mock::GatewayMock;
-use rowboat_push_send_gateway::GatewayConfig;
+use rowboat_push_send_gateway::{GatewayClient, GatewayConfig, Route};
 use skein_core::{Flags, Timestamp};
 
 use common::{add, message, seed, until, within};
 
 const AUD: &str = "alerts.example";
+const AUD2: &str = "push.other.example";
 const FCM_TOKEN: &str = "phone-fcm-token:APA91b-example";
 
 fn now_ms() -> i64 {
@@ -33,6 +36,28 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
+}
+
+async fn post_push(mock: &GatewayMock, capability: &[u8], sender: &[u8; 32]) -> (u16, String) {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).unwrap();
+    let push = Push {
+        v: PUSH_VERSION,
+        capability: capability.to_vec(),
+        id,
+        at_ms: now_ms(),
+        content: Content::Wake,
+        priority: Priority::High,
+        ttl_secs: 600,
+        collapse_id: None,
+    }
+    .sign(&ed25519_dalek::SigningKey::from_bytes(sender));
+    let a = GatewayClient::new(config(mock))
+        .unwrap()
+        .post(Route::Push, &push)
+        .await
+        .unwrap();
+    (a.status, a.kind)
 }
 
 fn spec(class: NodeClass, fakes: &FakeProviders, endpoints: &Arc<dyn Endpoints>) -> Spec {
@@ -244,6 +269,16 @@ async fn a_node_leaving_rotates_the_sender_key_and_revokes_the_old_capabilities(
     mock.set_now(now_ms());
     enroll(&phone, &mock).await;
     let (sealed_to, first_start, revoke) = phone.node.gateway_grant_for_tests().await.unwrap();
+    let phone_id = phone.node.node_id().to_owned();
+    knows_enrolled(&desktop, &phone_id).await;
+    let (old_cap, old_sender) = desktop
+        .node
+        .gateway_credential_for_tests(&phone_id)
+        .await
+        .expect("the desktop opens the first sender key");
+    let phone_key = open_capability(&old_cap).unwrap().device;
+    mock.set_now(now_ms());
+    assert_eq!(post_push(&mock, &old_cap, &old_sender).await.0, 202);
     assert!(sealed_to.contains(&desktop_id) && sealed_to.contains(&laptop_id));
     assert!(!sealed_to.contains(&phone.node.node_id().to_owned()));
     assert_eq!(revoke, None);
@@ -265,18 +300,65 @@ async fn a_node_leaving_rotates_the_sender_key_and_revokes_the_old_capabilities(
     })
     .await;
     let (sealed_to, start, revoke) = phone.node.gateway_grant_for_tests().await.unwrap();
-    assert_eq!(sealed_to, vec![desktop_id]);
+    assert_eq!(sealed_to, vec![desktop_id.clone()]);
     assert!(start >= first_start);
     assert_eq!(
         revoke,
         Some(start),
         "the revoke covers every older capability"
     );
-    until("the revoke reached the gateway", || async {
+    until("the gateway took the revoke", || async {
         mock.set_now(now_ms());
-        mock.counts().revoke >= 1
+        mock.revoked_before(&phone_key) == Some(start)
     })
     .await;
+    mock.set_now(now_ms());
+    assert_eq!(
+        post_push(&mock, &old_cap, &old_sender).await,
+        (403, "revoked".to_owned()),
+        "the former member's capability is refused"
+    );
+    until("the desktop holds the rotated capability", || async {
+        desktop
+            .node
+            .gateway_credential_for_tests(&phone_id)
+            .await
+            .is_some_and(|(c, _)| c != old_cap)
+    })
+    .await;
+    let (new_cap, new_sender) = desktop
+        .node
+        .gateway_credential_for_tests(&phone_id)
+        .await
+        .unwrap();
+    assert_eq!(open_capability(&new_cap).unwrap().not_before_ms, start);
+    mock.set_now(now_ms());
+    assert_eq!(
+        post_push(&mock, &new_cap, &new_sender).await.0,
+        202,
+        "the rotated capability is not revoked by its own revoke"
+    );
+
+    mock.forget_revocations();
+    phone.node.shutdown().await;
+    let node = reopen_as_with_gateway(
+        &phone.dir,
+        &phone.keystore,
+        &phone_spec,
+        PushSenders::default(),
+        gateway.clone(),
+    )
+    .await
+    .unwrap();
+    let old = std::mem::replace(&mut phone.node, node);
+    drop(old);
+    until("the restarted phone posted the revoke again", || async {
+        mock.set_now(now_ms());
+        mock.revoked_before(&phone_key) == Some(start)
+    })
+    .await;
+    mock.set_now(now_ms());
+    assert_eq!(post_push(&mock, &old_cap, &old_sender).await.0, 403);
     within("shutdown", async {
         desktop.node.shutdown().await;
         phone.node.shutdown().await;
@@ -370,5 +452,135 @@ async fn hostile_challenges_are_refused() {
         phone.node.gateway_grant_for_tests().await.is_none(),
         "a new token needs a new enrollment"
     );
+    phone.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unregistering_during_a_slow_confirm_is_never_undone() {
+    let mock = GatewayMock::start(AUD, [42; 32], now_ms()).await;
+    let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
+    let fakes = FakeProviders::new();
+    let phone_spec = spec(NodeClass::Phone, &fakes, &endpoints);
+    let phone = test_node_as_with_gateway(&phone_spec, PushSenders::default(), config(&mock))
+        .await
+        .unwrap();
+    let api = phone.node.api();
+    api.register_push(PushRegistrationRequest {
+        platform: PushPlatform::Fcm,
+        token: FCM_TOKEN.into(),
+        topic: None,
+    })
+    .await
+    .unwrap();
+    let challenge = mock.delivered().last().unwrap().payload.clone();
+    mock.stall_next(Duration::from_millis(1500));
+    let pending = {
+        let api = phone.node.api();
+        tokio::spawn(async move { api.push_gateway_challenge(&challenge).await })
+    };
+    until("the confirm is at the gateway", || async {
+        mock.counts().confirm >= 1
+    })
+    .await;
+    assert!(api.unregister_push().await.unwrap());
+    assert_eq!(pending.await.unwrap(), Err(NodeError::NotFound));
+    assert!(phone.node.gateway_grant_for_tests().await.is_none());
+    assert!(
+        api.push_devices().await.unwrap().iter().all(|d| !d.own),
+        "the device stays unregistered"
+    );
+
+    api.register_push(PushRegistrationRequest {
+        platform: PushPlatform::Fcm,
+        token: FCM_TOKEN.into(),
+        topic: None,
+    })
+    .await
+    .unwrap();
+    let challenge = mock.delivered().last().unwrap().payload.clone();
+    mock.stall_next(Duration::from_millis(1500));
+    let pending = {
+        let api = phone.node.api();
+        tokio::spawn(async move { api.push_gateway_challenge(&challenge).await })
+    };
+    until("the second confirm is at the gateway", || async {
+        mock.counts().confirm >= 2
+    })
+    .await;
+    api.register_push(PushRegistrationRequest {
+        platform: PushPlatform::Fcm,
+        token: "a-newer-token".into(),
+        topic: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(pending.await.unwrap(), Err(NodeError::NotFound));
+    assert!(
+        phone.node.gateway_grant_for_tests().await.is_none(),
+        "the old target's grant does not replace the new token"
+    );
+    phone.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_the_gateway_enrolls_again() {
+    let first = GatewayMock::start(AUD, [42; 32], now_ms()).await;
+    let second = GatewayMock::start(AUD2, [43; 32], now_ms()).await;
+    let endpoints: Arc<dyn Endpoints> = Arc::new(MemoryEndpoints::new());
+    let fakes = FakeProviders::new();
+    let phone_spec = spec(NodeClass::Phone, &fakes, &endpoints);
+    let mut phone = test_node_as_with_gateway(&phone_spec, PushSenders::default(), config(&first))
+        .await
+        .unwrap();
+    enroll(&phone, &first).await;
+    phone.node.shutdown().await;
+    let other = GatewayConfig {
+        allow_loopback_http: true,
+        timeout: Duration::from_secs(5),
+        ..GatewayConfig::new(&second.url(), AUD2)
+    };
+    let node = reopen_as_with_gateway(
+        &phone.dir,
+        &phone.keystore,
+        &phone_spec,
+        PushSenders::default(),
+        other,
+    )
+    .await
+    .unwrap();
+    let old = std::mem::replace(&mut phone.node, node);
+    drop(old);
+    until("the upkeep registered with the new gateway", || async {
+        second.counts().register >= 1
+    })
+    .await;
+    let before = second.delivered().len();
+    let device = phone
+        .node
+        .api()
+        .register_push(PushRegistrationRequest {
+            platform: PushPlatform::Fcm,
+            token: FCM_TOKEN.into(),
+            topic: None,
+        })
+        .await
+        .unwrap();
+    assert!(!device.via_gateway, "another gateway's grant is not kept");
+    assert_eq!(
+        second.delivered().len(),
+        before + 1,
+        "a challenge from the new gateway"
+    );
+    assert!(phone.node.gateway_grant_for_tests().await.is_none());
+    let challenge = second.delivered().last().unwrap().payload.clone();
+    phone
+        .node
+        .api()
+        .push_gateway_challenge(&challenge)
+        .await
+        .unwrap();
+    assert_eq!(second.counts().confirm, 1);
+    assert_eq!(first.counts().register, 1, "the old gateway is left alone");
+    assert!(phone.node.gateway_grant_for_tests().await.is_some());
     phone.node.shutdown().await;
 }

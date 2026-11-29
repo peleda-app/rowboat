@@ -588,6 +588,61 @@ fn encodings_are_pinned_for_other_implementations() {
     );
 }
 
+fn fixed_sealed() -> Vec<u8> {
+    let mut b = vec![rowboat_push::PUSH_VERSION];
+    b.extend_from_slice(&u16::try_from(XWING_ENC).unwrap().to_be_bytes());
+    b.extend((0..XWING_ENC + rowboat_push::BUCKETS[0] + 16).map(|i| (i * 7 % 251) as u8));
+    assert!(sealed_shape_ok(&b));
+    b
+}
+
+#[test]
+fn enrollment_and_sealed_pushes_are_pinned_for_other_implementations() {
+    let device = key(1);
+    let digest = |b: &[u8]| blake3::hash(b).to_hex().to_string();
+    let ch = issue_challenge(&keys(), &register(&device), NOW - 10_000);
+    assert_eq!(
+        digest(&encode_challenge(&ch)),
+        "2ce692b60dee68594d71d15ee29021ee13ecf8f384827fc25092ce05843e08f8"
+    );
+    let confirm = Confirm {
+        v: REGISTER_VERSION,
+        audience: AUD.into(),
+        device: device.verifying_key().to_bytes(),
+        target: target(),
+        issued_ms: ch.issued_ms,
+        code: ch.code,
+    }
+    .sign(&device);
+    assert_eq!(
+        digest(&confirm),
+        "dda96d36f942678bf02081c1c4280b1eca968c89051c5dbf9a85a2ad56076a4c"
+    );
+    let receipt = verify_confirm(&confirm, AUD, &keys(), NOW - 9_000)
+        .unwrap()
+        .1;
+    assert_eq!(
+        receipt,
+        receipt_for(&device, &target(), &keys(), NOW - 10_000)
+    );
+    assert_eq!(
+        digest(&receipt.encode()),
+        "f9fb429fa1b34198b5310b357e8765cbf147312d59a923f330ef38f8d0c4c2c7"
+    );
+    assert_eq!(decode_receipt(&receipt.encode()).unwrap(), receipt);
+    let cap = capability(&device, &key(2)).sign(&device);
+    let sealed = Push {
+        priority: Priority::Normal,
+        ..push(cap, Content::Sealed(fixed_sealed()))
+    }
+    .sign(&key(2));
+    assert_eq!(
+        digest(&sealed),
+        "6000d19abf7ad08f40adefebb16b04dc721c9e54f591c2cf7a1c5a665aafc002"
+    );
+    assert!(verify_push(&sealed, AUD, &keys(), NOW).is_ok());
+}
+
 #[test]
 fn rowboat_seals_with_the_x_wing_encapsulation_length() {
     let s = sealed();

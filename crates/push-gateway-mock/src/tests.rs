@@ -126,3 +126,23 @@ async fn it_plays_the_whole_flow_with_the_gateways_answers() {
         "an oversized body never reaches the handler"
     );
 }
+
+#[tokio::test]
+async fn a_stalled_answer_waits_once() {
+    let mock = GatewayMock::start(AUD, [42; 32], NOW).await;
+    let device = SigningKey::from_bytes(&[1; 32]);
+    let reg = Register {
+        v: REGISTER_VERSION,
+        audience: AUD.into(),
+        device: device.verifying_key().to_bytes(),
+        target: target(),
+        at_ms: NOW,
+    };
+    mock.stall_next(std::time::Duration::from_millis(400));
+    let started = std::time::Instant::now();
+    assert_eq!(post(&mock, "/v1/register", reg.sign(&device)).await.0, 202);
+    assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+    let again = std::time::Instant::now();
+    assert_eq!(post(&mock, "/v1/register", reg.sign(&device)).await.0, 202);
+    assert!(again.elapsed() < std::time::Duration::from_millis(400));
+}

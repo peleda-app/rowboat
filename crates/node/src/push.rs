@@ -349,7 +349,7 @@ pub(crate) async fn withdraw(
     }
 }
 
-async fn write_at(
+pub(crate) async fn write_at(
     core: &Core,
     key: RecordKey,
     body: Option<Vec<u8>>,
@@ -595,7 +595,7 @@ pub(crate) async fn register(
     ensure_loaded(core).await;
     let m = core.group.membership()?;
     let previous = core.notifier.registration(&m, &m.node());
-    let kept = gateway::carried(previous.as_ref(), &registration);
+    let kept = gateway::carried(core, previous.as_ref(), &registration);
     let enrolled = kept.is_some();
     let registration = registration
         .with_gateway(kept)
