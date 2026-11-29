@@ -710,6 +710,38 @@ pub async fn test_node_on(
     })
 }
 
+/// A started test node in a new temporary directory using the blind sync instance `blind`
+/// ([`crate::NodeBuilder::blind_sync`]).
+pub async fn test_node_with_blind(
+    clock: Arc<dyn crate::Clock>,
+    blind: crate::BlindSync,
+) -> Result<TestNode, BuildError> {
+    let dir = Arc::new(tempfile::tempdir().map_err(|_| BuildError::DataDir)?);
+    let fakes = FakeProviders::new();
+    let keystore = MemoryKeystore::new();
+    let content: Arc<dyn Content> = Arc::new(rinse_mail_direct::DirectContent::new());
+    let ks: Arc<dyn Keystore> = Arc::new(keystore.clone());
+    let node = Node::builder()
+        .profile(Profile::Test(fast(0)))
+        .data_dir(dir.path().join("node"))
+        .keystore(ks)
+        .content(content)
+        .providers(fakes.providers())
+        .alias_services(fakes.alias_services())
+        .clock(clock)
+        .without_flush()
+        .blind_sync(blind)
+        .build()
+        .await?;
+    node.start().await;
+    Ok(TestNode {
+        node,
+        fakes,
+        keystore,
+        dir,
+    })
+}
+
 /// A started test node with these alias services instead of the fakes' memory service.
 pub async fn test_node_with_aliases(
     connectors: Vec<Arc<dyn rowboat_aliases::AliasConnector>>,

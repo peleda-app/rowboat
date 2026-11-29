@@ -253,6 +253,7 @@ pub struct NodeBuilder {
     label: Option<String>,
     advertise: Vec<std::net::SocketAddr>,
     relay_tickets: Option<crate::RelayTickets>,
+    blind: Option<crate::BlindSync>,
     #[cfg(feature = "testing")]
     flush: bool,
 }
@@ -333,6 +334,8 @@ pub(crate) struct Core {
     pub original: crate::original::Original,
     /// The relay ticket source and the ticket it last gave.
     pub relay: crate::relay::Relay,
+    /// The blind sync instance and the node's client of it.
+    pub blind: crate::blind::Blind,
 }
 
 impl Core {
@@ -440,6 +443,7 @@ impl Node {
             label: None,
             advertise: Vec::new(),
             relay_tickets: None,
+            blind: None,
         }
     }
 
@@ -646,6 +650,14 @@ impl NodeBuilder {
     /// Without it, or with endpoints that have no relays, the node uses relays on their free tier.
     pub fn relay_tickets(mut self, tickets: crate::RelayTickets) -> Self {
         self.relay_tickets = Some(tickets);
+        self
+    }
+
+    /// The blind sync instance for the group (docs/BLIND.md): `enable_blind_sync` certifies it in
+    /// the group's log and enrolls the group, `blind_sync_status` reports it. Without it the
+    /// blind sync calls answer `Off` or `Unavailable`.
+    pub fn blind_sync(mut self, blind: crate::BlindSync) -> Self {
+        self.blind = Some(blind);
         self
     }
 
@@ -1176,6 +1188,7 @@ impl NodeBuilder {
                 self.profile.view_cache_bytes(),
             ),
             relay: crate::relay::Relay::new(self.relay_tickets),
+            blind: crate::blind::Blind::new(self.blind),
         });
         crate::activity::load(&core).await;
         if let Some(g) = core.notifier.gateway.as_ref() {

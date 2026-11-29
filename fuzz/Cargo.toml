@@ -25,6 +25,7 @@ rowboat = { path = "../apps/rowboat" }
 rowboat-push = { path = "../crates/push" }
 rowboat-push-gateway = { path = "../crates/push-gateway" }
 rowboat-blind = { path = "../crates/blind" }
+rowboat-blind-client = { path = "../crates/blind-client" }
 rowboat-rules = { path = "../crates/rules" }
 rowboat-remote = { path = "../crates/remote" }
 rowboat-push-send-link = { path = "../crates/push-send-link" }
@@ -190,6 +191,13 @@ bench = false
 [[bin]]
 name = "blind_records"
 path = "fuzz_targets/blind_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blind_client"
+path = "fuzz_targets/blind_client.rs"
 test = false
 doc = false
 bench = false

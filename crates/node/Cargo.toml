@@ -91,6 +91,9 @@ postcard.workspace = true
 skein-storage-tiered.workspace = true
 rowboat-endpoint.workspace = true
 rowboat-relay.workspace = true
+rowboat-blind.workspace = true
+rowboat-blind-client.workspace = true
+baton-mailbox.workspace = true
 rowboat-edge.workspace = true
 rowboat-endpoint-iroh.workspace = true
 baton-lease.workspace = true
@@ -119,6 +122,8 @@ rinse-mail-direct = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+baton-drop.workspace = true
+baton-mailbox-memory.workspace = true
 rowboat-relay-memory.workspace = true
 baton-relay-local.workspace = true
 baton-ticket.workspace = true
@@ -202,6 +207,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "relay"
+required-features = ["testing"]
+
+[[test]]
+name = "blind"
 required-features = ["testing"]
 
 [lints]

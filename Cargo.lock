@@ -5216,6 +5216,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowboat-blind-client"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "baton-core",
+ "baton-drop",
+ "baton-group",
+ "baton-identity",
+ "baton-keys",
+ "baton-lease",
+ "baton-mailbox",
+ "baton-mailbox-memory",
+ "baton-seal",
+ "blake3",
+ "bytes",
+ "postcard",
+ "proptest",
+ "rowboat-blind",
+ "rowboat-blind-server",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "rowboat-blind-server"
 version = "0.0.0"
 dependencies = [
@@ -5508,6 +5535,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "baton-core",
+ "baton-drop",
  "baton-group",
  "baton-identity",
  "baton-keys",
@@ -5516,6 +5544,8 @@ dependencies = [
  "baton-lease-server",
  "baton-link",
  "baton-link-iroh",
+ "baton-mailbox",
+ "baton-mailbox-memory",
  "baton-relay-local",
  "baton-signal",
  "baton-signal-local",
@@ -5544,6 +5574,8 @@ dependencies = [
  "rowboat-aliases",
  "rowboat-aliases-memory",
  "rowboat-api",
+ "rowboat-blind",
+ "rowboat-blind-client",
  "rowboat-category",
  "rowboat-category-bento",
  "rowboat-compose",

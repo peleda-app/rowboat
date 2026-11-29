@@ -1927,6 +1927,23 @@ impl NodeApi for Api {
         Ok(crate::relay::status(self.core()))
     }
 
+    async fn blind_sync_status(&self) -> Result<rowboat_api::BlindSyncStatus, NodeError> {
+        crate::blind::status(self.core()).await
+    }
+
+    async fn enable_blind_sync(
+        &self,
+        ticket: Option<&[u8]>,
+    ) -> Result<rowboat_api::BlindSyncStatus, NodeError> {
+        self.unlocked()?;
+        crate::blind::enable(self.core(), ticket).await
+    }
+
+    async fn disable_blind_sync(&self) -> Result<rowboat_api::BlindSyncStatus, NodeError> {
+        self.unlocked()?;
+        crate::blind::disable(self.core()).await
+    }
+
     async fn takeover_delay(&self) -> Result<rowboat_api::TakeoverDelay, NodeError> {
         crate::push::takeover(self.core()).await
     }
