@@ -965,6 +965,12 @@ impl Node {
             .collect()
     }
 
+    /// How many sends this node queued, or is still queueing for a caller that may have gone,
+    /// and has not seen settle.
+    pub fn sends_in_flight_for_tests(&self) -> usize {
+        self.core.sends.len()
+    }
+
     /// How many of this node's draft saves wait for the owner's index.
     pub async fn unsent_drafts_for_tests(&self) -> usize {
         match self.core.replication() {

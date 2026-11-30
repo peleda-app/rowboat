@@ -349,11 +349,10 @@ impl Api {
         mut draft: Draft,
         draft_id: DraftId,
         body: CommandBody,
+        preset: skein_core::CommandId,
     ) -> Result<SendQueued, NodeError> {
         let core = self.core();
         let created = Timestamp::now();
-        let preset = skein_core::CommandId::generate();
-        core.sends.announce(preset.as_str());
         let submitted = self.submit_as(&draft.account, preset.clone(), body).await;
         let command = match submitted {
             Ok(c) => c,
@@ -1627,7 +1626,9 @@ impl NodeApi for Api {
             dry_run: false,
         };
         let api = Api(self.0.clone());
-        tokio::spawn(async move { api.queue_send(draft, draft_id, body).await })
+        let preset = skein_core::CommandId::generate();
+        core.sends.announce(preset.as_str());
+        tokio::spawn(async move { api.queue_send(draft, draft_id, body, preset).await })
             .await
             .map_err(|_| NodeError::Unavailable)?
     }

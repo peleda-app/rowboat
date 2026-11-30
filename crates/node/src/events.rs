@@ -91,6 +91,10 @@ impl Sends {
         }
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.map().len()
+    }
+
     pub(crate) fn contains(&self, command: &str) -> bool {
         self.map().contains_key(command)
     }

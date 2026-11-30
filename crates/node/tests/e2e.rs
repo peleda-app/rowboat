@@ -1833,25 +1833,49 @@ async fn a_send_dropped_by_its_caller_still_keeps_and_settles_its_draft() {
     })
     .await;
     let mut events = api.events();
+    // The hub drops events for a subscriber that falls behind, so they are read while the sends run.
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let reported = tokio::spawn(async move {
+        let mut settled = std::collections::BTreeSet::new();
+        loop {
+            let e = tokio::select! {
+                biased;
+                Some(e) = events.next() => e,
+                _ = &mut stopped => break,
+            };
+            match e {
+                NodeEvent::SendSettled {
+                    command,
+                    outcome: SendOutcome::Sent { .. },
+                    ..
+                } => {
+                    settled.insert(command);
+                }
+                NodeEvent::Lagged { missed } => panic!("the test lost {missed} events"),
+                _ => {}
+            }
+        }
+        settled
+    });
+    let draft = |subject: String| Draft {
+        id: None,
+        account: account.clone(),
+        to: vec![Recipient {
+            name: None,
+            address: EmailAddress::new("sam@example.org").unwrap(),
+        }],
+        cc: vec![],
+        bcc: vec![],
+        subject,
+        text: "See you at the garden.".into(),
+        reply: None,
+        attachments: vec![],
+        cursor: None,
+        revision: 0,
+    };
     let mut queued_commands = Vec::new();
     for polls in 1..80 {
-        let draft = Draft {
-            id: None,
-            account: account.clone(),
-            to: vec![Recipient {
-                name: None,
-                address: EmailAddress::new("sam@example.org").unwrap(),
-            }],
-            cc: vec![],
-            bcc: vec![],
-            subject: format!("Dropped after {polls}"),
-            text: "See you at the garden.".into(),
-            reply: None,
-            attachments: vec![],
-            cursor: None,
-            revision: 0,
-        };
-        let mut sending = Box::pin(api.send(draft));
+        let mut sending = Box::pin(api.send(draft(format!("Dropped after {polls}"))));
         for _ in 0..polls {
             if let Poll::Ready(r) = futures::poll!(&mut sending) {
                 queued_commands.push(r.unwrap().command);
@@ -1861,8 +1885,26 @@ async fn a_send_dropped_by_its_caller_still_keeps_and_settles_its_draft() {
         }
         drop(sending);
     }
-    until("every queued send to go out", || async {
-        api.outbox().await.unwrap().is_empty()
+    // Polls count no blocking work, so under load the sweep may miss the queued drop point.
+    until("the sweep's sends to settle", || async {
+        t.node.sends_in_flight_for_tests() == 0
+    })
+    .await;
+    let mut sending = Box::pin(api.send(draft("Dropped once queued".into())));
+    loop {
+        if let Poll::Ready(r) = futures::poll!(&mut sending) {
+            panic!("a send answered before it was in flight: {r:?}");
+        }
+        if t.node.sends_in_flight_for_tests() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    drop(sending);
+    // A dropped caller leaves its send queueing on a task of its own, so an empty outbox alone
+    // may still precede a submit; a send leaves the node's in-flight set only once it settled.
+    until("every queued send to go out and settle", || async {
+        t.node.sends_in_flight_for_tests() == 0 && api.outbox().await.unwrap().is_empty()
     })
     .await;
     let delivered = t.fakes.sender().deliveries().len();
@@ -1889,19 +1931,8 @@ async fn a_send_dropped_by_its_caller_still_keeps_and_settles_its_draft() {
         tombstones, delivered,
         "every sent message's draft was kept, then settled"
     );
-    let mut settled = std::collections::BTreeSet::new();
-    while let Ok(Some(e)) =
-        tokio::time::timeout(std::time::Duration::from_secs(5), events.next()).await
-    {
-        if let NodeEvent::SendSettled {
-            command,
-            outcome: SendOutcome::Sent { .. },
-            ..
-        } = e
-        {
-            settled.insert(command);
-        }
-    }
+    stop.send(()).unwrap();
+    let settled = reported.await.unwrap();
     assert_eq!(
         settled.len(),
         delivered,
