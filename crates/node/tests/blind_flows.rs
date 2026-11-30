@@ -194,11 +194,16 @@ struct Two {
 /// A desktop that leads an account and a phone in its group, both with the instance, blind sync
 /// turned on by the desktop.
 async fn two() -> Two {
+    two_with_undo(0).await
+}
+
+async fn two_with_undo(desktop_undo_ms: i64) -> Two {
     let memory = MemoryEndpoints::new();
     let endpoints: Arc<dyn Endpoints> = Arc::new(memory.clone());
     let fakes = FakeProviders::new();
     let (_, blind) = instance().await;
-    let desktop_spec = spec(NodeClass::Desktop, &fakes, &endpoints);
+    let mut desktop_spec = spec(NodeClass::Desktop, &fakes, &endpoints);
+    desktop_spec.timing.undo_ms = desktop_undo_ms;
     let phone_spec = spec(NodeClass::Phone, &fakes, &endpoints);
     let desktop = test_node_as_with_blind(&desktop_spec, blind.clone())
         .await
@@ -454,6 +459,80 @@ async fn held_sends_survive_a_restart_of_the_device_with_their_state_and_settle_
         }
     }
     assert_eq!(again, 0, "each settles once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_the_owner_accepted_still_settles_as_a_send_after_the_device_restarts() {
+    log();
+    let mut t = two_with_undo(20_000).await;
+    sent_mailbox(&t.phone, &t.account).await;
+    let phone_api = t.phone.node.api();
+    let queued = phone_api
+        .send(draft(
+            &t.account,
+            "Accepted",
+            "Accepted before the restart.",
+        ))
+        .await
+        .unwrap();
+    let ours = [queued.command.clone()];
+    until("the owner to accept the send", || async {
+        held(&*phone_api, &ours).await.is_empty()
+    })
+    .await;
+    assert!(
+        t.fakes.sender().deliveries().is_empty(),
+        "still in the undo window"
+    );
+    drop(phone_api);
+
+    let endpoints: Arc<dyn Endpoints> = Arc::new(t.memory.clone());
+    let phone_spec = spec(NodeClass::Phone, &t.fakes, &endpoints);
+    rebuilt(&mut t.phone, &phone_spec, &t.blind).await;
+    let phone_api = t.phone.node.api();
+    let mut events = phone_api.events();
+    assert!(
+        t.fakes.sender().deliveries().is_empty(),
+        "restarted before the send ran"
+    );
+
+    let mut commands = 0;
+    let outcome = within("the send to settle on the phone", async {
+        while let Some(e) = events.next().await {
+            match e {
+                NodeEvent::SendSettled {
+                    command, outcome, ..
+                } if command == queued.command
+                    && !matches!(outcome, SendOutcome::Waiting { .. }) =>
+                {
+                    return outcome;
+                }
+                NodeEvent::CommandSettled { command, .. } if command == queued.command => {
+                    commands += 1;
+                }
+                _ => {}
+            }
+        }
+        panic!("events ended");
+    })
+    .await;
+    assert_eq!(outcome, SendOutcome::Sent { refused: 0 });
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(10), events.next()).await {
+        match e {
+            NodeEvent::CommandSettled { command, .. } if command == queued.command => {
+                commands += 1;
+            }
+            NodeEvent::SendSettled {
+                command, outcome, ..
+            } if command == queued.command => {
+                panic!("settled again: {outcome:?}");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(commands, 0, "never settled as a plain command");
+    assert_eq!(t.fakes.sender().deliveries().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

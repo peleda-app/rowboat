@@ -60,6 +60,8 @@ pub enum Mode {
     Oversized,
     /// `403 no_entitlement`: control found the entitlement lapsed.
     Lapsed,
+    /// Tickets signed by the edge key under another domain.
+    OtherDomain,
 }
 
 struct Pending {
@@ -95,8 +97,12 @@ pub struct MockPortal {
     pub replay_next: AtomicU32,
     /// How many renewals are answered `503`.
     pub fail_next: AtomicU32,
-    /// How many renewals are answered `429` with `Retry-After: 120`.
+    /// How many renewals are answered `429` with `Retry-After` of [`MockPortal::throttle_secs`].
     pub throttle_next: AtomicU32,
+    /// The seconds of the throttled answers' `Retry-After` (120 by default).
+    pub throttle_secs: AtomicU64,
+    /// When set, pending fetches carry this `retry_after` in the body and no `Retry-After` header.
+    pub pending_retry: Mutex<Option<u64>>,
     /// Renewals received.
     pub posts: AtomicU32,
     /// Fetches received.
@@ -142,6 +148,8 @@ impl MockPortal {
             replay_next: AtomicU32::new(0),
             fail_next: AtomicU32::new(0),
             throttle_next: AtomicU32::new(0),
+            throttle_secs: AtomicU64::new(120),
+            pending_retry: Mutex::new(None),
             posts: AtomicU32::new(0),
             fetches: AtomicU32::new(0),
             registrations: Mutex::default(),
@@ -291,7 +299,12 @@ impl MockPortal {
         } else {
             self.edge.clone()
         };
-        baton_ticket::sign_ticket(&rowboat_edge::domain(), &signer, &t).unwrap()
+        let domain = if mode == Mode::OtherDomain {
+            baton_ticket::Domain::new("other-edge").unwrap()
+        } else {
+            rowboat_edge::domain()
+        };
+        baton_ticket::sign_ticket(&domain, &signer, &t).unwrap()
     }
 }
 
@@ -362,8 +375,8 @@ async fn renew(State(m): State<Arc<MockPortal>>, request: Request) -> Response {
         .is_ok()
     {
         let mut r = refuse(429, "rate_limited");
-        r.headers_mut()
-            .insert("retry-after", "120".parse().unwrap());
+        let secs = m.throttle_secs.load(Ordering::SeqCst).to_string();
+        r.headers_mut().insert("retry-after", secs.parse().unwrap());
         return r;
     }
     let (key, nonce) = match m.authenticate(&method, &path, &h, &body) {
@@ -457,6 +470,12 @@ async fn fetch(State(m): State<Arc<MockPortal>>, request: Request) -> Response {
     }
     if p.polls_left > 0 {
         p.polls_left -= 1;
+        if let Some(secs) = *m.pending_retry.lock().unwrap() {
+            return reply(
+                202,
+                serde_json::json!({"request": HEXLOWER.encode(&id), "state": "pending", "retry_after": secs}),
+            );
+        }
         let mut r = reply(
             202,
             serde_json::json!({"request": HEXLOWER.encode(&id), "state": "pending", "retry_after": 5}),

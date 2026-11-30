@@ -20,8 +20,8 @@ use tracing::{info, warn};
 
 use crate::commands::{
     CMDKEY_TTL_MS, COMMAND_PROTOCOL, COMMAND_TTL_MS, COMMAND_VERSION, CmdKey, CmdMsg, CmdState,
-    MAX_FRAME, MAX_OUTBOX, OUTBOX_V, OutboxEntry, RemoteRequest, SYNC_TTL_MS, decode_msg,
-    decode_request, derive_queue_id, reason_ok,
+    MAX_FRAME, MAX_OUTBOX, OUTBOX_V, OutboxEntry, RemoteRequest, SEND_MARK_TTL_MS, SYNC_TTL_MS,
+    decode_msg, decode_request, derive_queue_id, reason_ok,
 };
 use crate::handover::{HANDOVER_PROTOCOL, MAX_STATE, Offer};
 use crate::heads::{HEAD_PROTOCOL, HEAD_VERSION, HeadMsg, MAX_ACCOUNTS, WireHead};
@@ -38,6 +38,7 @@ const STAGED: &str = "rowboat/handover";
 const CMDKEYS: &str = "rowboat/cmdkeys";
 const ATTEMPTED: &str = "rowboat/attempted";
 const CANCELS: &str = "rowboat/cancels";
+const SENDS: &str = "rowboat/sends";
 const MAX_SERVED: usize = 8;
 const MAX_PRUNE: usize = 10_000;
 
@@ -1092,17 +1093,78 @@ impl Replication {
             }),
         };
         let command = self.issue(account, &request, key.as_str(), COMMAND_TTL_MS)?;
-        self.enqueue(OutboxEntry {
-            v: OUTBOX_V,
-            account: account.to_string(),
-            queue: queue.to_string(),
-            command,
-            blob,
-            expires_at: (self.now)().0 + COMMAND_TTL_MS,
-            send,
-        })
-        .await?;
+        if send {
+            self.local
+                .control
+                .put(
+                    &self.tenant,
+                    &format!("{SENDS}/{queue}"),
+                    Bytes::copy_from_slice(&(self.now)().0.to_be_bytes()),
+                    Expect::Any,
+                )
+                .await
+                .map_err(storage)?;
+        }
+        let queued = self
+            .enqueue(OutboxEntry {
+                v: OUTBOX_V,
+                account: account.to_string(),
+                queue: queue.to_string(),
+                command,
+                blob,
+                expires_at: (self.now)().0 + COMMAND_TTL_MS,
+                send,
+            })
+            .await;
+        if let Err(e) = queued {
+            if send {
+                self.forget_send(queue.as_str()).await;
+            }
+            return Err(e);
+        }
         Ok(queue)
+    }
+
+    /// The sends issued here whose outcome this node has not seen yet ([`Replication::forget_send`]
+    /// not called), from submit on, whether or not the owner already answered; markers older than
+    /// [`SEND_MARK_TTL_MS`] are dropped. At most [`MAX_OUTBOX`] are listed.
+    pub async fn sends(&self) -> Result<Vec<String>, SyncError> {
+        let paths = self
+            .local
+            .control
+            .list(&self.tenant, SENDS, None, MAX_OUTBOX)
+            .await
+            .map_err(storage)?;
+        let now = (self.now)().0;
+        let mut out = Vec::new();
+        for path in paths {
+            let Some(queue) = path.rsplit('/').next() else {
+                continue;
+            };
+            let at = match self.local.control.get(&self.tenant, &path).await {
+                Ok(Some((bytes, _))) => {
+                    <[u8; 8]>::try_from(&bytes[..]).ok().map(i64::from_be_bytes)
+                }
+                _ => continue,
+            };
+            match at {
+                Some(at) if now.saturating_sub(at) <= SEND_MARK_TTL_MS => {
+                    out.push(queue.to_owned())
+                }
+                _ => self.forget_send(queue).await,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Forgets that `queue` is a send issued here: its outcome was seen or it was cancelled.
+    /// Idempotent; a storage failure leaves the marker until [`SEND_MARK_TTL_MS`].
+    pub async fn forget_send(&self, queue: &str) {
+        let _ = self
+            .local
+            .control
+            .delete(&self.tenant, &format!("{SENDS}/{queue}"), Expect::Any)
+            .await;
     }
 
     /// Asks the owner of `account` to cancel the send `command` issued here. Only the owner's

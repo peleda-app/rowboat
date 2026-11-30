@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use baton_ticket::{Domain, Ticket, TicketError, service};
+use baton_ticket::{Ticket, TicketError, service};
 use ed25519_dalek::SigningKey;
 use futures::future::BoxFuture;
 use rowboat_relay::{TicketSource, TicketSourceError, accept_for, renew_at, retry_after};
@@ -42,7 +42,8 @@ pub const DENY_MS: u64 = rowboat_relay::RETRY_MAX_MS;
 pub const ATTEMPTS: u32 = 4;
 
 /// Longest wait between two attempts of one request, whatever `Retry-After` says; a longer
-/// `Retry-After` ends the call and holds the next one back instead.
+/// `Retry-After` ends the call and holds the next one back instead, for at most
+/// [`rowboat_relay::RETRY_MAX_MS`] and never past half the time a held ticket has left.
 pub const MAX_ATTEMPT_WAIT: Duration = Duration::from_secs(30);
 
 /// Most characters of a device label.
@@ -55,8 +56,6 @@ pub struct PortalConfig {
     pub endpoint: String,
     /// The edge key tickets must be signed with (Peleda's, pinned by the app).
     pub signer: [u8; 32],
-    /// The domain tickets are signed under (Peleda's edge domain by default).
-    pub domain: Domain,
     /// Whether blind sync tickets are asked for with relay tickets.
     pub sync: bool,
     /// The label the device registers with (cut to [`MAX_LABEL`] characters, controls dropped).
@@ -79,7 +78,6 @@ impl PortalConfig {
         Self {
             endpoint: endpoint.into(),
             signer,
-            domain: rowboat_edge::domain(),
             sync: true,
             label: None,
             timeout: Duration::from_secs(30),
@@ -206,7 +204,7 @@ enum Fetched {
 /// Guarantees: requests are signed by the node's link key only (the secret never leaves the
 /// process and is wiped on drop); every request carries a fresh random nonce; a ticket is
 /// returned and kept only after it verified under [`PortalConfig::signer`] and
-/// [`PortalConfig::domain`], bound to `Subject::Node` of this key and granting its service; a
+/// Peleda's edge domain (the one relays and the blind instance check), bound to `Subject::Node` of this key and granting its service; a
 /// held ticket is returned until [`rowboat_relay::renew_at`], then renewed; a key other than this
 /// source's gets [`TicketSourceError::NoEntitlement`] without a request; calls are serialized, so
 /// concurrent callers share one renewal.
@@ -474,7 +472,11 @@ impl HttpTickets {
                     }
                     return match (reply.status, answer.state.as_str()) {
                         (202, "pending") => Ok(Fetched::Pending(
-                            reply.retry_after.or(answer.retry_after).unwrap_or(5),
+                            reply
+                                .retry_after
+                                .or(answer.retry_after)
+                                .unwrap_or(5)
+                                .min(rowboat_relay::RETRY_MAX_MS / 1000),
                         )),
                         (200, "issued") => Ok(Fetched::Issued(answer)),
                         _ => Err(Fail::Refused(TicketError::Malformed)),
@@ -503,7 +505,7 @@ impl HttpTickets {
             let result = match wire::parse_ticket(&t.ticket) {
                 None => Err(TicketSourceError::Refused(TicketError::Malformed)),
                 Some(bytes) => accept_for(
-                    &self.config.domain,
+                    &rowboat_edge::domain(),
                     &self.config.signer,
                     &self.public,
                     s.code(),
@@ -629,8 +631,14 @@ impl HttpTickets {
         let now = self.now();
         let expires = st.slot(s).held.as_ref().map(|(_, t)| t.expires_at);
         let failed = |st: &mut State, e: TicketSourceError, hint: Option<u64>| {
-            let wait =
-                retry_after(st.failures, now, expires).max(hint.unwrap_or(0).saturating_mul(1000));
+            let hint_ms = hint
+                .unwrap_or(0)
+                .min(rowboat_relay::RETRY_MAX_MS / 1000)
+                .saturating_mul(1000);
+            let mut wait = retry_after(st.failures, now, expires).max(hint_ms);
+            if let Some(e) = expires.filter(|e| *e > now) {
+                wait = wait.min(((e - now) / 2).max(rowboat_relay::RETRY_MIN_MS / 4));
+            }
             st.failures = st.failures.saturating_add(1);
             st.not_before = now.saturating_add(wait);
             st.last = Some(e.clone());

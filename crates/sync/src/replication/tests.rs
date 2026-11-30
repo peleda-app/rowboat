@@ -2467,3 +2467,66 @@ async fn a_later_save_never_revives_a_draft_behind_a_send_or_deleted() {
 
 mod parking;
 mod snapshots;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_stays_marked_after_the_owner_accepted_it_until_it_is_forgotten() {
+    let w = world().await;
+    write(&w.a, &w.account, 1, 2, 2, 1).await;
+    w.b.r.round().await;
+    let blob =
+        w.b.local
+            .blobs
+            .put(
+                &tenant(),
+                Bytes::from_static(b"From: ada@example.com\r\nTo: bob@example.org\r\n\r\nhi\r\n"),
+            )
+            .await
+            .unwrap();
+    let send =
+        w.b.r
+            .submit(&w.account, send_body(blob, "ada@example.com"))
+            .await
+            .unwrap();
+    let plain = w.b.r.submit(&w.account, flags(&w.account)).await.unwrap();
+    eventually("the outbox to drain", || async {
+        w.b.r.flush().await;
+        w.b.r.outbox_len() == 0
+    })
+    .await;
+    assert_eq!(w.b.r.sends().await.unwrap(), vec![send.to_string()]);
+    assert!(!w.b.r.sends().await.unwrap().contains(&plain.to_string()));
+    assert!(
+        w.a.r.sends().await.unwrap().is_empty(),
+        "only the issuer marks it"
+    );
+
+    let restarted = Replication::new(
+        tenant(),
+        Arc::new(Peers::new(w.b.m.clone())),
+        w.b.local.clone(),
+        w.b.local.clone(),
+        Arc::new(LocalSignal::new()),
+        w.b.host.clone(),
+        w.clock.now(),
+        config(),
+    );
+    restarted.load().await.unwrap();
+    assert!(restarted.pending().is_empty());
+    assert_eq!(restarted.sends().await.unwrap(), vec![send.to_string()]);
+
+    restarted.forget_send(send.as_str()).await;
+    restarted.forget_send(send.as_str()).await;
+    assert!(restarted.sends().await.unwrap().is_empty());
+
+    let old =
+        w.b.r
+            .submit(&w.account, send_body(blob, "ada@example.com"))
+            .await
+            .unwrap();
+    assert_eq!(w.b.r.sends().await.unwrap(), vec![old.to_string()]);
+    w.clock.advance(crate::commands::SEND_MARK_TTL_MS + 1);
+    assert!(
+        w.b.r.sends().await.unwrap().is_empty(),
+        "a marker whose outcome never came is dropped after its lifetime"
+    );
+}

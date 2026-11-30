@@ -260,6 +260,7 @@ async fn tickets_for_another_subject_are_refused_and_never_kept() {
         (Mode::WrongSubject, TicketError::WrongSubject),
         (Mode::MemberSubject, TicketError::WrongSubject),
         (Mode::Forged, TicketError::BadSignature),
+        (Mode::OtherDomain, TicketError::BadSignature),
         (Mode::Expired, TicketError::Expired),
         (Mode::SwappedServices, TicketError::NoGrant),
     ] {
@@ -420,4 +421,60 @@ async fn sync_tickets_can_be_turned_off() {
         Err(TicketSourceError::NoEntitlement)
     );
     assert_eq!(w.posts(), 1);
+}
+
+#[tokio::test]
+async fn a_huge_pending_retry_after_never_holds_renewal_back_past_the_backoff_cap() {
+    let w = world().await;
+    let s = w.source_with(20, |c| c.poll_budget = Duration::from_secs(12));
+    w.mock.register(s.key(), w.group);
+    w.mock.pending_polls.store(1, Ordering::SeqCst);
+    *w.mock.pending_retry.lock().unwrap() = Some(u64::MAX);
+    assert_eq!(
+        s.ticket(&s.key()).await,
+        Err(TicketSourceError::Unavailable)
+    );
+    assert_eq!(w.posts(), 1);
+    *w.mock.pending_retry.lock().unwrap() = None;
+    w.mock.pending_polls.store(0, Ordering::SeqCst);
+    w.advance(rowboat_relay::RETRY_MAX_MS + 1);
+    assert!(s.ticket(&s.key()).await.is_ok());
+    assert!(s.sync_ticket(&s.key()).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_day_long_retry_after_is_capped_at_the_backoff_cap() {
+    let w = world().await;
+    let s = w.registered(21);
+    w.mock.throttle_secs.store(86_400, Ordering::SeqCst);
+    w.mock.throttle_next.store(1, Ordering::SeqCst);
+    assert_eq!(
+        s.ticket(&s.key()).await,
+        Err(TicketSourceError::Unavailable)
+    );
+    w.advance(rowboat_relay::RETRY_MAX_MS + 1);
+    assert!(s.ticket(&s.key()).await.is_ok());
+    assert_eq!(w.posts(), 2);
+}
+
+#[tokio::test]
+async fn a_long_retry_after_keeps_the_last_attempts_before_a_held_ticket_expires() {
+    let w = world().await;
+    let s = w.registered(22);
+    let held = s.ticket(&s.key()).await.unwrap();
+    let t = accept(&w.domain(), &w.mock.signer(), &s.key(), &held, w.now()).unwrap();
+    w.clock
+        .store(t.expires_at - 20 * 60 * 1000, Ordering::SeqCst);
+    w.mock.throttle_secs.store(86_400, Ordering::SeqCst);
+    w.mock.throttle_next.store(1, Ordering::SeqCst);
+    assert_eq!(
+        s.ticket(&s.key()).await,
+        Err(TicketSourceError::Unavailable)
+    );
+    assert_eq!(w.posts(), 2);
+    w.advance(10 * 60 * 1000 + 1);
+    assert!(w.now() < t.expires_at);
+    let renewed = s.ticket(&s.key()).await.unwrap();
+    assert_ne!(renewed, held);
+    assert_eq!(w.posts(), 3);
 }

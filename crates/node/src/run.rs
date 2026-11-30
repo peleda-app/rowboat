@@ -53,6 +53,7 @@ impl Node {
         let core = self.core.clone();
         let timing = core.profile.timing();
         let mut tasks = Vec::new();
+        load_sends(&core).await;
 
         let liveness: Arc<dyn Liveness> = core.arbiter.clone();
         let leases: Arc<dyn Leases> = core.arbiter.clone();
@@ -172,7 +173,6 @@ impl Node {
             follower.run(follow_timing, self.stop.subscribe()),
         ));
 
-        load_sends(&core).await;
         tasks.push(tokio::spawn(housekeeping(
             core.clone(),
             chores,
@@ -581,6 +581,9 @@ async fn load_sends(core: &Core) {
         for p in r.pending().into_iter().filter(|p| p.send) {
             core.sends.add(&p.queue);
         }
+        for queue in r.sends().await.unwrap_or_default() {
+            core.sends.add(&queue);
+        }
     }
     for meta in crate::api::all_metas(core).await.unwrap_or_default() {
         let Ok(account) = skein_core::AccountId::new(meta.account.as_str()) else {
@@ -655,6 +658,9 @@ async fn housekeeping(
                 Some(Chore::SendDone { command, sent }) => {
                     if let Err(e) = crate::api::settle_draft(&core, &command, sent).await {
                         warn!(command = %command, error = %e, "settling a draft failed");
+                    }
+                    if let Ok(r) = core.replication() {
+                        r.forget_send(&command).await;
                     }
                 }
                 Some(Chore::Settled { account, command, sent }) => {

@@ -1651,6 +1651,9 @@ impl NodeApi for Api {
             .map_err(submit_error)?;
         core.sends.remove(command.as_str());
         settle_draft(core, command.as_str(), false).await?;
+        if let Ok(r) = core.replication() {
+            r.forget_send(command.as_str()).await;
+        }
         core.hub.send(NodeEvent::CommandSettled {
             account: account.clone(),
             command: command.clone(),

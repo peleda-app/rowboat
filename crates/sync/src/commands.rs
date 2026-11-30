@@ -33,6 +33,9 @@ pub const DRAFT_TTL_MS: i64 = crate::drafts::DRAFT_TTL_MS;
 pub const CMDKEY_TTL_MS: i64 = 2 * 24 * 60 * 60 * 1000;
 /// The most commands waiting in one node's outbox.
 pub const MAX_OUTBOX: usize = 10_000;
+/// How long a send issued here is remembered as a send while its outcome has not come back
+/// through the journal, in milliseconds.
+pub const SEND_MARK_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 pub(crate) const MAX_FRAME: usize = baton_command::MAX_ENCODED + 1024;
 const QUEUE_CONTEXT: &str = "rowboat-command-id-v1";
 
