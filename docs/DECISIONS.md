@@ -819,3 +819,15 @@ The node now calls `rowboat-blind-client` on its own (BLIND.md "The node's side"
 
 - **The outbox entry says it is a send.** `rowboat-sync`'s durable outbox entry is version 2 with a `send` flag set by `submit` from the body; `Pending::send` carries it and `load_sends` refills the node's sends from it at start, so the hold keeps its state (`parked_at` comes from `rowboat/parked/{queue}` as before) and settles once as a send.
 - **Version 1 entries still load, as no send.** They were written before the flag; the outbox is postcard, so the decoder tries version 2 and falls back to version 1, each with its exact encoding, and refuses any other version.
+
+## 2026-11-30: tickets from the portal
+
+`rowboat-relay-http` implements `rowboat-relay` against the device routes Hallway documents (portal README, "Devices and edge tickets"), without depending on Hallway. Decided without the maintainer:
+
+- **The link key is the device key.** Relays pay only for `Subject::Node` of the key the relay handshake proved, so the node registers and signs with its link key (kind `node`); the source answers `NoEntitlement` for any other subject without a request.
+- **The group is the genesis hash.** The portal stores a 32-byte group as a client consistency check only; the group log's genesis hash is the group's fingerprint everywhere else. A node that joined another group meets `403 wrong_group` and re-registers with a lent session.
+- **The app lends the session.** Registration needs the account's session cookie; the node never holds a password. `PortalTickets::session` (or `HttpTickets::set_session`) lends it, and a key the portal does not know without one is `NoEntitlement` for an hour unless `register` succeeds.
+- **One renewal for relay and sync.** The renewal asks for every configured service when the relay or sync ticket is due; tickets are kept per service, each verified with `accept_for` for its own grant, so a refused one never costs the other.
+- **`sync_ticket` joins the contract with a default.** `TicketSource::sync_ticket` answers `NoEntitlement` unless a source issues sync tickets, with `accept_sync` beside `accept`; existing sources are unchanged. The node gives the blind sync instance the source's sync ticket when it enrolls without one and whenever the source has a newer one than the instance holds.
+- **Polling is bounded per call and per renewal.** A call polls a pending renewal for two minutes, so the node's other users of the source (blind sync) never wait ten minutes behind it, and later calls resume the same request until ten minutes passed; asking again sooner would spend the portal's 12 renewals per key and hour.
+- **The renewal schedule stays `renew_at`.** Hallway's text says devices renew at half the remaining lifetime; the contract's three quarters (at the latest a day before expiry) leaves a week-long ticket 1¾ days of margin, while Hallway's 3.5 days of tolerated home outage assume the half. Question 154.

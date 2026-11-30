@@ -1,7 +1,7 @@
 //! The contract of the relay ticket source and the checks a node runs on what it returns.
 //!
 //! A node presents a relay ticket to Peleda's fleet relays to lift the free tier's cap. It gets
-//! one from a [`TicketSource`] (the portal API's renewal route later, question 67 in Hallway; an
+//! one from a [`TicketSource`] (the portal API's renewal route in `rowboat-relay-http`; an
 //! in-memory source in tests and development), checks it with [`accept`] against the pinned
 //! signer key and its own key, and renews it at [`renew_at`], well before it expires. Nothing
 //! here does I/O; the node runs the schedule.
@@ -51,6 +51,13 @@ pub trait TicketSource: Send + Sync {
     /// be bound to `Subject::Node(subject)`: relays admit a node's ticket only for the key its
     /// relay handshake proved, and a `Subject::Member` ticket is served at the free rate.
     async fn ticket(&self, subject: &[u8; 32]) -> Result<Vec<u8>, TicketSourceError>;
+
+    /// A fresh blind sync ticket for the same node, passing [`accept_sync`] for `subject`. A
+    /// source that issues none answers [`TicketSourceError::NoEntitlement`], as the default does.
+    async fn sync_ticket(&self, subject: &[u8; 32]) -> Result<Vec<u8>, TicketSourceError> {
+        let _ = subject;
+        Err(TicketSourceError::NoEntitlement)
+    }
 }
 
 /// Accepts a relay ticket for the key `subject` at `now` only if every check passes: it verifies
@@ -65,12 +72,36 @@ pub fn accept(
     bytes: &[u8],
     now: u64,
 ) -> Result<Ticket, TicketSourceError> {
+    accept_for(domain, signer, subject, service::RELAY, bytes, now)
+}
+
+/// [`accept`] for a blind sync ticket: the same checks, granting [`service::SYNC`].
+pub fn accept_sync(
+    domain: &Domain,
+    signer: &[u8; 32],
+    subject: &[u8; 32],
+    bytes: &[u8],
+    now: u64,
+) -> Result<Ticket, TicketSourceError> {
+    accept_for(domain, signer, subject, service::SYNC, bytes, now)
+}
+
+/// The checks of [`accept`] for any service code: verified under `signer` in `domain`, bound to
+/// `Subject::Node(subject)`, granting `service`.
+pub fn accept_for(
+    domain: &Domain,
+    signer: &[u8; 32],
+    subject: &[u8; 32],
+    service: u16,
+    bytes: &[u8],
+    now: u64,
+) -> Result<Ticket, TicketSourceError> {
     let ticket = baton_ticket::verify_ticket(domain, bytes, signer, now)
         .map_err(TicketSourceError::Refused)?;
     if ticket.subject != Subject::Node(*subject) {
         return Err(TicketSourceError::Refused(TicketError::WrongSubject));
     }
-    if ticket.grant(service::RELAY).is_none() {
+    if ticket.grant(service).is_none() {
         return Err(TicketSourceError::Refused(TicketError::NoGrant));
     }
     Ok(ticket)

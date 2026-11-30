@@ -36,6 +36,7 @@ rowboat-aliases-simplelogin = { path = "../crates/aliases-simplelogin" }
 rowboat-aliases-addy = { path = "../crates/aliases-addy" }
 rowboat-aliases-firefox = { path = "../crates/aliases-firefox" }
 rowboat-aliases-duck = { path = "../crates/aliases-duck" }
+rowboat-relay-http = { path = "../crates/relay-http" }
 baton-core = { path = "../baton/crates/core" }
 baton-group = { path = "../baton/crates/group" }
 baton-identity = { path = "../baton/crates/identity" }
@@ -198,6 +199,13 @@ bench = false
 [[bin]]
 name = "blind_client"
 path = "fuzz_targets/blind_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "portal_answers"
+path = "fuzz_targets/portal_answers.rs"
 test = false
 doc = false
 bench = false

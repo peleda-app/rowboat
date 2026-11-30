@@ -1,0 +1,45 @@
+[package]
+name = "rowboat-relay-http"
+description = "rowboat-relay over the portal API: registers the device, renews relay and sync tickets through signed device requests, and verifies them before keeping them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "docs/README.md"
+
+[package.metadata.dojo]
+kind = "implementation"
+implements = "rowboat-relay"
+
+[features]
+testing = ["dep:axum", "tokio/net", "tokio/rt"]
+
+[dependencies]
+rowboat-relay.workspace = true
+rowboat-edge.workspace = true
+baton-ticket.workspace = true
+async-trait.workspace = true
+axum = { workspace = true, optional = true }
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rowboat-relay = { workspace = true, features = ["testing"] }
+axum.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros", "sync", "time"] }
+
+[lints]
+workspace = true

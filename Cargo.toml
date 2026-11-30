@@ -108,6 +108,7 @@ rowboat-blind-server = { path = "apps/blind" }
 rowboat-blind-client = { path = "crates/blind-client" }
 rowboat-relay = { path = "crates/relay" }
 rowboat-relay-memory = { path = "crates/relay-memory" }
+rowboat-relay-http = { path = "crates/relay-http" }
 rowboat-keystore = { path = "crates/keystore" }
 rowboat-keystore-memory = { path = "crates/keystore-memory" }
 rowboat-keystore-file = { path = "crates/keystore-file" }

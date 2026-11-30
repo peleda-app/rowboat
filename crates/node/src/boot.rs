@@ -195,6 +195,9 @@ pub enum BuildError {
     /// The push gateway's settings are not usable.
     #[error("the push gateway settings are not usable")]
     PushGateway,
+    /// The portal ticket settings are not usable (an endpoint that is not an HTTPS origin).
+    #[error("the portal ticket settings are not usable")]
+    PortalTickets,
 }
 
 impl From<StorageError> for BuildError {
@@ -253,6 +256,7 @@ pub struct NodeBuilder {
     label: Option<String>,
     advertise: Vec<std::net::SocketAddr>,
     relay_tickets: Option<crate::RelayTickets>,
+    portal_tickets: Option<crate::PortalTickets>,
     blind: Option<crate::BlindSync>,
     blind_timing: Option<crate::BlindTiming>,
     #[cfg(feature = "testing")]
@@ -444,6 +448,7 @@ impl Node {
             label: None,
             advertise: Vec::new(),
             relay_tickets: None,
+            portal_tickets: None,
             blind: None,
             blind_timing: None,
         }
@@ -650,8 +655,21 @@ impl NodeBuilder {
     /// `rowboat_relay::accept` under Peleda's edge domain, hands it to its endpoints (which show
     /// it to Peleda's fleet relays, never to the group's own) and renews it before it expires.
     /// Without it, or with endpoints that have no relays, the node uses relays on their free tier.
+    /// Replaces an earlier [`NodeBuilder::portal_tickets`].
     pub fn relay_tickets(mut self, tickets: crate::RelayTickets) -> Self {
         self.relay_tickets = Some(tickets);
+        self.portal_tickets = None;
+        self
+    }
+
+    /// Gets relay and blind sync tickets from the portal API's device routes
+    /// (`rowboat-relay-http`, NODE.md "Relays"): the node signs with its link key, registers it
+    /// with the lent session when the portal does not know it (or knows it under another group),
+    /// renews before expiry and verifies every ticket under `portal.config.signer`. The group is
+    /// the group log's genesis hash. Replaces an earlier [`NodeBuilder::relay_tickets`].
+    pub fn portal_tickets(mut self, portal: crate::PortalTickets) -> Self {
+        self.portal_tickets = Some(portal);
+        self.relay_tickets = None;
         self
     }
 
@@ -1043,6 +1061,10 @@ impl NodeBuilder {
         }
         let storage = tiered.build();
         let hub = Hub::new();
+        let relay_tickets = match self.portal_tickets.clone() {
+            Some(p) => Some(crate::relay::portal(p, &membership, self.clock.clone())?),
+            None => self.relay_tickets.clone(),
+        };
         let endpoints = self.endpoints.or_else(|| match self.profile {
             Profile::Desktop | Profile::Server | Profile::Phone => Some(Arc::new(
                 rowboat_endpoint_iroh::IrohEndpoints::new(baton_link_iroh::IrohConfig::default())
@@ -1198,7 +1220,7 @@ impl NodeBuilder {
                 self.profile.content_workers(),
                 self.profile.view_cache_bytes(),
             ),
-            relay: crate::relay::Relay::new(self.relay_tickets),
+            relay: crate::relay::Relay::new(relay_tickets),
             blind: crate::blind::Blind::new(
                 self.blind,
                 self.blind_timing.unwrap_or_else(|| match self.profile {

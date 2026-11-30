@@ -91,6 +91,7 @@ postcard.workspace = true
 skein-storage-tiered.workspace = true
 rowboat-endpoint.workspace = true
 rowboat-relay.workspace = true
+rowboat-relay-http.workspace = true
 rowboat-blind.workspace = true
 rowboat-blind-client.workspace = true
 baton-mailbox.workspace = true
@@ -125,6 +126,7 @@ tempfile = { workspace = true, optional = true }
 baton-drop.workspace = true
 baton-mailbox-memory.workspace = true
 rowboat-relay-memory.workspace = true
+rowboat-relay-http = { workspace = true, features = ["testing"] }
 baton-relay-local.workspace = true
 baton-ticket.workspace = true
 data-encoding.workspace = true

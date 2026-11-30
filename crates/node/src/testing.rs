@@ -782,6 +782,40 @@ pub async fn test_node_with_blind(
     })
 }
 
+/// A started test node in a new temporary directory on `clock` (and `endpoints`, if any), its
+/// builder passed through `edit` before it is built.
+pub async fn test_node_built(
+    clock: Arc<dyn crate::Clock>,
+    endpoints: Option<Arc<dyn rowboat_endpoint::Endpoints>>,
+    edit: impl FnOnce(crate::NodeBuilder) -> crate::NodeBuilder,
+) -> Result<TestNode, BuildError> {
+    let dir = Arc::new(tempfile::tempdir().map_err(|_| BuildError::DataDir)?);
+    let fakes = FakeProviders::new();
+    let keystore = MemoryKeystore::new();
+    let content: Arc<dyn Content> = Arc::new(rinse_mail_direct::DirectContent::new());
+    let ks: Arc<dyn Keystore> = Arc::new(keystore.clone());
+    let mut builder = Node::builder()
+        .profile(Profile::Test(fast(0)))
+        .data_dir(dir.path().join("node"))
+        .keystore(ks)
+        .content(content)
+        .providers(fakes.providers())
+        .alias_services(fakes.alias_services())
+        .clock(clock)
+        .without_flush();
+    if let Some(e) = endpoints {
+        builder = builder.endpoints(e);
+    }
+    let node = edit(builder).build().await?;
+    node.start().await;
+    Ok(TestNode {
+        node,
+        fakes,
+        keystore,
+        dir,
+    })
+}
+
 /// A started test node with these alias services instead of the fakes' memory service.
 pub async fn test_node_with_aliases(
     connectors: Vec<Arc<dyn rowboat_aliases::AliasConnector>>,

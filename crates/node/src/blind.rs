@@ -252,6 +252,45 @@ async fn renew_if_due(
     Ok(true)
 }
 
+/// A blind sync ticket from the node's ticket source, verified for this node's key, with its
+/// expiry; `None` without a source or a ticket.
+async fn portal_sync_ticket(core: &Core) -> Option<(Vec<u8>, u64)> {
+    let tickets = core.relay.tickets.as_ref()?;
+    let key = core
+        .group
+        .membership()
+        .ok()?
+        .keys()
+        .identity
+        .public()
+        .to_bytes();
+    let bytes = tickets.source.sync_ticket(&key).await.ok()?;
+    let now = u64::try_from(core.clock.now_ms()).ok()?;
+    let t = rowboat_relay::accept_sync(&rowboat_edge::domain(), &tickets.signer, &key, &bytes, now)
+        .ok()?;
+    Some((bytes, t.expires_at))
+}
+
+/// Hands the instance a newer sync ticket from the ticket source when it needs tickets and holds
+/// an older one or none; best effort.
+async fn renew_sync_ticket(core: &Core, c: &BlindClient) {
+    if !c.info().tickets {
+        return;
+    }
+    let Some((bytes, expires)) = portal_sync_ticket(core).await else {
+        return;
+    };
+    let held = match c.usage().await {
+        Ok(u) => u.ticket_expires_at.map(|t| u64::try_from(t.0).unwrap_or(0)),
+        Err(_) => return,
+    };
+    if held.is_none_or(|h| h < expires)
+        && let Err(e) = c.renew(bytes).await
+    {
+        tracing::warn!(error = %e, "the instance refused the renewed sync ticket");
+    }
+}
+
 /// The group's blind sync status.
 pub(crate) async fn status(core: &Core) -> Result<BlindSyncStatus, NodeError> {
     let Some(config) = core.blind.config.clone() else {
@@ -321,6 +360,7 @@ pub(crate) async fn refresh(core: &Core) -> Result<(), NodeError> {
         Standing::Counts(_) | Standing::Expired(_) | Standing::MemberGone => {}
     }
     renew_if_due(core, &c, &config, now).await?;
+    renew_sync_ticket(core, &c).await;
     match catch_up(&c, &m.log(), None).await {
         Ok(_) => Ok(()),
         Err(e) if confirmed_gone(&e) => Ok(()),
@@ -359,13 +399,18 @@ pub(crate) async fn enable(
             renew_if_due(core, &c, &config, now).await?;
         }
     }
-    let caught = catch_up(&c, &m.log(), ticket.map(<[u8]>::to_vec))
+    let ticket = match ticket {
+        Some(t) => Some(t.to_vec()),
+        None if c.info().tickets => portal_sync_ticket(core).await.map(|(t, _)| t),
+        None => None,
+    };
+    let caught = catch_up(&c, &m.log(), ticket.clone())
         .await
         .map_err(error)?;
     if let (Some(t), CaughtUp::Appended { .. } | CaughtUp::Behind(_), true) =
         (ticket, caught, c.info().tickets)
     {
-        c.renew(t.to_vec()).await.map_err(error)?;
+        c.renew(t).await.map_err(error)?;
     }
     status(core).await
 }

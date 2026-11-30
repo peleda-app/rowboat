@@ -16,10 +16,42 @@ use crate::boot::Core;
 /// Where the node gets relay tickets and the key they must be signed with.
 #[derive(Clone)]
 pub struct RelayTickets {
-    /// The ticket source (the portal API later; `rowboat-relay-memory` in tests).
+    /// The ticket source (`rowboat-relay-http` against the portal; `rowboat-relay-memory` in
+    /// tests).
     pub source: Arc<dyn TicketSource>,
     /// The public key of the edge signer tickets must verify under (Peleda's edge key).
     pub signer: [u8; 32],
+}
+
+/// Tickets from the portal API (`rowboat-relay-http`): where it is, what tickets verify under,
+/// and the session the app lends for registering the node's key, if any.
+#[derive(Debug, Clone)]
+pub struct PortalTickets {
+    /// The portal and the pinned edge key.
+    pub config: rowboat_relay_http::PortalConfig,
+    /// The signed-in session; without one, a key the portal does not know gets no tickets until
+    /// the app registers it.
+    pub session: Option<rowboat_relay_http::PortalSession>,
+}
+
+pub(crate) fn portal(
+    p: PortalTickets,
+    membership: &rowboat_group::Membership,
+    clock: Arc<dyn crate::Clock>,
+) -> Result<RelayTickets, crate::BuildError> {
+    let signer = p.config.signer;
+    let source = rowboat_relay_http::HttpTickets::new(
+        p.config,
+        membership.keys().identity.secret_bytes(),
+        membership.genesis_hash(),
+        Arc::new(move || u64::try_from(clock.now_ms()).unwrap_or(0)),
+    )
+    .map_err(|_| crate::BuildError::PortalTickets)?;
+    source.set_session(p.session);
+    Ok(RelayTickets {
+        source: Arc::new(source),
+        signer,
+    })
 }
 
 impl std::fmt::Debug for RelayTickets {

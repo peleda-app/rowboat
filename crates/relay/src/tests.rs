@@ -57,6 +57,71 @@ fn a_member_ticket_for_the_same_key_bytes_is_refused_as_relays_refuse_it() {
 }
 
 #[test]
+fn sync_tickets_need_the_sync_grant_and_relay_tickets_the_relay_grant() {
+    let relay = sign_ticket(
+        &domain(),
+        &signer(),
+        &ticket(Subject::Node([3; 32]), &[service::RELAY], 7 * DAY),
+    )
+    .unwrap();
+    let sync = sign_ticket(
+        &domain(),
+        &signer(),
+        &ticket(Subject::Node([3; 32]), &[service::SYNC], 7 * DAY),
+    )
+    .unwrap();
+    assert!(accept_sync(&domain(), &pk(), &[3; 32], &sync, NOW).is_ok());
+    assert_eq!(
+        accept_sync(&domain(), &pk(), &[3; 32], &relay, NOW),
+        Err(TicketSourceError::Refused(TicketError::NoGrant))
+    );
+    assert_eq!(
+        accept(&domain(), &pk(), &[3; 32], &sync, NOW),
+        Err(TicketSourceError::Refused(TicketError::NoGrant))
+    );
+    assert_eq!(
+        accept_sync(&domain(), &pk(), &[4; 32], &sync, NOW),
+        Err(TicketSourceError::Refused(TicketError::WrongSubject))
+    );
+    let member = sign_ticket(
+        &domain(),
+        &signer(),
+        &ticket(Subject::Member([3; 32]), &[service::SYNC], 7 * DAY),
+    )
+    .unwrap();
+    assert_eq!(
+        accept_sync(&domain(), &pk(), &[3; 32], &member, NOW),
+        Err(TicketSourceError::Refused(TicketError::WrongSubject))
+    );
+}
+
+struct RelayOnly;
+
+#[async_trait]
+impl TicketSource for RelayOnly {
+    async fn ticket(&self, _: &[u8; 32]) -> Result<Vec<u8>, TicketSourceError> {
+        Err(TicketSourceError::Unavailable)
+    }
+}
+
+#[test]
+fn a_source_without_sync_tickets_has_no_sync_entitlement() {
+    let got = block_on(RelayOnly.sync_ticket(&[3; 32]));
+    assert_eq!(got, Err(TicketSourceError::NoEntitlement));
+}
+
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let mut f = std::pin::pin!(f);
+    loop {
+        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+#[test]
 fn attacks_on_accept() {
     let t = ticket(Subject::Node([3; 32]), &[service::RELAY], 7 * DAY);
     let bytes = sign_ticket(&domain(), &signer(), &t).unwrap();

@@ -5599,6 +5599,7 @@ dependencies = [
  "rowboat-push-send-link",
  "rowboat-push-send-null",
  "rowboat-relay",
+ "rowboat-relay-http",
  "rowboat-relay-memory",
  "rowboat-remote",
  "rowboat-remote-http",
@@ -5803,6 +5804,30 @@ dependencies = [
  "futures",
  "proptest",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rowboat-relay-http"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "baton-ticket",
+ "data-encoding",
+ "ed25519-dalek 2.2.0",
+ "futures",
+ "getrandom 0.4.3",
+ "proptest",
+ "reqwest",
+ "rowboat-edge",
+ "rowboat-relay",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

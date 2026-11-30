@@ -66,5 +66,5 @@ pub use lost::{DEFAULT_SELF_LOCK_MS, WipeHook};
 pub use probe::ServerProber;
 pub use providers::{ImapSmtp, Providers};
 pub use push::{PUSH_KEY_NAME, PushSenders};
-pub use relay::RelayTickets;
+pub use relay::{PortalTickets, RelayTickets};
 pub use withdraw::fuzz_withdraw;
