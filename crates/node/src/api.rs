@@ -1700,7 +1700,7 @@ impl NodeApi for Api {
                 Some(OutboxHold {
                     account: AccountId::new(p.account.to_string()).ok()?,
                     command: CommandId::new(p.queue.clone()).ok()?,
-                    send: core.sends.contains(&p.queue),
+                    send: p.send || core.sends.contains(&p.queue),
                     issued_at: p.issued_at,
                     expires_at: p.expires_at,
                     parked_at: p.parked_at,

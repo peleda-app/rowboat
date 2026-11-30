@@ -509,12 +509,13 @@ impl Replication {
         self.write_json(&local_path(&local.entry.id), &local)
             .await?;
         self.enqueue(OutboxEntry {
-            v: 1,
+            v: crate::commands::OUTBOX_V,
             account: account.to_string(),
             queue: queue.to_string(),
             command,
             blob: None,
             expires_at: (self.now)().0 + DRAFT_TTL_MS,
+            send: false,
         })
         .await
     }

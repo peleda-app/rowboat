@@ -171,7 +171,11 @@ pub(crate) fn reason_ok(reason: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// A durable outbox entry.
+/// The version of [`OutboxEntry`] written now.
+pub(crate) const OUTBOX_V: u8 = 2;
+
+/// A durable outbox entry; `send` marks a submitted send, so it is still listed as one after a
+/// restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OutboxEntry {
     pub v: u8,
@@ -180,6 +184,37 @@ pub(crate) struct OutboxEntry {
     pub command: Vec<u8>,
     pub blob: Option<[u8; 32]>,
     pub expires_at: i64,
+    pub send: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct OutboxEntryV1 {
+    v: u8,
+    account: String,
+    queue: String,
+    command: Vec<u8>,
+    blob: Option<[u8; 32]>,
+    expires_at: i64,
+}
+
+impl OutboxEntry {
+    /// Decodes an entry of either version; one of version 1 was written before sends were
+    /// marked and reads as no send.
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        if let Ok(e) = rowboat_group::wire::decode::<OutboxEntry>(bytes) {
+            return (e.v == OUTBOX_V).then_some(e);
+        }
+        let e = rowboat_group::wire::decode::<OutboxEntryV1>(bytes).ok()?;
+        (e.v == 1).then_some(OutboxEntry {
+            v: OUTBOX_V,
+            account: e.account,
+            queue: e.queue,
+            command: e.command,
+            blob: e.blob,
+            expires_at: e.expires_at,
+            send: false,
+        })
+    }
 }
 
 /// The owner's record of one remote command, at `rowboat/cmdkeys/{account}/{queue id}`.
@@ -203,7 +238,7 @@ pub(crate) enum CmdState {
 pub fn fuzz_decoders(bytes: &[u8]) {
     let _ = decode_msg(bytes);
     let _ = decode_request(bytes);
-    let _ = rowboat_group::wire::decode::<OutboxEntry>(bytes);
+    let _ = OutboxEntry::decode(bytes);
     let _ = serde_json::from_slice::<CmdKey>(bytes);
 }
 
@@ -211,6 +246,72 @@ pub fn fuzz_decoders(bytes: &[u8]) {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn entry(send: bool) -> OutboxEntry {
+        OutboxEntry {
+            v: OUTBOX_V,
+            account: "acct-a".into(),
+            queue: "01M8MTN0ET0D93X30CBA6Z1YM8".into(),
+            command: vec![7; 40],
+            blob: Some([3; 32]),
+            expires_at: 1_800_000_000_000,
+            send,
+        }
+    }
+
+    #[test]
+    fn outbox_entries_keep_whether_they_are_sends() {
+        for send in [true, false] {
+            let bytes = rowboat_group::wire::encode(&entry(send));
+            assert_eq!(OutboxEntry::decode(&bytes), Some(entry(send)));
+        }
+    }
+
+    #[test]
+    fn version_one_outbox_entries_still_load_as_no_send() {
+        let e = entry(true);
+        let v1 = OutboxEntryV1 {
+            v: 1,
+            account: e.account.clone(),
+            queue: e.queue.clone(),
+            command: e.command.clone(),
+            blob: e.blob,
+            expires_at: e.expires_at,
+        };
+        let bytes = rowboat_group::wire::encode(&v1);
+        assert_eq!(OutboxEntry::decode(&bytes), Some(entry(false)));
+    }
+
+    #[test]
+    fn outbox_entries_of_another_version_or_with_trailing_bytes_are_refused() {
+        let mut e = entry(true);
+        e.v = 1;
+        assert_eq!(OutboxEntry::decode(&rowboat_group::wire::encode(&e)), None);
+        e.v = 3;
+        assert_eq!(OutboxEntry::decode(&rowboat_group::wire::encode(&e)), None);
+        let v1 = OutboxEntryV1 {
+            v: OUTBOX_V,
+            account: "acct-a".into(),
+            queue: "q".into(),
+            command: vec![],
+            blob: None,
+            expires_at: 0,
+        };
+        assert_eq!(OutboxEntry::decode(&rowboat_group::wire::encode(&v1)), None);
+        let mut bytes = rowboat_group::wire::encode(&entry(false));
+        bytes.push(0);
+        assert_eq!(OutboxEntry::decode(&bytes), None);
+        let mut flag = rowboat_group::wire::encode(&entry(false));
+        *flag.last_mut().unwrap() = 2;
+        assert_eq!(OutboxEntry::decode(&flag), None);
+    }
+
+    proptest! {
+        #[test]
+        fn outbox_decoding_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
+            let _ = OutboxEntry::decode(&bytes);
+        }
+    }
 
     #[test]
     fn queue_ids_are_per_issuer_and_resource() {

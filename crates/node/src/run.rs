@@ -577,6 +577,11 @@ async fn watch_revocation(core: Arc<Core>, mut stop: tokio::sync::watch::Receive
 }
 
 async fn load_sends(core: &Core) {
+    if let Ok(r) = core.replication() {
+        for p in r.pending().into_iter().filter(|p| p.send) {
+            core.sends.add(&p.queue);
+        }
+    }
     for meta in crate::api::all_metas(core).await.unwrap_or_default() {
         let Ok(account) = skein_core::AccountId::new(meta.account.as_str()) else {
             continue;

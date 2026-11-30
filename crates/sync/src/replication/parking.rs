@@ -152,6 +152,7 @@ impl Replication {
                     queue: e.queue,
                     issued_at,
                     expires_at: e.expires_at,
+                    send: e.send,
                 })
             })
             .collect();

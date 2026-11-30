@@ -330,6 +330,132 @@ async fn a_send_parked_while_the_owner_is_offline_runs_once_when_it_is_back() {
     );
 }
 
+async fn held(api: &dyn NodeApi, ours: &[CommandId]) -> Vec<(String, bool, Option<i64>)> {
+    let mut h: Vec<(String, bool, Option<i64>)> = api
+        .outbox_holds()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|h| h.send || ours.contains(&h.command))
+        .map(|h| (h.command.to_string(), h.send, h.parked_at))
+        .collect();
+    h.sort();
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_sends_survive_a_restart_of_the_device_with_their_state_and_settle_once() {
+    log();
+    let mut t = two().await;
+    sent_mailbox(&t.phone, &t.account).await;
+    t.memory
+        .hub()
+        .partition(&[&[key(&t.desktop)], &[key(&t.phone)]]);
+    t.desktop.node.kill_for_tests().await;
+
+    let phone_api = t.phone.node.api();
+    let parked = phone_api
+        .send(draft(&t.account, "Parked", "Parked before the restart."))
+        .await
+        .unwrap();
+    until("the phone to park the first send", || async {
+        phone_api
+            .outbox_holds()
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.command == parked.command && h.parked_at.is_some())
+    })
+    .await;
+    let queued = phone_api
+        .send(draft(&t.account, "Queued", "Queued before the restart."))
+        .await
+        .unwrap();
+    let ours = [parked.command.clone(), queued.command.clone()];
+    let before = held(&*phone_api, &ours).await;
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|(_, send, _)| *send));
+    let state = |c: &CommandId| {
+        before
+            .iter()
+            .find(|(id, _, _)| id == c.as_str())
+            .map(|(_, _, at)| *at)
+            .unwrap()
+    };
+    assert!(state(&parked.command).is_some());
+    assert_eq!(
+        state(&queued.command),
+        None,
+        "the second still waits on the phone"
+    );
+    drop(phone_api);
+
+    let endpoints: Arc<dyn Endpoints> = Arc::new(t.memory.clone());
+    let phone_spec = spec(NodeClass::Phone, &t.fakes, &endpoints);
+    rebuilt(&mut t.phone, &phone_spec, &t.blind).await;
+    let phone_api = t.phone.node.api();
+    let mut events = phone_api.events();
+    assert_eq!(
+        held(&*phone_api, &ours).await,
+        before,
+        "both sends are still held as sends, in the state they had"
+    );
+
+    let desktop = reopen_as_with_blind(
+        &t.desktop.dir,
+        &t.desktop.keystore,
+        &t.desktop_spec,
+        t.blind.clone(),
+    )
+    .await
+    .unwrap();
+    let old = std::mem::replace(&mut t.desktop.node, desktop);
+    drop(old);
+    t.memory.hub().heal();
+    let settled = within("both sends to settle on the phone", async {
+        let mut settled = Vec::new();
+        while let Some(e) = events.next().await {
+            if let NodeEvent::SendSettled {
+                command, outcome, ..
+            } = e
+                && !matches!(outcome, SendOutcome::Waiting { .. })
+            {
+                settled.push((command.to_string(), outcome));
+                if settled.len() == 2 {
+                    return settled;
+                }
+            }
+        }
+        panic!("events ended");
+    })
+    .await;
+    let mut ids: Vec<&str> = settled.iter().map(|(c, _)| c.as_str()).collect();
+    ids.sort();
+    let mut want = vec![parked.command.as_str(), queued.command.as_str()];
+    want.sort();
+    assert_eq!(ids, want);
+    assert!(
+        settled
+            .iter()
+            .all(|(_, o)| *o == SendOutcome::Sent { refused: 0 })
+    );
+    until("the phone's outbox to empty", || async {
+        held(&*phone_api, &ours).await.is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(t.fakes.sender().deliveries().len(), 2, "each sent once");
+    let mut again = 0;
+    while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(10), events.next()).await {
+        if let NodeEvent::SendSettled { outcome, .. } = e
+            && !matches!(outcome, SendOutcome::Waiting { .. })
+        {
+            again += 1;
+        }
+    }
+    assert_eq!(again, 0, "each settles once");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_parked_send_frees_its_blob_on_the_instance_once_it_settles() {
     log();

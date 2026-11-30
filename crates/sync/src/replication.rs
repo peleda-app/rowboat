@@ -20,8 +20,8 @@ use tracing::{info, warn};
 
 use crate::commands::{
     CMDKEY_TTL_MS, COMMAND_PROTOCOL, COMMAND_TTL_MS, COMMAND_VERSION, CmdKey, CmdMsg, CmdState,
-    MAX_FRAME, MAX_OUTBOX, OutboxEntry, RemoteRequest, SYNC_TTL_MS, decode_msg, decode_request,
-    derive_queue_id, reason_ok,
+    MAX_FRAME, MAX_OUTBOX, OUTBOX_V, OutboxEntry, RemoteRequest, SYNC_TTL_MS, decode_msg,
+    decode_request, derive_queue_id, reason_ok,
 };
 use crate::handover::{HANDOVER_PROTOCOL, MAX_STATE, Offer};
 use crate::heads::{HEAD_PROTOCOL, HEAD_VERSION, HeadMsg, MAX_ACCOUNTS, WireHead};
@@ -301,7 +301,7 @@ impl Replication {
                     .get(&self.tenant, path)
                     .await
                     .map_err(storage)?
-                    && let Ok(entry) = rowboat_group::wire::decode::<OutboxEntry>(&bytes)
+                    && let Some(entry) = OutboxEntry::decode(&bytes)
                 {
                     let mut outbox = self.outbox.lock().expect("outbox lock");
                     if outbox.len() < MAX_OUTBOX {
@@ -1081,6 +1081,7 @@ impl Replication {
         let queue =
             derive_queue_id(&me, resource.as_str(), key.as_str()).ok_or(SyncError::Malformed)?;
         let blob = carried_blob(&body).map(|b| *b.as_bytes());
+        let send = body.is_send();
         let request = RemoteRequest::Submit {
             command: Box::new(Command {
                 id: queue.clone(),
@@ -1092,12 +1093,13 @@ impl Replication {
         };
         let command = self.issue(account, &request, key.as_str(), COMMAND_TTL_MS)?;
         self.enqueue(OutboxEntry {
-            v: 1,
+            v: OUTBOX_V,
             account: account.to_string(),
             queue: queue.to_string(),
             command,
             blob,
             expires_at: (self.now)().0 + COMMAND_TTL_MS,
+            send,
         })
         .await?;
         Ok(queue)
@@ -1127,12 +1129,13 @@ impl Replication {
             .await
             .map_err(storage)?;
         self.enqueue(OutboxEntry {
-            v: 1,
+            v: OUTBOX_V,
             account: account.to_string(),
             queue: key.to_string(),
             command: bytes,
             blob: None,
             expires_at: (self.now)().0 + COMMAND_TTL_MS,
+            send: false,
         })
         .await
     }
@@ -1142,12 +1145,13 @@ impl Replication {
         let key = CommandId::generate();
         let bytes = self.issue(account, &RemoteRequest::SyncNow, key.as_str(), SYNC_TTL_MS)?;
         self.enqueue(OutboxEntry {
-            v: 1,
+            v: OUTBOX_V,
             account: account.to_string(),
             queue: key.to_string(),
             command: bytes,
             blob: None,
             expires_at: (self.now)().0 + SYNC_TTL_MS,
+            send: false,
         })
         .await
     }

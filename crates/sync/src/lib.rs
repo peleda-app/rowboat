@@ -125,6 +125,8 @@ pub struct Pending {
     pub expires_at: i64,
     /// Since when it waits in the blind sync instance's outbox ([`Parking`]), if it does.
     pub parked_at: Option<i64>,
+    /// Whether it is a send ([`Replication::submit`] of a send body); kept across restarts.
+    pub send: bool,
 }
 
 /// Where a command goes when no node that leads its account answers: the outbox of the group's
