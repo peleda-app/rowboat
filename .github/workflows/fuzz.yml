@@ -66,14 +66,19 @@ jobs:
         with:
           path: rowboat
           persist-credentials: false
+      - id: siblings
+        working-directory: .
+        run: bash rowboat/scripts/siblings-refs.sh >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: peleda-app/rinse
+          ref: ${{ steps.siblings.outputs.rinse }}
           path: rinse
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: peleda-app/bento
+          ref: ${{ steps.siblings.outputs.bento }}
           path: bento
           persist-credentials: false
       - name: Install the pinned nightly

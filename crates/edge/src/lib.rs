@@ -16,6 +16,10 @@ pub fn domain() -> Domain {
     Domain::new(DOMAIN).expect("a valid domain")
 }
 
+/// The shared test vectors, the exact contents of `tests/vectors/edge.json`.
+#[cfg(feature = "vectors")]
+pub const EDGE_VECTORS: &str = include_str!("../tests/vectors/edge.json");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -35,5 +39,14 @@ mod tests {
             d.derive_context("fleet rendezvous"),
             "peleda-edge fleet rendezvous v1"
         );
+    }
+
+    #[cfg(feature = "vectors")]
+    #[test]
+    fn the_exported_vectors_are_the_file() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/edge.json");
+        assert_eq!(EDGE_VECTORS, std::fs::read_to_string(path).unwrap());
+        let parsed: serde_json::Value = serde_json::from_str(EDGE_VECTORS).unwrap();
+        assert_eq!(parsed["domain"], DOMAIN);
     }
 }

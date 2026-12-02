@@ -12,6 +12,9 @@ readme = "docs/README.md"
 [package.metadata.dojo]
 kind = "library"
 
+[features]
+vectors = []
+
 [dependencies]
 baton-ticket.workspace = true
 baton-fleet.workspace = true

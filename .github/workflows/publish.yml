@@ -73,14 +73,18 @@ jobs:
           ref: ${{ needs.resolve.outputs.tag }}
           path: rowboat
           persist-credentials: false
+      - id: siblings
+        run: bash rowboat/scripts/siblings-refs.sh >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: peleda-app/rinse
+          ref: ${{ steps.siblings.outputs.rinse }}
           path: rinse
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: peleda-app/bento
+          ref: ${{ steps.siblings.outputs.bento }}
           path: bento
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -202,8 +206,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.tag }}
+          path: rowboat
           persist-credentials: false
-      - run: rustup target add "$TARGET"
+      - id: siblings
+        run: bash rowboat/scripts/siblings-refs.sh >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: peleda-app/rinse
+          ref: ${{ steps.siblings.outputs.rinse }}
+          path: rinse
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: peleda-app/bento
+          ref: ${{ steps.siblings.outputs.bento }}
+          path: bento
+          persist-credentials: false
+      - working-directory: rowboat
+        run: rustup target add "$TARGET"
       - if: matrix.zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
@@ -214,13 +234,15 @@ jobs:
           tool: cargo-zigbuild
       - if: runner.os == 'Windows'
         uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
-      - env:
+      - working-directory: rowboat
+        env:
           ZIG: ${{ matrix.zig }}
         run: |
           build=build
           [ "$ZIG" = "true" ] && build=zigbuild
           cargo "$build" --release --locked --target "$TARGET" -p skein
-      - run: |
+      - working-directory: rowboat
+        run: |
           name="rowboat-$TAG-$TARGET"
           mkdir -p "dist/$name"
           ext=""
@@ -237,7 +259,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
-          path: dist/*
+          path: rowboat/dist/*
           if-no-files-found: error
           retention-days: 1
 
