@@ -10,7 +10,23 @@ workflow=.github/workflows/ci.yml
 manifests=(Cargo.toml)
 [ -f fuzz/Cargo.toml ] && manifests+=(fuzz/Cargo.toml)
 scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"' EXIT
+restore() {
+  local i
+  for i in "${!manifests[@]}"; do
+    local saved="$scratch/lock.$i" lock
+    lock="$(dirname "${manifests[$i]}")/Cargo.lock"
+    [ -f "$saved" ] && ! cmp -s "$saved" "$lock" && cp "$saved" "$lock"
+  done
+  rm -rf "$scratch"
+}
+trap restore EXIT
+for i in "${!manifests[@]}"; do
+  m="${manifests[$i]}"
+  lock="$(dirname "$m")/Cargo.lock"
+  [ -f "$lock" ] || continue
+  cp "$lock" "$scratch/lock.$i"
+  cargo fetch -q --manifest-path "$m" || { echo "ci-siblings: cargo fetch failed for $m" >&2; exit 2; }
+done
 
 jobs="$(awk '
   /^[[:space:]]*#/ { next }

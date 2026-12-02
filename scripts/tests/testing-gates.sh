@@ -35,6 +35,8 @@ EOF
   (cd "$root" && cargo check -q --offline --manifest-path "$dir/Cargo.toml" --target-dir "$tmp/target" 2>"$dir/err")
 }
 
+(cd "$root" && cargo fetch -q) || fail "cargo fetch failed for the workspace"
+
 if probe plain ""; then
   fail "FsObjects::without_flush is reachable without the testing feature"
 fi
