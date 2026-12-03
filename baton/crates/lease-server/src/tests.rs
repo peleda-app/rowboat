@@ -805,6 +805,30 @@ async fn per_peer_and_total_stream_caps_hold_against_many_peers() {
         .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_returns_only_after_every_stream_is_severed() {
+    let net = Net::new(config()).await;
+    let mut streams = Vec::new();
+    for i in 0..32 {
+        let (_, link) = net.peer(&format!("node-{i}"));
+        let mut s = net.raw(&link).await;
+        assert!(matches!(
+            ask(&mut s, &Request::Hello).await,
+            Some(Reply::Hello { .. })
+        ));
+        streams.push(s);
+    }
+
+    net.stop().await;
+    let mut buf = [0u8; 16];
+    for s in &mut streams {
+        assert!(matches!(
+            futures::FutureExt::now_or_never(s.read(&mut buf)),
+            Some(Ok(0) | Err(_))
+        ));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_keeps_tokens_growing_and_only_delays_takeovers() {
     let net = Net::new(config()).await;

@@ -1464,6 +1464,21 @@ impl Node {
         (h.head.seq.0, h.head.fence.0, h.head.digest())
     }
 
+    /// This node's own journal head of `account`.
+    pub async fn journal_head_for_tests(
+        &self,
+        account: &rowboat_api::AccountId,
+    ) -> skein_storage::JournalHead {
+        let id = skein_core::AccountId::new(account.as_str()).unwrap();
+        self.core
+            .local
+            .log
+            .signed_head(&self.core.tenant, &id)
+            .await
+            .unwrap()
+            .head
+    }
+
     /// Replaces the command classes this node's member holds on `account` with `classes` (read,
     /// lead and admin stay). For the capability tests.
     pub async fn set_member_classes_for_tests(

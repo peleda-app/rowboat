@@ -702,10 +702,21 @@ async fn a_new_device_catches_up_from_a_snapshot_without_a_peer() {
         phone.node.head_for_tests(&account).await.0 == seq
     })
     .await;
+    let caught = phone.node.journal_head_for_tests(&account).await;
+    until(
+        "the leader to claim a token under the group's arbiter",
+        || async { desktop.node.journal_head_for_tests(&account).await.fence > caught.fence },
+    )
+    .await;
+    let leader = desktop.node.journal_head_for_tests(&account).await;
     assert_eq!(
-        phone.node.head_for_tests(&account).await,
-        desktop.node.head_for_tests(&account).await,
+        (caught.seq, &caught.tip),
+        (leader.seq, &leader.tip),
         "the same journal, from the instance alone"
+    );
+    assert!(
+        caught.check_successor(&leader).is_ok(),
+        "the leader's head follows the installed one, whatever token it claimed since"
     );
     assert!(!phone.node.leads(&account));
 }

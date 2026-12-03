@@ -9,7 +9,7 @@ use baton_link::{Duplex, Link, LinkError, Protocol, PublicKey};
 use baton_state::StateStore;
 use futures::StreamExt;
 use tokio::io::AsyncReadExt;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
@@ -47,6 +47,7 @@ pub struct LeaseServer {
     liveness: Arc<CasLiveness>,
     endorse: Option<Arc<dyn crate::Endorse>>,
     task: Option<JoinHandle<()>>,
+    halt: Option<oneshot::Sender<()>>,
 }
 
 impl Drop for LeaseServer {
@@ -119,10 +120,17 @@ impl LeaseServer {
         });
         let streams = Arc::new(Semaphore::new(ctx.config.max_streams.max(1)));
         let open: Arc<Mutex<HashMap<PublicKey, usize>>> = Arc::default();
+        let (halt, mut halted) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let mut sessions = JoinSet::new();
             loop {
                 tokio::select! {
+                    biased;
+                    _ = &mut halted => {
+                        drop(incoming);
+                        sessions.shutdown().await;
+                        break;
+                    }
                     inc = incoming.next() => {
                         let Some(inc) = inc else { break };
                         let Ok(permit) = streams.clone().try_acquire_owned() else {
@@ -152,6 +160,7 @@ impl LeaseServer {
             liveness,
             endorse,
             task: Some(task),
+            halt: Some(halt),
         })
     }
 
@@ -193,7 +202,9 @@ impl LeaseServer {
     /// [`PROTOCOL`] any more, so a new server can start on it.
     pub async fn stop(mut self) {
         if let Some(task) = self.task.take() {
-            task.abort();
+            if let Some(halt) = self.halt.take() {
+                let _ = halt.send(());
+            }
             let _ = task.await;
         }
     }
