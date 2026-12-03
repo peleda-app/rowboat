@@ -82,6 +82,7 @@ struct Index {
 pub(crate) struct Tracker {
     clock: Arc<dyn Clock>,
     index: Mutex<Index>,
+    gate: tokio::sync::RwLock<()>,
 }
 
 impl Tracker {
@@ -116,6 +117,7 @@ pub(crate) struct TrackedBlobs {
 impl BlobStore for TrackedBlobs {
     async fn put(&self, tenant: &TenantId, bytes: Bytes) -> Result<BlobHash, StorageError> {
         let size = bytes.len() as u64;
+        let _gate = self.tracker.gate.read().await;
         let hash = self.inner.put(tenant, bytes).await?;
         self.tracker.touch(&hash, size);
         Ok(hash)
@@ -124,6 +126,7 @@ impl BlobStore for TrackedBlobs {
     async fn get(&self, tenant: &TenantId, hash: &BlobHash) -> Result<Option<Bytes>, StorageError> {
         let got = self.inner.get(tenant, hash).await?;
         if let Some(bytes) = &got {
+            let _gate = self.tracker.gate.read().await;
             self.tracker.touch(hash, bytes.len() as u64);
         }
         Ok(got)
@@ -183,6 +186,7 @@ impl Blobs {
             tracker: Arc::new(Tracker {
                 clock,
                 index: Mutex::default(),
+                gate: tokio::sync::RwLock::new(()),
             }),
             pass: tokio::sync::Mutex::new(()),
         }
@@ -625,6 +629,18 @@ pub(crate) async fn maintain(core: &Core, blobs: &Blobs) -> Result<BlobCacheRepo
             let Some(key) = blob_key(&core.tenant, &hex) else {
                 continue;
             };
+            let gate = blobs.tracker.gate.write().await;
+            let unchanged = blobs
+                .tracker
+                .index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .get(&hex)
+                .is_some_and(|e| e.used_ms == entry.used_ms);
+            if !unchanged {
+                continue;
+            }
             core.objects.delete(&key, Expect::Any).await?;
             {
                 let mut index = blobs
@@ -635,6 +651,7 @@ pub(crate) async fn maintain(core: &Core, blobs: &Blobs) -> Result<BlobCacheRepo
                 index.entries.remove(&hex);
                 index.dirty.remove(&hex);
             }
+            drop(gate);
             total = total.saturating_sub(entry.size);
             report.evicted += 1;
             report.evicted_bytes += entry.size;

@@ -2,14 +2,15 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use rowboat_api::*;
 use rowboat_node::testing::{TestNode, reopen_with_blobs, test_node_with_blobs};
 use rowboat_node::{BlobCache, BlobCacheReport, ManualClock};
-use skein_storage::{Expect, ObjectKey, Objects};
+use skein_storage::{Expect, ObjectKey, Objects, StorageError, Version};
 use skein_storage_memory::MemoryObjects;
 
 use common::*;
@@ -495,7 +496,12 @@ async fn a_blob_a_pending_command_needs_stays_even_when_the_bucket_holds_it() {
     .unwrap();
     let api = t.node.api();
     let (account, _) = ready(&t, "ada", 1).await;
-    let hold = t.fakes.server("ada").hold();
+    let server = t.fakes.server("ada");
+    let hold = server.hold();
+    until("the account's run waits on the held server", || async {
+        server.waiting() >= 1
+    })
+    .await;
     let draft = Draft {
         id: None,
         account: account.clone(),
@@ -522,6 +528,96 @@ async fn a_blob_a_pending_command_needs_stays_even_when_the_bucket_holds_it() {
         (1, 1, 1),
         "the queued send keeps its message: {aged:?}"
     );
+    assert_eq!(t.fakes.sender().calls(), 0, "the send is still queued");
     drop(hold);
+    t.node.shutdown().await;
+}
+
+struct Pausing {
+    inner: MemoryObjects,
+    target: Mutex<Option<String>>,
+    paused: AtomicBool,
+    reached: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Objects for Pausing {
+    async fn get(&self, key: &ObjectKey) -> Result<Option<(Bytes, Version)>, StorageError> {
+        let hit = self
+            .target
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|t| key.as_str().ends_with(t));
+        if hit && !self.paused.swap(true, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.go.notified().await;
+        }
+        self.inner.get(key).await
+    }
+
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        value: Bytes,
+        expect: Expect,
+    ) -> Result<Version, StorageError> {
+        self.inner.put(key, value, expect).await
+    }
+
+    async fn delete(&self, key: &ObjectKey, expect: Expect) -> Result<(), StorageError> {
+        self.inner.delete(key, expect).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &ObjectKey,
+        start_after: Option<&ObjectKey>,
+        limit: usize,
+    ) -> Result<Vec<ObjectKey>, StorageError> {
+        self.inner.list(prefix, start_after, limit).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blob_used_while_its_pass_decides_is_not_evicted() {
+    let clock = ManualClock::at(START);
+    let bucket = Arc::new(Pausing {
+        inner: MemoryObjects::new(),
+        target: Mutex::new(None),
+        paused: AtomicBool::new(false),
+        reached: tokio::sync::Notify::new(),
+        go: tokio::sync::Notify::new(),
+    });
+    let t = test_node_with_blobs(
+        Arc::new(clock.clone()),
+        Some(limits(u64::MAX, 1)),
+        Some(bucket.clone() as Arc<dyn Objects>),
+    )
+    .await
+    .unwrap();
+    t.fakes.server("ada").set_refetch(false);
+    let api = t.node.api();
+    let (account, ids) = ready(&t, "ada", 1).await;
+    assert_eq!(pass(&t).await.backed_up, 1);
+
+    clock.advance(2 * DAY_MS);
+    *bucket.target.lock().unwrap() = Some(ids[0].as_str().to_owned());
+    let (raced, ()) = tokio::join!(pass(&t), async {
+        bucket.reached.notified().await;
+        api.message_raw(&account, &ids[0]).await.unwrap();
+        bucket.go.notify_one();
+    });
+    assert_eq!(
+        (raced.evicted, raced.kept, raced.blobs),
+        (0, 0, 1),
+        "a blob read after the pass took its snapshot stays: {raced:?}"
+    );
+    blob_file(&t, &ids[0]);
+
+    clock.advance(2 * DAY_MS);
+    let later = pass(&t).await;
+    assert_eq!((later.evicted, later.blobs), (1, 0), "{later:?}");
     t.node.shutdown().await;
 }

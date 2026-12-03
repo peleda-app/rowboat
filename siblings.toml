@@ -1,5 +1,5 @@
 # Commits of the sibling repositories CI checks out beside this one. Change them with `dojo siblings bump`.
 [siblings]
-bento = "2af159e22e040869fa8fec026c4ade2fbe15b1e4"
+bento = "3f5dad5b8153a6e7fdbafc6fb07dd1d33ebc8e0b"
 dojo = "4f49ee99eba230807141e31a5705bf290782be28"
-rinse = "8e6057bed109fba21c95424d729463b1114597bf"
+rinse = "acdccabdcc323b128709b5a74169f3fad030a31c"
